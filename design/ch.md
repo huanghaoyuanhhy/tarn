@@ -1,0 +1,263 @@
+# Tarn：Lakehouse 搜索引擎设计（MVP）
+
+## 1. 架构概览
+
+Tarn 采用三层解耦模型，设计灵感来自 Linux VFS 和 Kubernetes 存储原语（PV／VolumeMount），将物理云存储、逻辑命名空间和向量计算分离。
+
+```text
+  [物理存储层（Source）]
+     s3-prod（Bucket: corp-lakehouse，Base: warehouse，Cred: IAM/Static）
+        │
+        ├── subpath: "finance/q3" ──┐
+        └── subpath: "algo/recall"  ──┼── [VFS 挂载映射]
+                                      │
+  [逻辑命名空间层（Mount / VFS）]
+     /finance/reports <───────────────┘（Format: Iceberg，Metric: Cosine）
+        │
+  [数据面查询执行层（Search）]
+     POST /v1/search/finance/reports（向量 + JSON AST 过滤 -> HTTP Range）
+```
+
+核心架构原则：
+
+- **Source（物理层）**：管理云端 endpoint、region、连接池和凭证生命周期（IAM Role、AKSK），与表 schema 解耦。
+- **Mount（逻辑 VFS 层）**：将一个 Source 及其 subpath 映射到以斜杠分隔的逻辑路径，并绑定表格式、向量列、距离度量和缓存 TTL。
+- **Search（数据面层）**：纯粹的逻辑查询，不感知 S3 凭证；支持结构化 JSON AST 过滤和基于 HTTP Range 的向量扫描。
+
+## 2. API 路由约定
+
+所有端点均采用前缀路由 `/v1/{action}/{*path}`，消除路径歧义，并最大限度地提高路由基数树的查找效率。
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `PUT` | `/v1/sources/{source_name}` | 注册或更新物理存储 Source |
+| `GET` | `/v1/sources/{source_name}` | 检查存储 Source 的连通性 |
+| `DELETE` | `/v1/sources/{source_name}` | 删除存储 Source 并释放连接池 |
+| `PUT` | `/v1/mounts/{*path}` | 将 Source 的 subpath 挂载到逻辑命名空间 |
+| `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据、snapshot 和 schema |
+| `DELETE` | `/v1/mounts/{*path}` | 卸载并清除元数据缓存 |
+| `POST` | `/v1/search/{*path}` | 执行向量检索和标量过滤 |
+
+## 3. API 详细约定
+
+### 3.1 物理存储管理（Source）
+
+#### 注册或更新 Source
+
+```http
+PUT /v1/sources/{source_name}
+```
+
+请求体：
+
+```json
+{
+  "provider": "s3",
+  "provider_config": {
+    "bucket": "corp-lakehouse",
+    "base_path": "warehouse",
+    "region": "us-west-2",
+    "endpoint": null,
+    "force_path_style": false,
+    "cred": {
+      "type": "iam"
+    }
+  }
+}
+```
+
+支持的 `cred.type`：
+
+- `iam`：使用实例元数据凭证（IRSA、Task Role、EC2 IMDS）。
+- `static`：必须提供 `access_key_id` 和 `secret_access_key`，可选提供 `session_token`。
+- `anonymous`：用于公开的只读数据集。
+
+响应（`201 Created`／`200 OK`）：
+
+```json
+{
+  "source_name": "corp-lakehouse",
+  "provider": "s3",
+  "status": "ready",
+  "created_at": 1793404800
+}
+```
+
+#### 检查 Source
+
+```http
+GET /v1/sources/{source_name}
+```
+
+检查存储 Source 的连通性。
+
+#### 删除 Source
+
+```http
+DELETE /v1/sources/{source_name}
+```
+
+删除存储 Source 并释放其连接池。
+
+### 3.2 逻辑挂载管理（Mount）
+
+#### 创建或更新 Mount
+
+```http
+PUT /v1/mounts/{*path}
+```
+
+URL 示例：
+
+```http
+PUT /v1/mounts/finance/reports
+```
+
+请求体：
+
+```json
+{
+  "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "vector_schema": {
+    "column": "embedding",
+    "metric": "cosine"
+  },
+  "cache_policy": {
+    "metadata_ttl_seconds": 300
+  }
+}
+```
+
+字段定义：
+
+- `source`：已注册的 Source 标识符。
+- `subpath`（可选）：Source 的 `base_path` 下的子目录，默认为 `""`。
+- `format`（可选）：`iceberg`、`parquet`、`milvus_backup` 或 `auto`。
+- `vector_schema.column`：目标向量列的名称。
+- `vector_schema.metric`：`cosine`（默认）、`l2` 或 `ip`（Inner Product，内积）。
+- `cache_policy.metadata_ttl_seconds`：元数据缓存 TTL，单位为秒；`-1` 表示静态固定，不自动过期。
+
+响应（`201 Created`）：
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "corp-lakehouse",
+  "format": "iceberg",
+  "status": "ready",
+  "snapshot_id": 8392104928193821,
+  "vector_schema": {
+    "column": "embedding",
+    "dimension": 1536,
+    "metric": "cosine"
+  },
+  "schema": {
+    "fields": [
+      { "name": "doc_id", "type": "string", "nullable": false },
+      { "name": "title", "type": "string", "nullable": true },
+      { "name": "year", "type": "int32", "nullable": true },
+      { "name": "department", "type": "string", "nullable": true },
+      { "name": "embedding", "type": "fixed_size_list[1536, float32]", "nullable": false }
+    ]
+  },
+  "stats": {
+    "total_data_files": 16,
+    "total_records": 1200000
+  }
+}
+```
+
+#### 获取 Mount 元数据
+
+```http
+GET /v1/mounts/{*path}
+```
+
+响应为 `200 OK`，包含上述 schema 和状态信息。
+
+#### 删除 Mount
+
+```http
+DELETE /v1/mounts/{*path}
+```
+
+卸载并清除元数据缓存，响应为 `204 No Content`。
+
+### 3.3 向量与标量检索（Search）
+
+```http
+POST /v1/search/{*path}
+```
+
+URL 示例：
+
+```http
+POST /v1/search/finance/reports
+```
+
+请求体：
+
+```json
+{
+  "vector": [0.034, -0.125, 0.892, 0.007],
+  "top_k": 10,
+  "filter": {
+    "and": [
+      { "field": "year", "op": "gte", "value": 2025 },
+      { "field": "department", "op": "eq", "value": "tech" }
+    ]
+  },
+  "columns": ["doc_id", "title"]
+}
+```
+
+过滤 AST 结构：
+
+- 逻辑分支：`"and": [...]`、`"or": [...]`、`"not": {...}`。
+- 比较谓词：
+  - `op`：`eq`、`neq`、`gt`、`gte`、`lt`、`lte` 或 `in`。
+  - `field`：字符串，表示目标字段。
+  - `value`：标量；使用 `in` 时为数组。
+
+响应（`200 OK`）：
+
+```json
+{
+  "took_ms": 18,
+  "total_hits": 10,
+  "hits": [
+    {
+      "id": "doc_83921",
+      "score": 0.9421,
+      "fields": {
+        "doc_id": "doc_83921",
+        "title": "2025 Q4 Infrastructure Review"
+      }
+    }
+  ]
+}
+```
+
+## 4. 查询执行流水线
+
+### 4.1 路由解析
+
+在内存中使用最长前缀匹配（LPM）基数树，将逻辑路径与活跃的 Mount 条目进行匹配，定位对应的 `MountHandle`。
+
+### 4.2 元数据跳过
+
+根据内存中的 Iceberg manifest 文件统计信息（min/max 边界）或 Parquet footer 对 JSON AST 过滤条件进行求值，立即裁剪无关的数据文件。
+
+### 4.3 向量扫描（HTTP Range 请求）
+
+通过 S3 字节范围请求读取候选 Parquet 文件，仅读取目标向量列的 column chunk。
+
+### 4.4 距离计算与 Top-K 堆
+
+使用 SIMD 加速的距离计算内核（Cosine／L2／IP）计算相似度，并以流式方式将结果写入容量受 `top_k` 限制的最小堆。
+
+### 4.5 两阶段投影（延迟读取）
+
+只有最终进入 Top-K 的行才触发针对性的字节范围请求，读取请求中指定的标量投影列（`columns`），避免宽行带来的额外网络开销。

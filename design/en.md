@@ -1,0 +1,263 @@
+# Tarn: Lakehouse Search Engine Design (MVP)
+
+## 1. Architectural overview
+
+Tarn adopts a three-tier decoupled model inspired by Linux VFS and Kubernetes storage primitives (PV/VolumeMount), separating physical cloud storage, logical namespaces, and vector compute.
+
+```text
+  [Physical Storage Tier (Source)]
+     s3-prod (Bucket: corp-lakehouse, Base: warehouse, Cred: IAM/Static)
+        │
+        ├── subpath: "finance/q3" ──┐
+        └── subpath: "algo/recall"  ──┼── [VFS Mount Mapping]
+                                      │
+  [Logical Namespace Tier (Mount / VFS)]
+     /finance/reports <───────────────┘ (Format: Iceberg, Metric: Cosine)
+        │
+  [Data Plane Query Execution (Search)]
+     POST /v1/search/finance/reports (Vector + JSON AST Filter -> HTTP Range)
+```
+
+Key architectural principles:
+
+- **Source (physical layer):** manages cloud endpoints, regions, connection pools, and credential lifecycles (IAM Role and AKSK), decoupled from table schemas.
+- **Mount (logical VFS layer):** maps a Source and subpath to a slash-separated logical path, binding the table format, vector column, distance metric, and cache TTL.
+- **Search (data plane layer):** performs purely logical queries without visibility into S3 credentials. It supports structured JSON AST filtering and HTTP Range-based vector scans.
+
+## 2. API routing conventions
+
+All endpoints use prefix routing (`/v1/{action}/{*path}`) to eliminate path ambiguity and maximize routing radix-tree lookup efficiency.
+
+| Verb | Path | Purpose |
+| --- | --- | --- |
+| `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source |
+| `GET` | `/v1/sources/{source_name}` | Inspect storage Source connectivity |
+| `DELETE` | `/v1/sources/{source_name}` | Remove a storage Source and release its connection pools |
+| `PUT` | `/v1/mounts/{*path}` | Mount a Source subpath to a logical namespace |
+| `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount and evict the metadata cache |
+| `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering |
+
+## 3. Detailed API contracts
+
+### 3.1 Physical source management (Source)
+
+#### Register or update a Source
+
+```http
+PUT /v1/sources/{source_name}
+```
+
+Request body:
+
+```json
+{
+  "provider": "s3",
+  "provider_config": {
+    "bucket": "corp-lakehouse",
+    "base_path": "warehouse",
+    "region": "us-west-2",
+    "endpoint": null,
+    "force_path_style": false,
+    "cred": {
+      "type": "iam"
+    }
+  }
+}
+```
+
+Supported `cred.type` values:
+
+- `iam`: use instance metadata credentials (IRSA, Task Role, or EC2 IMDS).
+- `static`: requires `access_key_id` and `secret_access_key`, with an optional `session_token`.
+- `anonymous`: for public read-only datasets.
+
+Response (`201 Created` / `200 OK`):
+
+```json
+{
+  "source_name": "corp-lakehouse",
+  "provider": "s3",
+  "status": "ready",
+  "created_at": 1793404800
+}
+```
+
+#### Inspect a Source
+
+```http
+GET /v1/sources/{source_name}
+```
+
+Inspect storage Source connectivity.
+
+#### Delete a Source
+
+```http
+DELETE /v1/sources/{source_name}
+```
+
+Remove the storage Source and release its connection pools.
+
+### 3.2 Logical mount management (Mount)
+
+#### Create or update a Mount
+
+```http
+PUT /v1/mounts/{*path}
+```
+
+URL example:
+
+```http
+PUT /v1/mounts/finance/reports
+```
+
+Request body:
+
+```json
+{
+  "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "vector_schema": {
+    "column": "embedding",
+    "metric": "cosine"
+  },
+  "cache_policy": {
+    "metadata_ttl_seconds": 300
+  }
+}
+```
+
+Field definitions:
+
+- `source`: registered Source identifier.
+- `subpath` (optional): subdirectory under the Source's `base_path`; defaults to `""`.
+- `format` (optional): `iceberg`, `parquet`, `milvus_backup`, or `auto`.
+- `vector_schema.column`: name of the target vector column.
+- `vector_schema.metric`: `cosine` (default), `l2`, or `ip` (inner product).
+- `cache_policy.metadata_ttl_seconds`: metadata cache TTL in seconds; `-1` pins the metadata statically without automatic expiration.
+
+Response (`201 Created`):
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "corp-lakehouse",
+  "format": "iceberg",
+  "status": "ready",
+  "snapshot_id": 8392104928193821,
+  "vector_schema": {
+    "column": "embedding",
+    "dimension": 1536,
+    "metric": "cosine"
+  },
+  "schema": {
+    "fields": [
+      { "name": "doc_id", "type": "string", "nullable": false },
+      { "name": "title", "type": "string", "nullable": true },
+      { "name": "year", "type": "int32", "nullable": true },
+      { "name": "department", "type": "string", "nullable": true },
+      { "name": "embedding", "type": "fixed_size_list[1536, float32]", "nullable": false }
+    ]
+  },
+  "stats": {
+    "total_data_files": 16,
+    "total_records": 1200000
+  }
+}
+```
+
+#### Get Mount metadata
+
+```http
+GET /v1/mounts/{*path}
+```
+
+Returns `200 OK` with the schema and status payload shown above.
+
+#### Delete a Mount
+
+```http
+DELETE /v1/mounts/{*path}
+```
+
+Unmounts the path and evicts its metadata cache. Returns `204 No Content`.
+
+### 3.3 Vector and scalar search (Search)
+
+```http
+POST /v1/search/{*path}
+```
+
+URL example:
+
+```http
+POST /v1/search/finance/reports
+```
+
+Request body:
+
+```json
+{
+  "vector": [0.034, -0.125, 0.892, 0.007],
+  "top_k": 10,
+  "filter": {
+    "and": [
+      { "field": "year", "op": "gte", "value": 2025 },
+      { "field": "department", "op": "eq", "value": "tech" }
+    ]
+  },
+  "columns": ["doc_id", "title"]
+}
+```
+
+Filter AST structure:
+
+- Logical branches: `"and": [...]`, `"or": [...]`, and `"not": {...}`.
+- Comparison predicates:
+  - `op`: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, or `in`.
+  - `field`: string identifying the target field.
+  - `value`: scalar, or an array when using `in`.
+
+Response (`200 OK`):
+
+```json
+{
+  "took_ms": 18,
+  "total_hits": 10,
+  "hits": [
+    {
+      "id": "doc_83921",
+      "score": 0.9421,
+      "fields": {
+        "doc_id": "doc_83921",
+        "title": "2025 Q4 Infrastructure Review"
+      }
+    }
+  ]
+}
+```
+
+## 4. Query execution pipeline
+
+### 4.1 Route resolution
+
+Match the logical path against active Mount entries using an in-memory longest-prefix-match (LPM) radix tree to locate the corresponding `MountHandle`.
+
+### 4.2 Metadata skipping
+
+Evaluate the JSON AST filter against in-memory Iceberg manifest file statistics (min/max bounds) or Parquet footers, and immediately prune irrelevant data files.
+
+### 4.3 Vector scan (HTTP Range requests)
+
+Read candidate Parquet files using S3 byte-range requests that target only the column chunks for the vector column.
+
+### 4.4 Distance calculation and Top-K heap
+
+Use SIMD-accelerated distance kernels (Cosine/L2/IP) to compute similarities, streaming results into a bounded min-heap of size `top_k`.
+
+### 4.5 Two-stage projection (lazy fetching)
+
+Only the final Top-K rows trigger targeted byte-range fetches for the requested scalar projection columns (`columns`), preventing network overhead from wide rows.
