@@ -13,10 +13,12 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 - 根 `tarn` package 同时作为可执行程序和 workspace 根。
 - `tarn-core` 持有与传输协议无关的领域类型。
 - `tarn-catalog` 定义带版本的控制面对象 key 布局、current 提交指针和删除/重建状态机。
-- `tarn-storage` 校验并解析 bucket 内的对象位置。
+- `tarn-storage` 校验并解析 bucket 内的对象位置，并负责物理对象访问。
 - 保留现有启动行为，包括 Clap、Tokio、tracing、配置测试和 `tarn.toml` 配置契约。
 
-**尚未实现：** 元数据 repository 与条件写入、OpenDAL 客户端、命名空间路由、表格式读取、检索执行和 HTTP 服务。下文的位置是扩展点，不代表现有能力。
+**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上遵循 catalog 提交协议的 Source 仓库（`tarn-catalog/repository.rs`），以及暴露 Source API 的 axum HTTP 服务（`src/transport/http/`）。
+
+**尚未实现：** Mount 仓库、命名空间路由、表格式读取和检索执行。下文的位置是扩展点，不代表现有能力。
 
 ## 2. 当前目录结构
 
@@ -36,18 +38,22 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 │   │   └── src/
 │   │       ├── lib.rs
 │   │       ├── layout.rs      # 分 generation 的不可变版本与 current key
-│   │       └── model.rs       # current 信封、删除/重建状态机
+│   │       ├── model.rs       # current 信封、删除/重建状态机
+│   │       └── repository.rs  # Source 读取与协议化提交
 │   └── tarn-storage/
 │       └── src/
 │           ├── lib.rs
-│           └── location.rs    # 安全的 base_path + subpath + 对象 key 解析
+│           ├── location.rs    # 安全的 base_path + subpath + 对象 key 解析
+│           └── opendal.rs     # 带条件写语义的 OpenDAL 存储
 ├── design/
 │   ├── en.md / ch.md          # 产品与 API 设计
 │   ├── arch.md / arch.zh-CN.md
 │   └── catalog.md / catalog.zh-CN.md
 ├── src/
 │   ├── config.rs              # 启动配置加载和校验
-│   └── main.rs                # CLI、tracing、启动和后续依赖组装
+│   ├── main.rs                # CLI、tracing、启动和依赖组装
+│   └── transport/
+│       └── http/              # axum 路由、Source handler、DTO 与错误映射
 └── tarn.example.toml
 ```
 
@@ -83,10 +89,7 @@ _tarn/v1/mounts/<encoded-path>/generations/<generation>/versions/<version>.json
 
 Source 名或 Mount 路径经百分号编码后只占一个 key 段。例如 `/finance/reports` 转为 `%2Ffinance%2Freports`。current 记录 active 或 tombstone 状态、generation、版本对象位置和 operation ID；同名重建使用新 generation，不覆盖旧版本对象。
 
-已实现 `layout.rs` 的对象 key 契约和 `model.rs` 的纯提交状态转换。后续增加：
-
-- `repository.rs`：Source/Mount 的读取、列举、创建、更新和删除。
-- `opendal.rs`：对象存储适配器及条件写入语义。
+已实现 `layout.rs` 的对象 key 契约、`model.rs` 的纯提交状态转换，以及 `repository.rs` 的 Source 读取与协议化提交（Mount 操作随 Mount 落地），提交经由 `tarn-storage` 提供的对象存储完成；catalog crate 自身不携带任何存储 SDK 依赖。
 
 `v1` 表示 key 命名空间版本，每种记录也带显式 schema 版本。创建与更新必须先写不可变版本，再通过 current ETag 条件切换发布。状态机本身不提供跨节点互斥，普通覆盖写不等于 CAS。MVP 只保证单实体提交，不承诺跨 Source/Mount 事务。
 
@@ -96,19 +99,19 @@ Source 名或 Mount 路径经百分号编码后只占一个 key 段。例如 `/f
 
 负责物理对象访问与 bucket 内位置，不理解逻辑 Mount 路由或查询语义。
 
-- `StorageLocation` 从 `ProviderConfig` 得到 bucket 和规范化 base path。
+- `StorageLocation` 从 `SourceSpec` 得到 bucket 和规范化 base path（`fs` 的 root 充当容器；`ram` 没有物理位置）。
 - `ObjectLocation` 表示对象 key，始终使用 `/`，与宿主操作系统无关。
 - 启动配置的 `base_path` 允许首尾 `/` 和冗余 `.` 段；Mount subpath 与对象 key 则采用严格规则，拒绝绝对路径、空段、歧义段、反斜杠、NUL 和 `..` 穿越。
-- 后续 OpenDAL operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
+- `opendal.rs` 承载带条件写语义的 OpenDAL 对象存储，满足 catalog 提交协议的要求：S3 使用服务端 `If-None-Match: *` / `If-Match` 条件写；`ram` 和 `fs` 用锁串行化写入者（分别为进程级互斥锁和主机级文件锁），并以内容哈希 token 做比较。已注册 Source 的数据面 operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
 - 由调用方解析物理位置；查询层不得接收或处理 Source 凭证。
 
-在有真实、可测试的客户端实现前，不引入对象存储 SDK。
+`OpenDAL` SDK 由此处率先引入，背后是真实、经过测试的条件写客户端；数据面读取客户端在实现后再加入。
 
 ### 根 `tarn` 可执行程序
 
 负责进程相关事项：CLI 参数、TOML 加载、tracing、HTTP 传输和依赖组装。`config.rs` 可以复用 `SourceSpec` 作为 catalog 启动配置，但不得再次成为 Source 领域类型的所有者。
 
-后续 HTTP 请求/响应类型放在 `src/transport/http/`，在边界转换到领域类型。启动错误、HTTP 状态映射与存储错误不得混为一谈。
+HTTP 请求/响应类型放在 `src/transport/http/`，在边界转换到领域类型。启动错误、HTTP 状态映射与存储错误不混为一谈：handler 将 `RepoError` 映射到稳定分类（`NotFound`、`Conflict`、`InvalidInput`、`Unavailable`、`Internal`）。
 
 ## 4. 规划中的执行 crate
 
@@ -148,7 +151,7 @@ tarn-query/src/
 
 ```text
                          ┌──► tarn-storage ──► tarn-core
-根 tarn / bootstrap ─────┼──► tarn-catalog ──► tarn-core
+根 tarn / bootstrap ─────┼──► tarn-catalog ──► tarn-storage
                          ├──► tarn-namespace ─► tarn-core
                          ├──► tarn-query ─────► tarn-core
                          └──► tarn-format-* ──► tarn-core
@@ -157,6 +160,7 @@ tarn-query/src/
 未来的格式适配器可以依赖 `tarn-storage` 访问对象，并向查询层提供规划/扫描接口。具体组装必须遵守一条底线：底层存储与格式代码不得依赖 HTTP 可执行程序或查询编排。
 
 - `tarn-core` 不依赖其他内部 crate。
+- `tarn-catalog` 依赖 `tarn-storage` 获取对象存储，不得直接引入 OpenDAL 或任何存储 SDK。
 - Catalog、storage、namespace 和 format 代码不依赖 HTTP。
 - 查询编排消费逻辑 Mount 与通用执行契约，不接触凭证或 HTTP 请求。
 - trait 靠近消费方或所属抽象；不要为了解除循环而把所有 trait 放进 core。

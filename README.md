@@ -6,7 +6,7 @@ Tarn is a search engine for the Lakehouse. It aims to provide a unified logical 
 
 Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates physical storage, logical mounts, and query execution. Queries target logical paths without exposing the location or credentials of the underlying object storage.
 
-> **Project status**: Tarn is currently in the MVP design stage. This repository contains design documents and an initial Rust project. The HTTP service and search pipeline described below are not yet implemented. The API examples illustrate the intended interface rather than currently available functionality.
+> **Project status**: Tarn is in early development. The Source control plane is working end to end: Sources are registered in an object-storage catalog through an atomic, optimistic-concurrency commit protocol, and the HTTP service exposes the Source API below. Mounts, the search pipeline, and the endpoints described for them are still design-stage.
 
 ## Core Design Principles
 
@@ -61,7 +61,7 @@ Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates p
 
 ### Prerequisites
 
-- Rust 1.85 or later (the project uses Rust 2024 edition)
+- Rust 1.89 or later (the project uses Rust 2024 edition)
 - Cargo
 
 ### Local Development
@@ -72,7 +72,7 @@ cargo run
 cargo test --workspace
 ```
 
-The binary currently loads the startup configuration and prints a catalog storage summary; it does not start an HTTP server yet.
+The server loads the startup configuration, initializes the catalog in the configured object storage, and serves the Source API on `127.0.0.1:8080` by default (see the `[server]` section below). `provider = "ram"` keeps all metadata in process memory, which is handy for trying the API without any storage setup.
 
 ## Configuration
 
@@ -82,9 +82,17 @@ On startup, Tarn reads a TOML configuration file. The path is resolved in the fo
 2. `TARN_CONFIG` environment variable
 3. `tarn.toml` in the working directory (default)
 
-The `catalog` section defines the object storage that holds Tarn's own control-plane metadata. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim:
+The optional `server` section sets the HTTP listener:
 
 ```toml
+[server]
+bind = "127.0.0.1:8080"
+```
+
+The `catalog` section defines the object storage that holds Tarn's own control-plane metadata. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
+
+```toml
+# S3 and S3-compatible stores (MinIO, OSS, R2, ...)
 [catalog]
 provider = "s3"
 
@@ -95,27 +103,39 @@ region = "us-west-2"
 
 [catalog.provider_config.cred]
 type = "iam"
+
+# A local directory (single-host: catalog writers are serialized with a
+# file lock, sharing the root across hosts is not supported)
+[catalog]
+provider = "fs"
+
+[catalog.provider_config]
+root = "/tmp/tarn-data"
+
+# Process-local memory for tests and development; metadata is lost on restart
+[catalog]
+provider = "ram"
 ```
 
-Credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
+For `s3`, credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
 
-## API Design
+The catalog commit protocol (immutable version objects plus conditional `current.json` swaps) is described in the [Catalog design](design/catalog.md). On S3 the conditions run server-side (`If-None-Match: *` / `If-Match` on the ETag); `ram` and `fs` serialize writers with a lock, so they are scoped to a single process and a single host respectively.
 
-All planned endpoints use `/v1/{action}/{*path}` prefix routing:
+## API
 
-| Method | Path | Purpose |
-| --- | --- | --- |
-| `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source |
-| `GET` | `/v1/sources/{source_name}` | Check Source connectivity |
-| `DELETE` | `/v1/sources/{source_name}` | Delete a Source and release its connection resources |
-| `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount |
-| `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path and evict its metadata cache |
-| `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering |
+All endpoints use `/v1/{action}/{*path}` prefix routing. The Source endpoints below are implemented; the Mount and Search endpoints are still design-stage.
+
+| Method | Path | Purpose | Status |
+| --- | --- | --- | --- |
+| `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source | Implemented |
+| `GET` | `/v1/sources/{source_name}` | Check Source connectivity | Implemented |
+| `DELETE` | `/v1/sources/{source_name}` | Delete a Source and release its connection resources | Implemented |
+| `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Planned |
+| `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema | Planned |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path and evict its metadata cache | Planned |
+| `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering | Planned |
 
 ### 1. Register a Source
-
-The following example shows the intended request format. The server's default listening address has not yet been defined.
 
 ```bash
 curl -X PUT http://localhost:8080/v1/sources/s3-prod \
@@ -133,9 +153,20 @@ curl -X PUT http://localhost:8080/v1/sources/s3-prod \
   }'
 ```
 
-The planned credential types are `iam`, `static`, and `anonymous`. See the design documents for static credential fields and complete response formats.
+The first registration answers `201 Created`, updates answer `200 OK`, and responses never echo credentials:
 
-### 2. Mount a Table
+```json
+{
+  "source_name": "s3-prod",
+  "provider": "s3",
+  "status": "ready",
+  "created_at": 1793404800
+}
+```
+
+`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. `DELETE` answers `204 No Content` and tombstones the record; re-registering the same name later starts a new generation, so stale writers of the old incarnation can never revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
+
+### 2. Mount a Table (planned)
 
 ```bash
 curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
@@ -156,7 +187,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 
 The planned `format` values are `iceberg`, `parquet`, `milvus_backup`, and `auto`. Supported distance metrics are `cosine`, `l2`, and `ip`.
 
-### 3. Execute a Search
+### 3. Execute a Search (planned)
 
 ```bash
 curl -X POST http://localhost:8080/v1/search/finance/reports \
@@ -183,14 +214,16 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 ├── Cargo.toml             # Workspace and executable configuration
 ├── crates/
 │   ├── tarn-core/         # Domain types: Source, Mount, query and schema
-│   ├── tarn-catalog/      # Immutable metadata versions and current commit pointers
-│   └── tarn-storage/      # Bucket-relative object-location handling
+│   ├── tarn-catalog/      # Object layout, commit state machine, Source repository
+│   └── tarn-storage/      # Object locations + OpenDAL store (conditional writes)
 ├── design/
 │   ├── en.md / ch.md      # Product and API design
-│   └── arch.md / arch.zh-CN.md
+│   ├── arch.md / arch.zh-CN.md
+│   └── catalog.md / catalog.zh-CN.md
 ├── src/
 │   ├── config.rs          # Startup configuration
-│   └── main.rs            # Entry point and dependency assembly
+│   ├── main.rs            # Entry point and dependency assembly
+│   └── transport/http/    # axum router, DTOs, handlers, error mapping
 └── tarn.example.toml      # Commented configuration template
 ```
 

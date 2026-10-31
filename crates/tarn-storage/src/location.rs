@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use tarn_core::source::ProviderConfig;
+use tarn_core::source::SourceSpec;
 
 /// A bucket-relative object location, always serialized with `/` separators.
 ///
@@ -58,20 +58,35 @@ pub struct StorageLocation {
 }
 
 impl StorageLocation {
-    /// Derive a storage root from startup or Source configuration.
+    /// Derive a storage root from a Source configuration.
     ///
     /// # Errors
-    /// Returns an error when the bucket or base path is invalid.
-    pub fn from_provider_config(config: &ProviderConfig) -> Result<Self, InvalidObjectPath> {
-        if config.bucket.trim().is_empty() || config.bucket.contains('/') {
-            return Err(InvalidObjectPath::InvalidBucket);
+    /// Returns an error when the bucket or root is invalid, or when the
+    /// provider has no physical location at all (`ram`).
+    pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, InvalidObjectPath> {
+        match spec {
+            SourceSpec::S3(config) => {
+                if config.bucket.trim().is_empty() || config.bucket.contains('/') {
+                    return Err(InvalidObjectPath::InvalidBucket);
+                }
+                Ok(Self {
+                    bucket: config.bucket.clone(),
+                    base: ObjectLocation {
+                        key: normalize_base_path(&config.base_path)?,
+                    },
+                })
+            }
+            SourceSpec::Fs(config) => {
+                validate_fs_root(&config.root)?;
+                Ok(Self {
+                    // The filesystem root plays the role of the bucket: it is
+                    // the container every object key is resolved against.
+                    bucket: config.root.clone(),
+                    base: ObjectLocation { key: String::new() },
+                })
+            }
+            SourceSpec::Ram => Err(InvalidObjectPath::NoPhysicalLocation),
         }
-        Ok(Self {
-            bucket: config.bucket.clone(),
-            base: ObjectLocation {
-                key: normalize_base_path(&config.base_path)?,
-            },
-        })
     }
 
     #[must_use]
@@ -101,6 +116,10 @@ impl StorageLocation {
 pub enum InvalidObjectPath {
     #[error("bucket must be non-empty and must not contain '/'")]
     InvalidBucket,
+    #[error("fs root must be a non-empty path without '..' segments, backslashes or NUL bytes")]
+    InvalidRoot,
+    #[error("provider 'ram' has no physical storage location")]
+    NoPhysicalLocation,
     #[error("object key must not be absolute")]
     Absolute,
     #[error("object key segments must not be empty, '.' or '..'")]
@@ -130,6 +149,18 @@ fn normalize_base_path(path: &str) -> Result<String, InvalidObjectPath> {
         }
     }
     Ok(segments.join("/"))
+}
+
+/// Filesystem roots keep their absolute/relative shape (unlike bucket-relative
+/// base paths), so they get their own validation instead of `normalize_base_path`.
+fn validate_fs_root(root: &str) -> Result<(), InvalidObjectPath> {
+    if root.trim().is_empty() {
+        return Err(InvalidObjectPath::InvalidRoot);
+    }
+    if root.contains(['\\', '\0']) || root.split('/').any(|segment| segment == "..") {
+        return Err(InvalidObjectPath::InvalidRoot);
+    }
+    Ok(())
 }
 
 fn normalize(path: &str, kind: PathKind) -> Result<String, InvalidObjectPath> {
@@ -170,17 +201,17 @@ fn normalize(path: &str, kind: PathKind) -> Result<String, InvalidObjectPath> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tarn_core::source::Credentials;
+    use tarn_core::source::{Credentials, S3ProviderConfig, SourceSpec};
 
     fn location(base_path: &str) -> StorageLocation {
-        StorageLocation::from_provider_config(&ProviderConfig {
+        StorageLocation::from_source_spec(&SourceSpec::S3(S3ProviderConfig {
             bucket: "lakehouse".into(),
             base_path: base_path.into(),
             region: None,
             endpoint: None,
             force_path_style: false,
             cred: Credentials::Anonymous,
-        })
+        }))
         .unwrap()
     }
 
@@ -228,5 +259,34 @@ mod tests {
         let root = location("warehouse/finance");
         assert!(root.resolve("reports", "../../secrets").is_err());
         assert!(ObjectLocation::new("").is_err());
+    }
+
+    #[test]
+    fn fs_roots_act_as_the_container_and_ram_has_no_location() {
+        let fs = StorageLocation::from_source_spec(&SourceSpec::Fs(
+            tarn_core::source::FsProviderConfig {
+                root: "/tmp/tarn-data".into(),
+            },
+        ))
+        .unwrap();
+        assert_eq!(fs.bucket(), "/tmp/tarn-data");
+        assert_eq!(
+            fs.resolve("finance", "part-00001.parquet")
+                .unwrap()
+                .as_str(),
+            "finance/part-00001.parquet"
+        );
+
+        let bad_root = StorageLocation::from_source_spec(&SourceSpec::Fs(
+            tarn_core::source::FsProviderConfig {
+                root: "/tmp/../secrets".into(),
+            },
+        ));
+        assert_eq!(bad_root.unwrap_err(), InvalidObjectPath::InvalidRoot);
+
+        assert_eq!(
+            StorageLocation::from_source_spec(&SourceSpec::Ram).unwrap_err(),
+            InvalidObjectPath::NoPhysicalLocation
+        );
     }
 }

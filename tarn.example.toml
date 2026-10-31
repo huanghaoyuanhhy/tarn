@@ -4,11 +4,17 @@
 # never land in the repo). Resolution order: --config <path> → TARN_CONFIG
 # env var → tarn.toml in the working directory.
 
+[server]
+# HTTP listener; defaults to "127.0.0.1:8080"
+bind = "127.0.0.1:8080"
+
 [catalog]
 # Object storage that holds the catalog metadata. Fields mirror the Source API
-# request body (PUT /v1/sources/{source_name}). Currently only
-# provider = "s3" is supported, including S3-compatible stores such as
-# MinIO, OSS, and R2.
+# request body (PUT /v1/sources/{source_name}). Supported providers:
+#   - "s3": S3 and S3-compatible stores (MinIO, OSS, R2, ...)
+#   - "fs": a local directory (single host; catalog writers are serialized
+#           with a file lock, sharing the root across hosts is unsupported)
+#   - "ram": process-local memory for tests and development
 provider = "s3"
 
 [catalog.provider_config]
@@ -37,3 +43,14 @@ type = "iam"
 # Public read-only datasets:
 # [catalog.provider_config.cred]
 # type = "anonymous"
+
+# Local filesystem catalog (replace the s3 blocks above with):
+# [catalog]
+# provider = "fs"
+#
+# [catalog.provider_config]
+# root = "/tmp/tarn-data"
+
+# In-memory catalog (metadata is lost on restart):
+# [catalog]
+# provider = "ram"

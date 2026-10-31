@@ -18,7 +18,7 @@ The MVP targets:
 
 The MVP **does not provide multi-entity transactions across Sources, across Mounts, or between Sources and Mounts**. A global lock or global current must not be used to imply otherwise.
 
-The current implementation provides object layout, persistence envelopes and pure state transitions. The OpenDAL repository and real backend conditional writes remain to be implemented and verified.
+The current implementation provides object layout, persistence envelopes, pure state transitions, the OpenDAL object store (in `tarn-storage`), the Source repository and the Source HTTP API. On S3 the conditional writes run server-side (`If-None-Match: *` / `If-Match`); `ram` and `fs` use lock-serialized writes with content-hash tokens, scoped to one process and one host respectively. Per-vendor conditional-write behavior of concrete S3-compatible services still requires verification against each declared backend.
 
 ## 2. Why current is needed
 

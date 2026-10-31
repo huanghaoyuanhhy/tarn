@@ -312,6 +312,23 @@ impl CommitPointer {
             CommitState::Tombstone { .. } => None,
         }
     }
+
+    #[must_use]
+    pub const fn active_generation(&self) -> Option<Generation> {
+        match self.state {
+            CommitState::Active { generation, .. } => Some(generation),
+            CommitState::Tombstone { .. } => None,
+        }
+    }
+
+    /// The immutable version object this pointer publishes, if active.
+    #[must_use]
+    pub fn active_record_key(&self) -> Option<&str> {
+        match &self.state {
+            CommitState::Active { record_key, .. } => Some(record_key),
+            CommitState::Tombstone { .. } => None,
+        }
+    }
 }
 
 impl EntityKey {

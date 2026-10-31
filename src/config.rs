@@ -1,7 +1,7 @@
 //! Startup configuration.
 //!
 //! The `catalog` section describes the object storage that holds Tarn's own
-//! control-plane metadata. Its fields mirror the Source API request body
+//! control-plane metadata. Its shape mirrors the Source API request body
 //! (`PUT /v1/sources/{source_name}`) from the design document, so the same
 //! storage can later be registered as a Source verbatim.
 
@@ -10,18 +10,38 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use serde::Deserialize;
-use tarn_core::source::{Credentials, SourceSpec};
+use tarn_core::source::SourceSpec;
 
 /// Top-level startup configuration.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    /// HTTP listener settings.
+    #[serde(default)]
+    pub server: ServerConfig,
     /// Object storage that holds the catalog metadata.
-    pub catalog: CatalogConfig,
+    pub catalog: SourceSpec,
 }
 
-/// The catalog's object storage configuration, mirroring the Source API request body.
-pub type CatalogConfig = SourceSpec;
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    /// Socket address the HTTP service binds to.
+    #[serde(default = "default_bind")]
+    pub bind: String,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind: default_bind(),
+        }
+    }
+}
+
+fn default_bind() -> String {
+    "127.0.0.1:8080".into()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -41,6 +61,9 @@ pub enum ConfigError {
 
 impl Config {
     /// Read the config from `path`; fails fast on parse or validation errors.
+    ///
+    /// # Errors
+    /// Returns `ConfigError` for unreadable, unparsable or invalid config.
     pub async fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = fs::read_to_string(path)
             .await
@@ -67,34 +90,18 @@ impl Config {
         Ok(config)
     }
 
-    /// Fail fast at startup: required fields non-empty, static credentials complete.
+    /// Fail fast at startup: semantic requirements of the catalog provider.
     fn validate(&self) -> Result<(), ConfigError> {
-        let pc = &self.catalog.provider_config;
-        if pc.bucket.trim().is_empty() {
-            return Err(ConfigError::Invalid(
-                "provider_config.bucket must not be empty".into(),
-            ));
-        }
-        if let Credentials::Static {
-            access_key_id,
-            secret_access_key,
-            ..
-        } = &pc.cred
-        {
-            if access_key_id.trim().is_empty() || secret_access_key.trim().is_empty() {
-                return Err(ConfigError::Invalid(
-                    "cred.type = static requires non-empty access_key_id and secret_access_key"
-                        .into(),
-                ));
-            }
-        }
-        Ok(())
+        self.catalog
+            .validate()
+            .map_err(|err| ConfigError::Invalid(err.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarn_core::source::{Credentials, S3ProviderConfig};
 
     #[test]
     fn parses_minimal_iam_config() {
@@ -113,19 +120,17 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(config.catalog.provider.as_str(), "s3");
-        assert_eq!(config.catalog.provider_config.bucket, "corp-lakehouse");
-        assert_eq!(config.catalog.provider_config.base_path, "");
-        assert_eq!(
-            config.catalog.provider_config.region.as_deref(),
-            Some("us-west-2")
-        );
-        assert_eq!(config.catalog.provider_config.endpoint, None);
-        assert!(!config.catalog.provider_config.force_path_style);
-        assert!(matches!(
-            config.catalog.provider_config.cred,
-            Credentials::Iam
-        ));
+        let SourceSpec::S3(pc) = &config.catalog else {
+            panic!("expected s3 provider");
+        };
+        assert_eq!(pc.bucket, "corp-lakehouse");
+        assert_eq!(pc.base_path, "");
+        assert_eq!(pc.region.as_deref(), Some("us-west-2"));
+        assert_eq!(pc.endpoint, None);
+        assert!(!pc.force_path_style);
+        assert!(matches!(pc.cred, Credentials::Iam));
+        // Defaults apply without a [server] section.
+        assert_eq!(config.server.bind, "127.0.0.1:8080");
     }
 
     #[test]
@@ -148,7 +153,9 @@ mod tests {
         )
         .unwrap();
 
-        let pc = &config.catalog.provider_config;
+        let SourceSpec::S3(pc) = &config.catalog else {
+            panic!("expected s3 provider");
+        };
         assert_eq!(pc.base_path, "warehouse");
         match &pc.cred {
             Credentials::Static {
@@ -183,16 +190,19 @@ mod tests {
         )
         .unwrap();
 
-        assert!(matches!(
-            config.catalog.provider_config.cred,
-            Credentials::Anonymous
-        ));
+        let SourceSpec::S3(pc) = &config.catalog else {
+            panic!("expected s3 provider");
+        };
+        assert!(matches!(pc.cred, Credentials::Anonymous));
     }
 
     #[test]
     fn parses_s3_compatible_endpoint() {
         let config = Config::parse(
             r#"
+            [server]
+            bind = "127.0.0.1:9100"
+
             [catalog]
             provider = "s3"
 
@@ -209,11 +219,41 @@ mod tests {
         )
         .unwrap();
 
-        let pc = &config.catalog.provider_config;
+        let SourceSpec::S3(pc) = &config.catalog else {
+            panic!("expected s3 provider");
+        };
         assert_eq!(pc.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
         assert!(pc.force_path_style);
         assert_eq!(pc.region, None);
         assert_eq!(pc.cred.kind(), "static");
+        assert_eq!(config.server.bind, "127.0.0.1:9100");
+    }
+
+    #[test]
+    fn parses_ram_and_fs_providers() {
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "ram"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.catalog.provider_name(), "ram");
+
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "fs"
+
+            [catalog.provider_config]
+            root = "/tmp/tarn-data"
+            "#,
+        )
+        .unwrap();
+        let SourceSpec::Fs(fs) = &config.catalog else {
+            panic!("expected fs provider");
+        };
+        assert_eq!(fs.root, "/tmp/tarn-data");
     }
 
     #[test]
@@ -289,6 +329,20 @@ mod tests {
     }
 
     #[test]
+    fn rejects_empty_fs_root() {
+        let err = Config::parse(
+            r#"
+            [catalog]
+            provider = "fs"
+            [catalog.provider_config]
+            root = "  "
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
     fn rejects_blank_static_credentials() {
         let err = Config::parse(
             r#"
@@ -309,5 +363,18 @@ mod tests {
     #[test]
     fn example_template_stays_valid() {
         Config::parse(include_str!("../tarn.example.toml")).unwrap();
+    }
+
+    #[test]
+    fn s3_provider_config_round_trips_through_validation() {
+        let spec = SourceSpec::S3(S3ProviderConfig {
+            bucket: "corp-lakehouse".into(),
+            base_path: String::new(),
+            region: None,
+            endpoint: None,
+            force_path_style: false,
+            cred: Credentials::Iam,
+        });
+        assert!(spec.validate().is_ok());
     }
 }

@@ -1,16 +1,21 @@
-//! Tarn entry point: currently only loads the startup configuration; the HTTP
-//! service is not implemented yet.
+//! Tarn entry point: loads the startup configuration, initializes the catalog
+//! over object storage and serves the HTTP API.
 
 mod config;
+mod transport;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
+use tarn_catalog::repository::SourceRepository;
+use tarn_storage::opendal::ObjectStore;
+use transport::http::{AppState, router};
 
 /// Tarn command-line arguments.
 #[derive(Parser)]
@@ -52,18 +57,33 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let path = &args.config;
     let config = Config::load(path).await?;
 
-    let catalog = &config.catalog;
-    let pc = &catalog.provider_config;
-    info!(path = %path.display(), "loaded config");
-    info!(
-        provider = catalog.provider.as_str(),
-        bucket = %pc.bucket,
-        base_path = %pc.base_path,
-        region = ?pc.region,
-        endpoint = ?pc.endpoint,
-        force_path_style = pc.force_path_style,
-        cred = pc.cred.kind(),
-        "catalog configured",
-    );
+    let provider = config.catalog.provider_name();
+    info!(path = %path.display(), provider, "loaded config");
+    match &config.catalog {
+        tarn_core::source::SourceSpec::S3(pc) => info!(
+            bucket = %pc.bucket,
+            base_path = %pc.base_path,
+            region = ?pc.region,
+            endpoint = ?pc.endpoint,
+            force_path_style = pc.force_path_style,
+            cred = pc.cred.kind(),
+            "catalog configured"
+        ),
+        tarn_core::source::SourceSpec::Fs(fs) => info!(root = %fs.root, "catalog configured"),
+        tarn_core::source::SourceSpec::Ram => info!("catalog configured"),
+    }
+
+    let store = ObjectStore::from_source_spec(&config.catalog)?;
+    let catalog = SourceRepository::new(store);
+    // The epoch is generated for a fresh catalog and only changes when the
+    // whole catalog is deliberately reinitialized (design/catalog.md §4).
+    let epoch = uuid::Uuid::new_v4().simple().to_string();
+    catalog.init_catalog(&epoch).await?;
+    info!(%epoch, "catalog initialized");
+
+    let app = router(Arc::new(AppState { catalog }));
+    let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
+    info!(bind = %config.server.bind, "tarn listening");
+    axum::serve(listener, app).await?;
     Ok(())
 }

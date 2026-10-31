@@ -1,6 +1,10 @@
 //! Physical object-storage concerns.
 //!
-//! This crate handles bucket-relative locations. It does not interpret logical
-//! mount paths, table formats, or queries.
+//! This crate owns object access: bucket-relative locations and the
+//! `OpenDAL` operator with the conditional-write semantics the catalog commit
+//! protocol needs. It does not interpret logical mount paths, table formats,
+//! or queries, and it never exposes credentials beyond what a caller's config
+//! already contains.
 
 pub mod location;
+pub mod opendal;

@@ -1,0 +1,366 @@
+//! `OpenDAL` adapter carrying the conditional-write semantics the catalog
+//! commit protocol requires ([Catalog 设计](../../design/catalog.md)).
+//!
+//! Two kinds of backends exist:
+//!
+//! - `Native` (S3 and compatible stores): create and replace `current.json`
+//!   with server-side conditions (`if_not_exists` / `if_match` on the `ETag`).
+//!   Whether a concrete S3-compatible vendor honors these conditions must be
+//!   verified per backend; see design/catalog.md §8.
+//! - `Guarded` (`ram`, `fs`): `OpenDAL` offers atomic create but no `ETag` CAS, so
+//!   conditional writes are serialized by a lock and the token is a content
+//!   hash. For `ram` the lock is process-wide (a memory store is inherently
+//!   single-process); for `fs` it is a `flock` on a lock file, valid for all
+//!   cooperating processes on one host but not across hosts or NFS.
+
+use std::path::{Path, PathBuf};
+
+use opendal::options::{ReadOptions, WriteOptions};
+use opendal::services::{Fs, Memory, S3};
+use opendal::{Error, ErrorKind, Operator};
+use sha2::{Digest, Sha256};
+use tarn_core::source::{Credentials, SourceSpec};
+use tokio::sync::Mutex;
+
+/// Lock file guarding conditional writes on `fs` backends. It lives inside the
+/// catalog namespace and must never be treated as data: it is not a `.json`
+/// version key, and cleanup must not delete it while writers are running.
+pub const WRITER_LOCK_KEY: &str = "_tarn/v1/.writer.lock";
+
+const READ_RACE_ATTEMPTS: usize = 4;
+
+/// Opaque commit token captured when an object is read and replayed when the
+/// object is conditionally replaced. Either a real `ETag` (native backends) or a
+/// content hash (guarded backends).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreToken(String);
+
+impl StoreToken {
+    fn from_content(bytes: &[u8]) -> Self {
+        let digest = Sha256::digest(bytes);
+        let hex = digest
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        Self(hex)
+    }
+
+    fn from_etag(etag: String) -> Self {
+        Self(etag)
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// An object read from the store together with the token needed to replace it.
+#[derive(Clone, Debug)]
+pub struct StoredObject {
+    pub bytes: Vec<u8>,
+    pub token: StoreToken,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StoreError {
+    #[error("another writer changed the object first (condition not match)")]
+    ConditionNotMatch,
+    #[error("object store backend error: {0}")]
+    Backend(#[from] Error),
+    #[error("storage worker task failed: {0}")]
+    Task(String),
+}
+
+/// Build the `OpenDAL` operator for any supported provider. Fails fast on
+/// structurally invalid provider configuration; never touches the network.
+///
+/// # Errors
+/// Returns the `OpenDAL` builder error when the provider config is rejected.
+pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
+    match spec {
+        SourceSpec::S3(config) => {
+            let mut builder = S3::default().bucket(&config.bucket);
+            if !config.base_path.is_empty() {
+                builder = builder.root(&config.base_path);
+            }
+            if let Some(region) = &config.region {
+                builder = builder.region(region);
+            }
+            if let Some(endpoint) = &config.endpoint {
+                builder = builder.endpoint(endpoint);
+            }
+            // `force_path_style` mirrors the AWS SDK flag: false means
+            // virtual-hosted addressing, true keeps the path-style default.
+            if !config.force_path_style {
+                builder = builder.enable_virtual_host_style();
+            }
+            match &config.cred {
+                Credentials::Static {
+                    access_key_id,
+                    secret_access_key,
+                    session_token,
+                } => {
+                    builder = builder
+                        .access_key_id(access_key_id)
+                        .secret_access_key(secret_access_key);
+                    if let Some(token) = session_token {
+                        builder = builder.session_token(token);
+                    }
+                }
+                Credentials::Anonymous => builder = builder.skip_signature(),
+                // No static keys: OpenDAL falls back to its default
+                // credential chain (env, profile, IMDS).
+                Credentials::Iam => {}
+            }
+            Operator::new(builder)
+        }
+        SourceSpec::Fs(config) => Operator::new(Fs::default().root(&config.root)),
+        SourceSpec::Ram => Operator::new(Memory::default()),
+    }
+}
+
+/// Object storage for catalog metadata with commit-protocol semantics.
+pub enum ObjectStore {
+    Native(Operator),
+    Guarded(GuardedStore),
+}
+
+/// A backend whose conditional writes are serialized by a lock instead of
+/// server-side conditions.
+pub struct GuardedStore {
+    operator: Operator,
+    guard: WriteGuard,
+}
+
+/// The lock serializing conditional writes on guarded backends.
+enum WriteGuard {
+    Ram(Mutex<()>),
+    Fs(PathBuf),
+}
+
+/// A held lock for one guarded operation. Nesting guarded operations would
+/// deadlock; the repository must keep them sequential. The payloads carry no
+/// data — they exist for their `Drop` side effects (unlock, close descriptor).
+#[allow(dead_code)]
+enum GuardLease<'a> {
+    Ram(tokio::sync::MutexGuard<'a, ()>),
+    /// A locked file; the `flock` is released when the descriptor is dropped.
+    Fs(std::fs::File),
+}
+
+impl WriteGuard {
+    async fn exclusive(&self) -> Result<GuardLease<'_>, StoreError> {
+        match self {
+            Self::Ram(mutex) => Ok(GuardLease::Ram(mutex.lock().await)),
+            Self::Fs(lock_path) => Ok(GuardLease::Fs(lock_file(lock_path, false).await?)),
+        }
+    }
+
+    /// Readers only need the shared lock on `fs` (to never see torn writes);
+    /// the memory backend is internally consistent, so no lock is required.
+    async fn shared(&self) -> Result<Option<GuardLease<'_>>, StoreError> {
+        match self {
+            Self::Ram(_) => Ok(None),
+            Self::Fs(lock_path) => Ok(Some(GuardLease::Fs(lock_file(lock_path, true).await?))),
+        }
+    }
+}
+
+impl ObjectStore {
+    /// Build the catalog's object store from its provider configuration.
+    ///
+    /// # Errors
+    /// Returns the `OpenDAL` builder error for structurally invalid config.
+    pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, Error> {
+        match spec {
+            SourceSpec::S3(_) => Ok(Self::Native(build_operator(spec)?)),
+            SourceSpec::Fs(config) => {
+                let operator = build_operator(spec)?;
+                let lock_path = PathBuf::from(&config.root).join(WRITER_LOCK_KEY);
+                Ok(Self::Guarded(GuardedStore {
+                    operator,
+                    guard: WriteGuard::Fs(lock_path),
+                }))
+            }
+            SourceSpec::Ram => {
+                let operator = build_operator(spec)?;
+                Ok(Self::Guarded(GuardedStore {
+                    operator,
+                    guard: WriteGuard::Ram(Mutex::new(())),
+                }))
+            }
+        }
+    }
+
+    /// Read an object with a token that is guaranteed to match `bytes`.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
+    pub async fn read(&self, key: &str) -> Result<Option<StoredObject>, StoreError> {
+        match self {
+            Self::Native(operator) => {
+                // The token must belong to the exact bytes we return, or a
+                // later `If-Match` could publish a version built from stale
+                // state. Pin the read to the stat'ed ETag and retry when a
+                // concurrent commit slips in between the two calls.
+                for _ in 0..READ_RACE_ATTEMPTS {
+                    let metadata = match operator.stat(key).await {
+                        Ok(metadata) => metadata,
+                        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                        Err(err) => return Err(err.into()),
+                    };
+                    let Some(etag) = metadata.etag().map(str::to_owned) else {
+                        return Err(StoreError::Backend(Error::new(
+                            ErrorKind::Unexpected,
+                            "backend returned no ETag; conditional writes are unsafe",
+                        )));
+                    };
+                    let options = ReadOptions {
+                        if_match: Some(etag.clone()),
+                        ..ReadOptions::default()
+                    };
+                    match operator.read_options(key, options).await {
+                        Ok(buffer) => {
+                            return Ok(Some(StoredObject {
+                                bytes: buffer.to_vec(),
+                                token: StoreToken::from_etag(etag),
+                            }));
+                        }
+                        Err(err) if err.kind() == ErrorKind::ConditionNotMatch => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                Err(StoreError::Backend(Error::new(
+                    ErrorKind::Unexpected,
+                    "object kept changing while reading; giving up after retries",
+                )))
+            }
+            Self::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.shared().await?;
+                let bytes = match operator.read(key).await {
+                    Ok(buffer) => buffer.to_vec(),
+                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+                    Err(err) => return Err(err.into()),
+                };
+                Ok(Some(StoredObject {
+                    token: StoreToken::from_content(&bytes),
+                    bytes,
+                }))
+            }
+        }
+    }
+
+    /// Write an object at an immutable path (fresh version objects). Callers
+    /// must only use keys that can never be republished.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures.
+    pub async fn write(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        match self {
+            Self::Native(operator) => {
+                operator.write(key, bytes.to_vec()).await?;
+            }
+            Self::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.exclusive().await?;
+                operator.write(key, bytes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Create `key` atomically only if it does not exist yet
+    /// (`If-None-Match: *`).
+    ///
+    /// # Errors
+    /// Returns `StoreError::ConditionNotMatch` when the object already exists.
+    pub async fn create_new(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        match self {
+            Self::Native(operator) => {
+                let options = WriteOptions {
+                    if_not_exists: true,
+                    ..WriteOptions::default()
+                };
+                operator.write_options(key, bytes.to_vec(), options).await?;
+            }
+            Self::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.exclusive().await?;
+                if operator.stat(key).await.is_ok() {
+                    return Err(StoreError::ConditionNotMatch);
+                }
+                operator.write(key, bytes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replace `key` atomically only if its current token still equals
+    /// `token` (`If-Match`).
+    ///
+    /// # Errors
+    /// Returns `StoreError::ConditionNotMatch` when another writer won the
+    /// race; the caller must re-read and revalidate.
+    pub async fn compare_and_swap(
+        &self,
+        key: &str,
+        token: &StoreToken,
+        bytes: &[u8],
+    ) -> Result<(), StoreError> {
+        match self {
+            Self::Native(operator) => {
+                let options = WriteOptions {
+                    if_match: Some(token.as_str().to_owned()),
+                    ..WriteOptions::default()
+                };
+                operator.write_options(key, bytes.to_vec(), options).await?;
+            }
+            Self::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.exclusive().await?;
+                let current = match operator.read(key).await {
+                    Ok(buffer) => buffer.to_vec(),
+                    // Concurrent delete removes the object we based our write
+                    // on; that is exactly a lost condition race.
+                    Err(err) if err.kind() == ErrorKind::NotFound => {
+                        return Err(StoreError::ConditionNotMatch);
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                if StoreToken::from_content(&current) != *token {
+                    return Err(StoreError::ConditionNotMatch);
+                }
+                operator.write(key, bytes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+async fn lock_file(lock_path: &Path, shared: bool) -> Result<std::fs::File, StoreError> {
+    let path = lock_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                StoreError::Task(format!("create lock dir {}: {err}", parent.display()))
+            })?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|err| StoreError::Task(format!("open lock file {}: {err}", path.display())))?;
+        let locked = if shared {
+            file.lock_shared()
+        } else {
+            file.lock()
+        };
+        locked.map_err(|err| StoreError::Task(format!("lock {}: {err}", path.display())))?;
+        Ok(file)
+    })
+    .await
+    .map_err(|err| StoreError::Task(err.to_string()))?
+}

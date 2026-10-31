@@ -14,31 +14,69 @@ const KEY_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'.')
     .remove(b'~');
 
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Provider {
-    S3,
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(
+    tag = "provider",
+    content = "provider_config",
+    rename_all = "snake_case"
+)]
+pub enum SourceSpec {
+    /// S3 and S3-compatible object storage (AWS S3, `MinIO`, OSS, R2, ...).
+    S3(S3ProviderConfig),
+    /// A local filesystem directory. Catalog writers are serialized with a
+    /// host-wide file lock; sharing the root across hosts is not supported.
+    Fs(FsProviderConfig),
+    /// A process-local in-memory store for tests and development. Metadata
+    /// never survives a restart.
+    Ram,
 }
 
-impl Provider {
+impl SourceSpec {
     #[must_use]
-    pub const fn as_str(&self) -> &'static str {
+    pub const fn provider_name(&self) -> &'static str {
         match self {
-            Self::S3 => "s3",
+            Self::S3(_) => "s3",
+            Self::Fs(_) => "fs",
+            Self::Ram => "ram",
+        }
+    }
+
+    /// Validate semantic requirements that serde cannot express, so invalid
+    /// configurations fail before any storage is touched.
+    ///
+    /// # Errors
+    /// Returns an error for an empty bucket/root or blank static credentials.
+    pub fn validate(&self) -> Result<(), InvalidSpec> {
+        match self {
+            Self::S3(config) => {
+                if config.bucket.trim().is_empty() || config.bucket.contains('/') {
+                    return Err(InvalidSpec::Bucket);
+                }
+                if let Credentials::Static {
+                    access_key_id,
+                    secret_access_key,
+                    ..
+                } = &config.cred
+                    && (access_key_id.trim().is_empty() || secret_access_key.trim().is_empty())
+                {
+                    return Err(InvalidSpec::StaticCredential);
+                }
+                Ok(())
+            }
+            Self::Fs(config) => {
+                if config.root.trim().is_empty() {
+                    return Err(InvalidSpec::Root);
+                }
+                Ok(())
+            }
+            Self::Ram => Ok(()),
         }
     }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct SourceSpec {
-    pub provider: Provider,
-    pub provider_config: ProviderConfig,
-}
-
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderConfig {
+pub struct S3ProviderConfig {
     pub bucket: String,
     #[serde(default)]
     pub base_path: String,
@@ -49,17 +87,11 @@ pub struct ProviderConfig {
     pub cred: Credentials,
 }
 
-impl fmt::Debug for ProviderConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ProviderConfig")
-            .field("bucket", &self.bucket)
-            .field("base_path", &self.base_path)
-            .field("region", &self.region)
-            .field("endpoint", &self.endpoint)
-            .field("force_path_style", &self.force_path_style)
-            .field("cred", &self.cred.kind())
-            .finish_non_exhaustive()
-    }
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FsProviderConfig {
+    /// Local directory that holds the objects, created on demand.
+    pub root: String,
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -165,6 +197,16 @@ pub enum InvalidName {
     Mount,
 }
 
+#[derive(Clone, Copy, Debug, Eq, thiserror::Error, PartialEq)]
+pub enum InvalidSpec {
+    #[error("provider_config.bucket must be non-empty and must not contain '/'")]
+    Bucket,
+    #[error("provider_config.root must be a non-empty path")]
+    Root,
+    #[error("cred.type = static requires non-empty access_key_id and secret_access_key")]
+    StaticCredential,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,15 +220,95 @@ mod tests {
         assert!(SourceName::new("财务").is_err());
     }
 
+    fn s3_spec() -> SourceSpec {
+        SourceSpec::S3(S3ProviderConfig {
+            bucket: "corp-lakehouse".into(),
+            base_path: "warehouse".into(),
+            region: Some("us-west-2".into()),
+            endpoint: None,
+            force_path_style: false,
+            cred: Credentials::Iam,
+        })
+    }
+
     #[test]
-    fn credential_debug_output_does_not_contain_secrets() {
-        let credentials = Credentials::Static {
-            access_key_id: "access-secret".into(),
-            secret_access_key: "key-secret".into(),
-            session_token: Some("token-secret".into()),
-        };
-        let debug = format!("{credentials:?}");
-        assert_eq!(debug, "Credentials(\"static\")");
-        assert!(!debug.contains("secret"));
+    fn spec_round_trips_through_the_documented_request_body() {
+        let s3 = s3_spec();
+        let json = serde_json::to_value(&s3).unwrap();
+        assert_eq!(json["provider"], "s3");
+        assert_eq!(json["provider_config"]["bucket"], "corp-lakehouse");
+        assert_eq!(json["provider_config"]["cred"]["type"], "iam");
+        assert_eq!(serde_json::from_value::<SourceSpec>(json).unwrap(), s3);
+
+        let fs = SourceSpec::Fs(FsProviderConfig {
+            root: "/tmp/tarn-data".into(),
+        });
+        let json = serde_json::to_value(&fs).unwrap();
+        assert_eq!(json["provider"], "fs");
+        assert_eq!(json["provider_config"]["root"], "/tmp/tarn-data");
+        assert_eq!(serde_json::from_value::<SourceSpec>(json).unwrap(), fs);
+
+        let json = serde_json::to_value(&SourceSpec::Ram).unwrap();
+        assert_eq!(json, serde_json::json!({"provider": "ram"}));
+        assert_eq!(
+            serde_json::from_value::<SourceSpec>(json).unwrap(),
+            SourceSpec::Ram
+        );
+    }
+
+    #[test]
+    fn spec_validation_rejects_empty_required_fields() {
+        assert_eq!(s3_spec().validate(), Ok(()));
+
+        let empty_bucket = SourceSpec::S3(S3ProviderConfig {
+            bucket: "  ".into(),
+            base_path: String::new(),
+            region: None,
+            endpoint: None,
+            force_path_style: false,
+            cred: Credentials::Iam,
+        });
+        assert_eq!(empty_bucket.validate(), Err(InvalidSpec::Bucket));
+
+        let blank_keys = SourceSpec::S3(S3ProviderConfig {
+            bucket: "corp-lakehouse".into(),
+            base_path: String::new(),
+            region: None,
+            endpoint: None,
+            force_path_style: false,
+            cred: Credentials::Static {
+                access_key_id: "  ".into(),
+                secret_access_key: String::new(),
+                session_token: None,
+            },
+        });
+        assert_eq!(blank_keys.validate(), Err(InvalidSpec::StaticCredential));
+
+        let empty_root = SourceSpec::Fs(FsProviderConfig {
+            root: String::new(),
+        });
+        assert_eq!(empty_root.validate(), Err(InvalidSpec::Root));
+        assert_eq!(SourceSpec::Ram.validate(), Ok(()));
+    }
+
+    #[test]
+    fn spec_debug_output_does_not_contain_secrets() {
+        let spec = SourceSpec::S3(S3ProviderConfig {
+            bucket: "corp-lakehouse".into(),
+            base_path: String::new(),
+            region: None,
+            endpoint: None,
+            force_path_style: false,
+            cred: Credentials::Static {
+                access_key_id: "access-secret".into(),
+                secret_access_key: "key-secret".into(),
+                session_token: Some("token-secret".into()),
+            },
+        });
+        let debug = format!("{spec:?}");
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("key-secret"));
+        assert!(!debug.contains("token-secret"));
+        assert!(debug.contains("static"));
     }
 }

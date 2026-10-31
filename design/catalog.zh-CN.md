@@ -18,7 +18,7 @@ MVP 保证的目标是：
 
 MVP **不保证跨 Source、跨 Mount 或 Source 与 Mount 之间的多实体事务**，也不通过全局锁或全局 current 伪装这种保证。
 
-当前代码实现对象布局、持久化信封和纯状态转换。OpenDAL repository 与真实后端条件写仍需后续实现和验证。
+当前代码实现对象布局、持久化信封、纯状态转换、OpenDAL 对象存储（位于 `tarn-storage`）、Source 仓库和 Source HTTP API。S3 的条件写由服务端执行（`If-None-Match: *` / `If-Match`）；`ram` 和 `fs` 采用锁串行化加内容哈希 token，适用范围分别为单进程和单机。具体 S3 兼容服务的条件写行为仍需对每个声明的后端逐一验证。
 
 ## 2. 为什么需要 current
 
