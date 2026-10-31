@@ -20,9 +20,13 @@ Tarn adopts a three-tier decoupled model inspired by Linux VFS and Kubernetes st
 
 Key architectural principles:
 
+- **Object-storage-only persistence:** Object storage—not necessarily S3—is the only persistence layer and the single source of truth for both data and metadata. Tarn never stores persistent state on local disks or in another database.
+- **Completely stateless services:** Control-plane metadata, including Source registrations and Mount mappings, is also stored in object storage. Service processes retain no state across requests, allowing any node to reconstruct its working state from object storage and be replaced or scaled horizontally.
 - **Source (physical layer):** manages cloud endpoints, regions, connection pools, and credential lifecycles (IAM Role and AKSK), decoupled from table schemas.
 - **Mount (logical VFS layer):** maps a Source and subpath to a slash-separated logical path, binding the table format, vector column, distance metric, and cache TTL.
 - **Search (data plane layer):** performs purely logical queries without visibility into S3 credentials. It supports structured JSON AST filtering and HTTP Range-based vector scans.
+
+In-memory Mount metadata, Iceberg manifests, and Parquet footers are disposable, reconstructible caches rather than authoritative state. Cache expiration, cache loss, and service restarts do not affect data or metadata persisted in object storage.
 
 ## 2. API routing conventions
 

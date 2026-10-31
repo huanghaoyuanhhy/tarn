@@ -1,0 +1,39 @@
+# Tarn startup configuration example.
+#
+# Copy to tarn.toml and edit (tarn.toml is git-ignored so static credentials
+# never land in the repo). Resolution order: --config <path> → TARN_CONFIG
+# env var → tarn.toml in the working directory.
+
+[catalog]
+# Object storage that holds the catalog metadata. Fields mirror the Source API
+# request body (PUT /v1/sources/{source_name}). Currently only
+# provider = "s3" is supported, including S3-compatible stores such as
+# MinIO, OSS, and R2.
+provider = "s3"
+
+[catalog.provider_config]
+bucket = "corp-lakehouse"
+# Prefix inside the bucket, defaults to ""
+base_path = "warehouse"
+region = "us-west-2"
+# Custom S3-compatible endpoint; leave unset for AWS S3
+# endpoint = "http://127.0.0.1:9000"
+# Path-style addressing (endpoint/bucket/key), usually required by MinIO
+force_path_style = false
+
+# Pick exactly one credential type: iam / static / anonymous
+
+[catalog.provider_config.cred]
+# Instance metadata credentials (IRSA, Task Role, or EC2 IMDS)
+type = "iam"
+
+# Static access keys:
+# [catalog.provider_config.cred]
+# type = "static"
+# access_key_id = "AKIAIOSFODNN7EXAMPLE"
+# secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+# session_token = "..."          # optional
+
+# Public read-only datasets:
+# [catalog.provider_config.cred]
+# type = "anonymous"

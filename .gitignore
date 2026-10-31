@@ -9,6 +9,10 @@
 .env.*
 !.env.example
 
+# Runtime configuration (may contain static credentials), example file excepted
+tarn.toml
+!tarn.example.toml
+
 # 编辑器 / IDE
 .vscode/
 .idea/

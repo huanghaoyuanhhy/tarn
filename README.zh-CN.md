@@ -8,6 +8,12 @@ Tarn 是一个面向 Lakehouse 的搜索引擎，目标是在 S3 等对象存储
 
 > **项目状态**：目前处于 MVP 设计阶段。仓库包含设计文档和 Rust 初始工程，HTTP 服务及下述检索流程尚未实现。本文中的 API 示例描述目标接口，不代表当前已可使用。
 
+## 核心设计原则
+
+- **纯对象存储持久化**：对象存储是唯一的持久化层，不限定为 S3，也是所有数据与元数据的唯一权威来源。Tarn 不通过本地磁盘或外部数据库保存持久状态。
+- **服务完全无状态**：服务进程不持有跨请求状态。Source 注册、Mount 映射等控制面元数据同样存储在对象存储中，任意节点均可重建运行状态，支持独立替换和水平扩缩容。
+- **缓存可随时丢弃**：内存中的路由与元数据缓存始终可以从对象存储重建。缓存丢失或进程重启不会丢失权威数据和元数据。
+
 ## 设计目标
 
 - **存储与计算解耦**：集中管理对象存储的连接信息和凭证，数据表通过挂载复用存储配置。
@@ -66,7 +72,32 @@ cargo run
 cargo test
 ```
 
-当前二进制是工程占位程序，运行后仅输出 `Hello, world!`，尚未启动 HTTP 服务。
+当前二进制启动后仅加载启动配置并打印 catalog 存储摘要，尚未启动 HTTP 服务。
+
+## 配置
+
+Tarn 启动时读取一份 TOML 配置文件，路径按以下顺序解析：
+
+1. `--config <path>` 命令行参数
+2. `TARN_CONFIG` 环境变量
+3. 工作目录下的 `tarn.toml`（默认）
+
+`catalog` 段定义 Tarn 自身控制面元数据所在的对象存储，字段结构与 Source API（`PUT /v1/sources/{source_name}`）的请求体一致，之后可将同一份存储原样注册为 Source：
+
+```toml
+[catalog]
+provider = "s3"
+
+[catalog.provider_config]
+bucket = "corp-lakehouse"
+base_path = "warehouse"
+region = "us-west-2"
+
+[catalog.provider_config.cred]
+type = "iam"
+```
+
+凭证类型支持 `iam`、`static`（包含 `access_key_id`、`secret_access_key`，可选 `session_token`）和 `anonymous`。MinIO 等 S3 兼容存储可设置 `endpoint` 与 `force_path_style`。完整注释模板见 [`tarn.example.toml`](tarn.example.toml)，复制为 `tarn.toml`（已被 git 忽略）后修改即可。
 
 ## API 设计
 
@@ -153,8 +184,10 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 ├── design/
 │   ├── ch.md           # 中文设计文档
 │   └── en.md           # English design document
-└── src/
-    └── main.rs         # 当前入口占位程序
+├── src/
+│   ├── config.rs       # 启动配置
+│   └── main.rs         # 启动入口
+└── tarn.example.toml   # 配置模板（含注释）
 ```
 
 ## 设计文档

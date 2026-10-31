@@ -8,6 +8,12 @@ Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates p
 
 > **Project status**: Tarn is currently in the MVP design stage. This repository contains design documents and an initial Rust project. The HTTP service and search pipeline described below are not yet implemented. The API examples illustrate the intended interface rather than currently available functionality.
 
+## Core Design Principles
+
+- **Object-storage-only persistence**: Object storage—not necessarily S3—is the sole persistence layer and the single source of truth for all data and metadata. Tarn does not persist state on local disks or in an external database.
+- **Completely stateless services**: Service processes retain no state across requests. Source registrations, Mount mappings, and other control-plane metadata are stored in object storage, allowing every node to rebuild its working state and be replaced or scaled independently.
+- **Disposable caches**: In-memory routing and metadata caches can always be reconstructed from object storage. Cache loss or process restarts never lose authoritative data or metadata.
+
 ## Design Goals
 
 - **Decouple storage from compute**: Centrally manage object storage connections and credentials, allowing tables to reuse storage configurations through mounts.
@@ -66,7 +72,32 @@ cargo run
 cargo test
 ```
 
-The current binary is a placeholder. Running it prints `Hello, world!`; it does not start an HTTP server.
+The binary currently loads the startup configuration and prints a catalog storage summary; it does not start an HTTP server yet.
+
+## Configuration
+
+On startup, Tarn reads a TOML configuration file. The path is resolved in the following order:
+
+1. `--config <path>` command-line argument
+2. `TARN_CONFIG` environment variable
+3. `tarn.toml` in the working directory (default)
+
+The `catalog` section defines the object storage that holds Tarn's own control-plane metadata. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim:
+
+```toml
+[catalog]
+provider = "s3"
+
+[catalog.provider_config]
+bucket = "corp-lakehouse"
+base_path = "warehouse"
+region = "us-west-2"
+
+[catalog.provider_config.cred]
+type = "iam"
+```
+
+Credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
 
 ## API Design
 
@@ -153,8 +184,10 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 ├── design/
 │   ├── ch.md           # Chinese design document
 │   └── en.md           # English design document
-└── src/
-    └── main.rs         # Current placeholder entry point
+├── src/
+│   ├── config.rs       # Startup configuration
+│   └── main.rs         # Entry point
+└── tarn.example.toml   # Commented configuration template
 ```
 
 ## Design Documents
