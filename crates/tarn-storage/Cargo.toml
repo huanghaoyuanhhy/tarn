@@ -1,0 +1,14 @@
+[package]
+name = "tarn-storage"
+description = "Object-storage location handling for Tarn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tarn-core = { path = "../tarn-core" }
+thiserror = "2"
+
+[lints]
+workspace = true

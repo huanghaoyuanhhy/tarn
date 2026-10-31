@@ -67,9 +67,9 @@ Tarn 是一个面向 Lakehouse 的搜索引擎，目标是在 S3 等对象存储
 ### 本地构建
 
 ```bash
-cargo build
+cargo build --workspace
 cargo run
-cargo test
+cargo test --workspace
 ```
 
 当前二进制启动后仅加载启动配置并打印 catalog 存储摘要，尚未启动 HTTP 服务。
@@ -180,14 +180,18 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 
 ```text
 .
-├── Cargo.toml          # Rust 工程配置
+├── Cargo.toml             # Workspace 与可执行程序配置
+├── crates/
+│   ├── tarn-core/         # 领域类型：Source、Mount、查询与 schema
+│   ├── tarn-catalog/      # 不可变元数据版本与 current 提交指针
+│   └── tarn-storage/      # bucket 内对象位置处理
 ├── design/
-│   ├── ch.md           # 中文设计文档
-│   └── en.md           # English design document
+│   ├── en.md / ch.md      # 产品与 API 设计
+│   └── arch.md / arch.zh-CN.md
 ├── src/
-│   ├── config.rs       # 启动配置
-│   └── main.rs         # 启动入口
-└── tarn.example.toml   # 配置模板（含注释）
+│   ├── config.rs          # 启动配置
+│   └── main.rs            # 启动入口与依赖组装
+└── tarn.example.toml      # 配置模板（含注释）
 ```
 
 ## 设计文档
@@ -196,3 +200,13 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 
 - [中文设计文档](design/ch.md)
 - [English Design Document](design/en.md)
+
+crate 边界、模块职责与实施顺序请参阅：
+
+- [中文代码架构](design/arch.zh-CN.md)
+- [English Code Architecture](design/arch.md)
+
+元数据原子提交、条件写、恢复和垃圾回收协议请参阅：
+
+- [中文 Catalog 设计](design/catalog.zh-CN.md)
+- [English Catalog Design](design/catalog.md)

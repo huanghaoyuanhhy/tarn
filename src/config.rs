@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use serde::Deserialize;
+use tarn_core::source::{Credentials, SourceSpec};
 
 /// Top-level startup configuration.
 #[derive(Debug, Deserialize)]
@@ -20,75 +21,7 @@ pub struct Config {
 }
 
 /// The catalog's object storage configuration, mirroring the Source API request body.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogConfig {
-    pub provider: Provider,
-    pub provider_config: ProviderConfig,
-}
-
-/// Storage provider; currently only S3 and S3-compatible stores (MinIO, OSS, R2, ...).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Provider {
-    S3,
-}
-
-impl Provider {
-    /// Name matching the API's `provider` field.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Provider::S3 => "s3",
-        }
-    }
-}
-
-/// Bucket, base path, region, endpoint, and credentials.
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderConfig {
-    pub bucket: String,
-    /// Prefix inside the bucket; defaults to `""`.
-    #[serde(default)]
-    pub base_path: String,
-    pub region: Option<String>,
-    /// Custom S3-compatible endpoint (e.g. MinIO); treated as AWS S3 when unset.
-    pub endpoint: Option<String>,
-    /// Use path-style addressing (`endpoint/bucket/key`); usually required by MinIO and friends.
-    #[serde(default)]
-    pub force_path_style: bool,
-    pub cred: Credentials,
-}
-
-/// Credentials, matching `cred.type` in the Source API.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum Credentials {
-    /// Instance metadata credentials (IRSA, Task Role, or EC2 IMDS).
-    Iam,
-    /// Static access keys.
-    Static {
-        access_key_id: String,
-        secret_access_key: String,
-        // Parsed and kept for later; consumed once the object-store client is built.
-        #[serde(default)]
-        #[allow(dead_code)]
-        session_token: Option<String>,
-    },
-    /// Public read-only datasets.
-    Anonymous,
-}
-
-impl Credentials {
-    /// Credential type name matching the `cred.type` values; for logging without leaking keys.
-    pub fn kind(&self) -> &'static str {
-        match self {
-            Credentials::Iam => "iam",
-            Credentials::Static { .. } => "static",
-            Credentials::Anonymous => "anonymous",
-        }
-    }
-}
+pub type CatalogConfig = SourceSpec;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {

@@ -1,5 +1,5 @@
 # 构建产物
-/target
+/target/
 
 # rustfmt 等工具产生的备份文件
 **/*.rs.bk
@@ -16,6 +16,7 @@ tarn.toml
 # 编辑器 / IDE
 .vscode/
 .idea/
+.zcode/
 *.swp
 *.swo
 *~

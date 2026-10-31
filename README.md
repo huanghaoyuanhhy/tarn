@@ -67,9 +67,9 @@ Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates p
 ### Local Development
 
 ```bash
-cargo build
+cargo build --workspace
 cargo run
-cargo test
+cargo test --workspace
 ```
 
 The binary currently loads the startup configuration and prints a catalog storage summary; it does not start an HTTP server yet.
@@ -180,14 +180,18 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 
 ```text
 .
-├── Cargo.toml          # Rust project configuration
+├── Cargo.toml             # Workspace and executable configuration
+├── crates/
+│   ├── tarn-core/         # Domain types: Source, Mount, query and schema
+│   ├── tarn-catalog/      # Immutable metadata versions and current commit pointers
+│   └── tarn-storage/      # Bucket-relative object-location handling
 ├── design/
-│   ├── ch.md           # Chinese design document
-│   └── en.md           # English design document
+│   ├── en.md / ch.md      # Product and API design
+│   └── arch.md / arch.zh-CN.md
 ├── src/
-│   ├── config.rs       # Startup configuration
-│   └── main.rs         # Entry point
-└── tarn.example.toml   # Commented configuration template
+│   ├── config.rs          # Startup configuration
+│   └── main.rs            # Entry point and dependency assembly
+└── tarn.example.toml      # Commented configuration template
 ```
 
 ## Design Documents
@@ -196,3 +200,13 @@ For complete API fields, response examples, and execution details, see:
 
 - [English Design Document](design/en.md)
 - [中文设计文档](design/ch.md)
+
+For crate boundaries, module responsibilities, and the implementation roadmap, see:
+
+- [English Code Architecture](design/arch.md)
+- [中文代码架构](design/arch.zh-CN.md)
+
+For the atomic metadata commit protocol, conditional writes, recovery and garbage collection, see:
+
+- [English Catalog Design](design/catalog.md)
+- [中文 Catalog 设计](design/catalog.zh-CN.md)
