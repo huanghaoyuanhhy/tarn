@@ -37,11 +37,11 @@ All endpoints use prefix routing (`/v1/{action}/{*path}`) to eliminate path ambi
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source |
 | `GET` | `/v1/sources/{source_name}` | Inspect storage Source connectivity |
 | `GET` | `/v1/sources` | List registered Sources |
-| `DELETE` | `/v1/sources/{source_name}` | Remove a storage Source and release its connection pools |
+| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (publish a tombstone; data is untouched) |
 | `PUT` | `/v1/mounts/{*path}` | Mount a Source subpath to a logical namespace |
 | `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema |
 | `GET` | `/v1/mounts` | List all mounts |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount and evict the metadata cache |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (publish a tombstone) |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering |
 
 ## 3. Detailed API contracts
@@ -85,7 +85,9 @@ Response (`201 Created` / `200 OK`):
   "source_name": "corp-lakehouse",
   "provider": "s3",
   "status": "ready",
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
@@ -111,7 +113,9 @@ Returns `200 OK` with a JSON array of every registered Source, ordered by name:
     "source_name": "corp-lakehouse",
     "provider": "s3",
     "status": "ready",
-    "created_at": 1793404800
+    "revision": "8f14e45fceea167a5a36dedd4bea2543",
+    "created_at": 1793404800,
+    "updated_at": 1793404900
   }
 ]
 ```
@@ -124,7 +128,7 @@ Listing is metadata-only: unlike the single-Source GET, it does not probe backen
 DELETE /v1/sources/{source_name}
 ```
 
-Remove the storage Source and release its connection pools.
+Delete the Source by replacing its record with a tombstone; the underlying data is untouched, and a Mount that still references the name fails when it is next resolved.
 
 ### 3.2 Logical mount management (Mount)
 
@@ -174,6 +178,9 @@ Response (`201 Created`):
   "source": "corp-lakehouse",
   "format": "iceberg",
   "status": "ready",
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900,
   "snapshot_id": 8392104928193821,
   "vector_schema": {
     "column": "embedding",
@@ -222,7 +229,9 @@ Returns `200 OK` with a JSON array of every active mount, ordered by logical pat
     "status": "ready",
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
-    "created_at": 1793404800
+    "revision": "8f14e45fceea167a5a36dedd4bea2543",
+    "created_at": 1793404800,
+    "updated_at": 1793404900
   }
 ]
 ```
@@ -235,7 +244,7 @@ Unmounted (tombstoned) paths do not appear.
 DELETE /v1/mounts/{*path}
 ```
 
-Unmounts the path and evicts its metadata cache. Returns `204 No Content`.
+Unmounts the path by publishing a tombstone. A query that already resolved the mount may finish with its in-memory mapping; a new resolution returns `404 Not Found`. Returns `204 No Content`.
 
 ### 3.3 Vector and scalar search (Search)
 

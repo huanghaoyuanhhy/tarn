@@ -247,7 +247,10 @@ mod tests {
             SourceName::from_key_component("%E8%B4%A2%E5%8A%A1"),
             Err(InvalidName::Source)
         );
-        assert_eq!(SourceName::from_key_component("a%2Fb"), Err(InvalidName::Source));
+        assert_eq!(
+            SourceName::from_key_component("a%2Fb"),
+            Err(InvalidName::Source)
+        );
     }
 
     fn s3_spec() -> SourceSpec {

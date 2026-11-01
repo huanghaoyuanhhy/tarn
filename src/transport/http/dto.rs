@@ -12,7 +12,9 @@ pub struct SourceResponse {
     pub source_name: String,
     pub provider: &'static str,
     pub status: &'static str,
+    pub revision: String,
     pub created_at: u64,
+    pub updated_at: u64,
 }
 
 impl SourceResponse {
@@ -22,7 +24,9 @@ impl SourceResponse {
             source_name: entity.name.as_str().to_owned(),
             provider: entity.spec.provider_name(),
             status: "ready",
+            revision: entity.revision.clone(),
             created_at: entity.created_at,
+            updated_at: entity.updated_at,
         }
     }
 }
@@ -38,7 +42,9 @@ pub struct MountResponse {
     pub status: &'static str,
     pub vector_schema: VectorSchema,
     pub cache_policy: CachePolicy,
+    pub revision: String,
     pub created_at: u64,
+    pub updated_at: u64,
 }
 
 impl MountResponse {
@@ -52,7 +58,9 @@ impl MountResponse {
             status: "ready",
             vector_schema: entity.spec.vector_schema.clone(),
             cache_policy: entity.spec.cache_policy,
+            revision: entity.revision.clone(),
             created_at: entity.created_at,
+            updated_at: entity.updated_at,
         }
     }
 }

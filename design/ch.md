@@ -37,11 +37,11 @@ Tarn 采用三层解耦模型，设计灵感来自 Linux VFS 和 Kubernetes 存�
 | `PUT` | `/v1/sources/{source_name}` | 注册或更新物理存储 Source |
 | `GET` | `/v1/sources/{source_name}` | 检查存储 Source 的连通性 |
 | `GET` | `/v1/sources` | 列出已注册的 Source |
-| `DELETE` | `/v1/sources/{source_name}` | 删除存储 Source 并释放连接池 |
+| `DELETE` | `/v1/sources/{source_name}` | 删除 Source（写 tombstone；底层数据不动） |
 | `PUT` | `/v1/mounts/{*path}` | 将 Source 的 subpath 挂载到逻辑命名空间 |
 | `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据、snapshot 和 schema |
 | `GET` | `/v1/mounts` | 列出全部挂载 |
-| `DELETE` | `/v1/mounts/{*path}` | 卸载并清除元数据缓存 |
+| `DELETE` | `/v1/mounts/{*path}` | 卸载路径（写 tombstone） |
 | `POST` | `/v1/search/{*path}` | 执行向量检索和标量过滤 |
 
 ## 3. API 详细约定
@@ -85,7 +85,9 @@ PUT /v1/sources/{source_name}
   "source_name": "corp-lakehouse",
   "provider": "s3",
   "status": "ready",
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
@@ -111,7 +113,9 @@ GET /v1/sources
     "source_name": "corp-lakehouse",
     "provider": "s3",
     "status": "ready",
-    "created_at": 1793404800
+    "revision": "8f14e45fceea167a5a36dedd4bea2543",
+    "created_at": 1793404800,
+    "updated_at": 1793404900
   }
 ]
 ```
@@ -124,7 +128,7 @@ GET /v1/sources
 DELETE /v1/sources/{source_name}
 ```
 
-删除存储 Source 并释放其连接池。
+删除 Source：用 tombstone 替换记录；底层数据不动，仍引用该名字的 Mount 会在下次解析时失败。
 
 ### 3.2 逻辑挂载管理（Mount）
 
@@ -174,6 +178,9 @@ PUT /v1/mounts/finance/reports
   "source": "corp-lakehouse",
   "format": "iceberg",
   "status": "ready",
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900,
   "snapshot_id": 8392104928193821,
   "vector_schema": {
     "column": "embedding",
@@ -222,7 +229,9 @@ GET /v1/mounts
     "status": "ready",
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
-    "created_at": 1793404800
+    "revision": "8f14e45fceea167a5a36dedd4bea2543",
+    "created_at": 1793404800,
+    "updated_at": 1793404900
   }
 ]
 ```
@@ -235,7 +244,7 @@ GET /v1/mounts
 DELETE /v1/mounts/{*path}
 ```
 
-卸载并清除元数据缓存，响应为 `204 No Content`。
+卸载路径：写 tombstone。已经解析到该 Mount 的查询可以用内存中的映射完成；新的解析返回 `404 Not Found`。响应为 `204 No Content`。
 
 ### 3.3 向量与标量检索（Search）
 

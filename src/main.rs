@@ -13,7 +13,7 @@ use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
 use config::Config;
-use tarn_catalog::repository::{MountRepository, SourceRepository};
+use tarn_catalog::repository::Catalog;
 use tarn_storage::opendal::ObjectStore;
 use transport::http::{AppState, router};
 
@@ -74,15 +74,15 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let store = ObjectStore::from_source_spec(&config.catalog)?;
-    let catalog = SourceRepository::new(store.clone());
+    let catalog = Catalog::new(store);
     // The epoch is generated for a fresh catalog and only changes when the
-    // whole catalog is deliberately reinitialized (design/catalog.md §4).
+    // whole catalog is deliberately reinitialized. `init` returns the stored
+    // descriptor, so an existing catalog reports its actual epoch.
     let epoch = uuid::Uuid::new_v4().simple().to_string();
-    catalog.init_catalog(&epoch).await?;
-    info!(%epoch, "catalog initialized");
-    let mounts = MountRepository::new(store);
+    let descriptor = catalog.init(&epoch).await?;
+    info!(epoch = %descriptor.epoch, "catalog initialized");
 
-    let app = router(Arc::new(AppState { catalog, mounts }));
+    let app = router(Arc::new(AppState { catalog }));
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     info!(bind = %config.server.bind, "tarn listening");
     axum::serve(listener, app).await?;

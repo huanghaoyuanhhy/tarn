@@ -6,7 +6,7 @@ Tarn 是一个面向 Lakehouse 的搜索引擎，目标是在 S3 等对象存储
 
 项目采用类似 Linux VFS 的三层解耦设计，将物理存储、逻辑挂载和查询执行分离：查询面向逻辑路径发起，无需感知底层对象存储的位置和凭证。
 
-> **项目状态**：项目处于早期开发阶段。Source 与 Mount 控制面已端到端可用：Source 和 Mount 通过原子提交、乐观并发控制的协议注册进对象存储 Catalog，HTTP 服务已提供下述 Source 与 Mount API。检索流程仍处于设计阶段，且 Mount 响应当前只返回已发布的映射信息——快照、schema 与统计字段将随表格式读取器一同提供。
+> **项目状态**：项目处于早期开发阶段。Source 与 Mount 控制面已端到端可用：Source 和 Mount 以单对象形式存入对象存储 Catalog，并通过原子条件写提交；HTTP 服务已提供下述 Source 与 Mount API。检索流程仍处于设计阶段，且 Mount 响应当前只返回已发布的映射信息——快照、schema 与统计字段将随表格式读取器一同提供。
 
 ## 核心设计原则
 
@@ -118,7 +118,7 @@ provider = "ram"
 
 `s3` 的凭证类型支持 `iam`、`static`（包含 `access_key_id`、`secret_access_key`，可选 `session_token`）和 `anonymous`。MinIO 等 S3 兼容存储可设置 `endpoint` 与 `force_path_style`。完整注释模板见 [`tarn.example.toml`](tarn.example.toml)，复制为 `tarn.toml`（已被 git 忽略）后修改即可。
 
-Catalog 提交协议（不可变版本对象 + `current.json` 条件切换）见 [Catalog 设计](design/catalog.zh-CN.md)。在 S3 上条件写由服务端执行（ETag 的 `If-None-Match: *` / `If-Match`）；`ram` 和 `fs` 通过锁串行化写入者，适用范围分别为单进程和单机。
+Catalog 为每个 Source/Mount 保存**一个对象**：对象里是完整的当前记录和一个随机 `revision`；删除会把记录替换为 `spec` 为 null 的 tombstone。每次变更都是一次条件 PUT，因此不存在“指针与记录”之间的窗口。记录结构、tombstone 生命周期与后端行为见 [Catalog 设计](design/catalog.zh-CN.md)。在 S3 上条件写由服务端执行（ETag 的 `If-None-Match: *` / `If-Match`）；`ram` 和 `fs` 通过锁串行化写入者，适用范围分别为单进程和单机。S3 路径由 `crates/tarn-catalog/tests/s3_live.rs` 在 RustFS 上验证（默认 ignored）。
 
 ## API
 
@@ -129,11 +129,11 @@ Catalog 提交协议（不可变版本对象 + `current.json` 条件切换）见
 | `PUT` | `/v1/sources/{source_name}` | 注册或更新物理存储 Source | 已实现 |
 | `GET` | `/v1/sources/{source_name}` | 检查 Source 连通性 | 已实现 |
 | `GET` | `/v1/sources` | 列出已注册的 Source | 已实现 |
-| `DELETE` | `/v1/sources/{source_name}` | 删除 Source 并释放连接资源 | 已实现 |
+| `DELETE` | `/v1/sources/{source_name}` | 删除 Source（写 tombstone；底层数据不动） | 已实现 |
 | `PUT` | `/v1/mounts/{*path}` | 创建或更新逻辑挂载 | 已实现 |
 | `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据 | 已实现 |
 | `GET` | `/v1/mounts` | 列出全部挂载 | 已实现 |
-| `DELETE` | `/v1/mounts/{*path}` | 卸载路径并清除元数据缓存 | 已实现 |
+| `DELETE` | `/v1/mounts/{*path}` | 卸载路径（写 tombstone） | 已实现 |
 | `POST` | `/v1/search/{*path}` | 执行向量检索和标量过滤 | 规划中 |
 
 ### 1. 注册 Source
@@ -161,11 +161,13 @@ curl -X PUT http://localhost:8080/v1/sources/s3-prod \
   "source_name": "s3-prod",
   "provider": "s3",
   "status": "ready",
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
-`GET` 会对配置的后端做连通性探测（对其根前缀执行一次 list），可达时返回 `200 OK` 与相同结构，探测失败返回 `503 Service Unavailable`。`DELETE` 返回 `204 No Content`，记录以墓碑形式提交；同名重建会进入新的 generation，旧 incarnation 的写入者无法复活旧实体。错误响应为 `{"error": "<code>", "message": "..."}`，code 取值 `invalid_input`、`not_found`、`conflict`、`unavailable` 和 `internal`。
+`GET` 会对配置的后端做连通性探测（对其根前缀执行一次 list），可达时返回 `200 OK` 与相同结构，探测失败返回 `503 Service Unavailable`。`DELETE` 返回 `204 No Content`，并把记录替换为 `spec`（连同凭证）被清空的 tombstone；同名重建会用新 revision 替换 tombstone，旧 incarnation 的写入者无法复活旧实体。错误响应为 `{"error": "<code>", "message": "..."}`，code 取值 `invalid_input`、`not_found`、`conflict`、`unavailable` 和 `internal`。
 
 ### 2. 挂载 Source 子路径
 
@@ -197,13 +199,15 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   "status": "ready",
   "vector_schema": { "column": "embedding", "metric": "cosine" },
   "cache_policy": { "metadata_ttl_seconds": 300 },
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
 `subpath` 可省略，默认为 Source 根路径；必须是相对路径，且不含空段、`.` 或 `..`。`format` 支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`（默认）；距离度量支持 `cosine`（默认）、`l2` 和 `ip`。`metadata_ttl_seconds` 为 `-1` 表示元数据固定缓存、不过期。逻辑路径必须规范：不含空段、`.` 或 `..`，也不允许尾部斜杠。
 
-`GET /v1/mounts/{*path}` 返回相同内容；`DELETE` 返回 `204 No Content` 并对挂载写入墓碑。重新挂载已删除的路径会开启新的 generation；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
+`GET /v1/mounts/{*path}` 返回相同内容；`DELETE` 返回 `204 No Content` 并用 tombstone 替换记录。重新挂载已删除的路径会用新 revision 替换 tombstone；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
 
 ### 3. 执行检索（规划中）
 
@@ -232,7 +236,7 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 ├── Cargo.toml             # Workspace 与可执行程序配置
 ├── crates/
 │   ├── tarn-core/         # 领域类型：Source、Mount、查询与 schema
-│   ├── tarn-catalog/      # 对象布局、提交状态机、Source/Mount 仓库
+│   ├── tarn-catalog/      # 对象布局、记录结构、原子 Source/Mount 仓库
 │   └── tarn-storage/      # 对象位置 + 带条件写语义的 OpenDAL 存储
 ├── design/
 │   ├── en.md / ch.md      # 产品与 API 设计
@@ -257,7 +261,7 @@ crate 边界、模块职责与实施顺序请参阅：
 - [中文代码架构](design/arch.zh-CN.md)
 - [English Code Architecture](design/arch.md)
 
-元数据原子提交、条件写、恢复和垃圾回收协议请参阅：
+单对象记录模型、条件写、tombstone 与历史/审计边界请参阅：
 
 - [中文 Catalog 设计](design/catalog.zh-CN.md)
 - [English Catalog Design](design/catalog.md)

@@ -1,11 +1,7 @@
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
-use crate::layout::{EntityLayout, validate_record_key};
-
-pub const COMMIT_POINTER_SCHEMA_VERSION: u32 = 1;
 pub const CATALOG_DESCRIPTOR_SCHEMA_VERSION: u32 = 1;
+pub const ENTITY_RECORD_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -25,530 +21,163 @@ impl CatalogDescriptor {
     }
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct EntityVersion(u64);
-
-impl EntityVersion {
-    pub const INITIAL: Self = Self(1);
-
-    /// # Errors
-    /// Returns `InvalidVersion` when the version is zero.
-    pub fn new(value: u64) -> Result<Self, CatalogError> {
-        if value == 0 {
-            return Err(CatalogError::InvalidVersion);
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    /// # Errors
-    /// Returns `VersionOverflow` if no larger representable version exists.
-    pub fn next(self) -> Result<Self, CatalogError> {
-        self.0
-            .checked_add(1)
-            .map(Self)
-            .ok_or(CatalogError::VersionOverflow)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
-#[serde(transparent)]
-pub struct Generation(u64);
-
-impl Generation {
-    pub const INITIAL: Self = Self(1);
-
-    /// # Errors
-    /// Returns `InvalidGeneration` when generation is zero.
-    pub fn new(value: u64) -> Result<Self, CatalogError> {
-        if value == 0 {
-            return Err(CatalogError::InvalidGeneration);
-        }
-        Ok(Self(value))
-    }
-
-    #[must_use]
-    pub const fn get(self) -> u64 {
-        self.0
-    }
-
-    fn next(self) -> Result<Self, CatalogError> {
-        self.0
-            .checked_add(1)
-            .map(Self)
-            .ok_or(CatalogError::GenerationOverflow)
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct EntityKey(String);
-
-impl EntityKey {
-    #[must_use]
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for EntityKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
+/// The complete current state of one Source or Mount.
+///
+/// An active record carries `spec` and no `deleted_at`; a tombstone carries
+/// `deleted_at` and no `spec`, so deleting a Source also removes its
+/// credentials. `revision` changes on every write: the bytes, and therefore the
+/// storage token, are unique per write, which defeats ABA after a
+/// delete/recreate on backends whose token is a content hash.
+///
+/// History and audit are deliberately not part of this object. An append-only
+/// event stream, if required, is a separate system that never sits on the read
+/// path.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum CommitState {
-    Active {
-        generation: Generation,
-        version: EntityVersion,
-        record_key: String,
-    },
-    Tombstone {
-        generation: Generation,
-    },
-}
-
-/// The only published state of a Source or Mount. The storage adapter must
-/// replace this object conditionally using its previous `ETag` or object version.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub struct CommitPointer {
+#[serde(deny_unknown_fields)]
+pub struct EntityRecord<S> {
     pub schema_version: u32,
-    pub entity: EntityKey,
-    #[serde(flatten)]
-    pub state: CommitState,
-    pub operation_id: String,
-    /// Unix timestamp in seconds, supplied by the caller for deterministic
-    /// replay and tests; it is not a concurrency token.
-    pub committed_at: u64,
+    pub entity: String,
+    pub revision: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub deleted_at: Option<u64>,
+    pub spec: Option<S>,
 }
 
-impl CommitPointer {
-    /// Create the first published version of an entity.
-    ///
-    /// # Errors
-    /// Returns an error if the operation ID is empty.
-    pub fn initial_commit(
-        layout: &EntityLayout,
-        operation_id: impl Into<String>,
-        committed_at: u64,
-    ) -> Result<Self, CatalogError> {
-        let operation_id = checked_operation_id(operation_id.into())?;
-        Ok(Self {
-            schema_version: COMMIT_POINTER_SCHEMA_VERSION,
-            entity: layout.key(),
-            state: CommitState::Active {
-                generation: Generation::INITIAL,
-                version: EntityVersion::INITIAL,
-                record_key: layout.version_key(Generation::INITIAL, EntityVersion::INITIAL),
-            },
-            operation_id,
-            committed_at,
-        })
-    }
-
-    /// Build a pointer for the next version. Publishing still requires an
-    /// `If-Match` against the storage token of `self`, not just these checks.
-    ///
-    /// # Errors
-    /// Returns `Conflict` for a stale generation/version or tombstoned entity,
-    /// and an error for an empty operation ID or exhausted version counter.
-    pub fn next_commit(
-        &self,
-        expected_generation: Generation,
-        expected_version: EntityVersion,
-        operation_id: impl Into<String>,
-        committed_at: u64,
-    ) -> Result<Self, CatalogError> {
-        let operation_id = checked_operation_id(operation_id.into())?;
-        let CommitState::Active {
-            generation,
-            version,
-            ..
-        } = self.state
-        else {
-            return Err(CatalogError::Conflict);
-        };
-        if generation != expected_generation || version != expected_version {
-            return Err(CatalogError::Conflict);
-        }
-        let next = version.next()?;
-        Ok(Self {
-            schema_version: COMMIT_POINTER_SCHEMA_VERSION,
-            entity: self.entity.clone(),
-            state: CommitState::Active {
-                generation,
-                version: next,
-                record_key: self.entity.version_key(generation, next),
-            },
-            operation_id,
-            committed_at,
-        })
-    }
-
-    /// Delete this incarnation without removing its generation history.
-    ///
-    /// # Errors
-    /// Returns `Conflict` if the expected generation/version is stale or the
-    /// entity is already deleted; returns an error for an empty operation ID.
-    pub fn delete(
-        &self,
-        expected_generation: Generation,
-        expected_version: EntityVersion,
-        operation_id: impl Into<String>,
-        committed_at: u64,
-    ) -> Result<Self, CatalogError> {
-        let operation_id = checked_operation_id(operation_id.into())?;
-        let CommitState::Active {
-            generation,
-            version,
-            ..
-        } = self.state
-        else {
-            return Err(CatalogError::Conflict);
-        };
-        if generation != expected_generation || version != expected_version {
-            return Err(CatalogError::Conflict);
-        }
-        Ok(Self {
-            schema_version: COMMIT_POINTER_SCHEMA_VERSION,
-            entity: self.entity.clone(),
-            state: CommitState::Tombstone { generation },
-            operation_id,
-            committed_at,
-        })
-    }
-
-    /// Recreate a name as a new incarnation. Old writers holding the previous
-    /// generation cannot pass the state check even if versions restart at one.
-    ///
-    /// # Errors
-    /// Returns `Conflict` if the current pointer is not a tombstone of the
-    /// expected generation, or an error if the generation/operation is invalid.
-    pub fn recreate(
-        &self,
-        expected_generation: Generation,
-        operation_id: impl Into<String>,
-        committed_at: u64,
-    ) -> Result<Self, CatalogError> {
-        let operation_id = checked_operation_id(operation_id.into())?;
-        let CommitState::Tombstone { generation } = self.state else {
-            return Err(CatalogError::Conflict);
-        };
-        if generation != expected_generation {
-            return Err(CatalogError::Conflict);
-        }
-        Ok(Self {
-            schema_version: COMMIT_POINTER_SCHEMA_VERSION,
-            entity: self.entity.clone(),
-            state: CommitState::Active {
-                generation: generation.next()?,
-                version: EntityVersion::INITIAL,
-                record_key: self
-                    .entity
-                    .version_key(generation.next()?, EntityVersion::INITIAL),
-            },
-            operation_id,
-            committed_at,
-        })
-    }
-
-    /// Validate structural invariants after deserialization. This does not
-    /// authenticate the record or substitute for conditional publication.
-    ///
-    /// # Errors
-    /// Returns an error for an unsupported schema, wrong entity, malformed
-    /// version key, zero generation/version, or empty operation ID.
-    pub fn validate(&self, layout: &EntityLayout) -> Result<(), CatalogError> {
-        if self.schema_version != COMMIT_POINTER_SCHEMA_VERSION {
-            return Err(CatalogError::UnsupportedSchema(self.schema_version));
-        }
-        if self.entity != layout.key() {
-            return Err(CatalogError::WrongEntity);
-        }
-        checked_operation_id(self.operation_id.clone())?;
-        match &self.state {
-            CommitState::Active {
-                generation,
-                version,
-                record_key,
-            } => {
-                if generation.get() == 0 {
-                    return Err(CatalogError::InvalidGeneration);
-                }
-                if version.get() == 0 {
-                    return Err(CatalogError::InvalidVersion);
-                }
-                validate_record_key(layout, *generation, *version, record_key)
-            }
-            CommitState::Tombstone { generation } if generation.get() == 0 => {
-                Err(CatalogError::InvalidGeneration)
-            }
-            CommitState::Tombstone { .. } => Ok(()),
-        }
-    }
-
-    /// Whether this published pointer is the result of the supplied operation.
+impl<S> EntityRecord<S> {
     #[must_use]
-    pub fn is_operation(&self, operation_id: &str) -> bool {
-        self.operation_id == operation_id
-    }
-
-    #[must_use]
-    pub const fn active_version(&self) -> Option<EntityVersion> {
-        match self.state {
-            CommitState::Active { version, .. } => Some(version),
-            CommitState::Tombstone { .. } => None,
+    pub fn active(
+        schema_version: u32,
+        entity: impl Into<String>,
+        revision: impl Into<String>,
+        created_at: u64,
+        updated_at: u64,
+        spec: S,
+    ) -> Self {
+        Self {
+            schema_version,
+            entity: entity.into(),
+            revision: revision.into(),
+            created_at,
+            updated_at,
+            deleted_at: None,
+            spec: Some(spec),
         }
     }
 
     #[must_use]
-    pub const fn active_generation(&self) -> Option<Generation> {
-        match self.state {
-            CommitState::Active { generation, .. } => Some(generation),
-            CommitState::Tombstone { .. } => None,
+    pub fn tombstone(
+        schema_version: u32,
+        entity: impl Into<String>,
+        revision: impl Into<String>,
+        created_at: u64,
+        updated_at: u64,
+        deleted_at: u64,
+    ) -> Self {
+        Self {
+            schema_version,
+            entity: entity.into(),
+            revision: revision.into(),
+            created_at,
+            updated_at,
+            deleted_at: Some(deleted_at),
+            spec: None,
         }
     }
 
-    /// The immutable version object this pointer publishes, if active.
     #[must_use]
-    pub fn active_record_key(&self) -> Option<&str> {
-        match &self.state {
-            CommitState::Active { record_key, .. } => Some(record_key),
-            CommitState::Tombstone { .. } => None,
+    pub const fn is_deleted(&self) -> bool {
+        self.deleted_at.is_some()
+    }
+
+    /// Validate the structural invariants of a stored record.
+    ///
+    /// # Errors
+    /// Returns a description when the schema or entity does not match, the
+    /// revision is empty, or the active/tombstone invariant is broken.
+    pub fn validate(&self, schema_version: u32, entity: &str) -> Result<(), String> {
+        if self.schema_version != schema_version {
+            return Err(format!(
+                "record schema version {} is not {schema_version}",
+                self.schema_version
+            ));
+        }
+        if self.entity != entity {
+            return Err(format!(
+                "record entity is {:?}, expected {entity:?}",
+                self.entity
+            ));
+        }
+        if self.revision.is_empty() {
+            return Err("record revision is empty".into());
+        }
+        match (&self.deleted_at, &self.spec) {
+            (None, Some(_)) | (Some(_), None) => Ok(()),
+            (None, None) => Err("active record is missing its spec".into()),
+            (Some(_), Some(_)) => Err("tombstone must not carry a spec".into()),
         }
     }
-}
-
-impl EntityKey {
-    fn version_key(&self, generation: Generation, version: EntityVersion) -> String {
-        format!(
-            "{}/generations/{:020}/versions/{:020}.json",
-            self.as_str(),
-            generation.get(),
-            version.get()
-        )
-    }
-}
-
-fn checked_operation_id(operation_id: String) -> Result<String, CatalogError> {
-    if operation_id.is_empty()
-        || operation_id.len() > 128
-        || !operation_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    {
-        return Err(CatalogError::InvalidOperationId);
-    }
-    Ok(operation_id)
-}
-
-#[derive(Clone, Debug, Eq, thiserror::Error, PartialEq)]
-pub enum CatalogError {
-    #[error("catalog pointer schema version {0} is not supported")]
-    UnsupportedSchema(u32),
-    #[error("entity version must be positive")]
-    InvalidVersion,
-    #[error("entity generation must be positive")]
-    InvalidGeneration,
-    #[error("entity version overflow")]
-    VersionOverflow,
-    #[error("entity generation overflow")]
-    GenerationOverflow,
-    #[error("operation ID must contain 1-128 ASCII letters, digits, '-' or '_'")]
-    InvalidOperationId,
-    #[error("commit pointer belongs to another entity")]
-    WrongEntity,
-    #[error("commit pointer has record key {actual:?}; expected {expected:?}")]
-    InvalidRecordKey { expected: String, actual: String },
-    #[error("catalog state changed; reload current and revalidate preconditions")]
-    Conflict,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tarn_core::source::SourceName;
 
-    fn layout() -> EntityLayout {
-        EntityLayout::source(&SourceName::new("s3-prod").unwrap())
-    }
-
-    fn initial() -> CommitPointer {
-        CommitPointer::initial_commit(&layout(), "create-001", 100).unwrap()
+    fn active() -> EntityRecord<String> {
+        EntityRecord::active(1, "source", "rev-1", 100, 200, "spec".to_owned())
     }
 
     #[test]
-    fn creates_updates_and_deletes_one_incarnation() {
-        let created = initial();
-        assert_eq!(created.active_version(), Some(EntityVersion::INITIAL));
-        created.validate(&layout()).unwrap();
+    fn active_and_tombstone_have_distinct_json_shapes() {
+        let json = serde_json::to_value(active()).unwrap();
+        assert_eq!(json["revision"], "rev-1");
+        assert!(
+            json.get("deleted_at")
+                .is_some_and(serde_json::Value::is_null)
+        );
+        assert_eq!(json["spec"], "spec");
 
-        let updated = created
-            .next_commit(
-                Generation::INITIAL,
-                EntityVersion::INITIAL,
-                "update-002",
-                200,
-            )
-            .unwrap();
-        assert_eq!(updated.active_version(), EntityVersion::new(2).ok());
-        updated.validate(&layout()).unwrap();
-
-        let deleted = updated
-            .delete(
-                Generation::INITIAL,
-                EntityVersion::new(2).unwrap(),
-                "delete-003",
-                300,
-            )
-            .unwrap();
-        assert_eq!(deleted.active_version(), None);
-        deleted.validate(&layout()).unwrap();
-        assert!(deleted.is_operation("delete-003"));
+        let tombstone = EntityRecord::<String>::tombstone(1, "source", "rev-2", 100, 300, 300);
+        let json = serde_json::to_value(&tombstone).unwrap();
+        assert_eq!(json["deleted_at"], 300);
+        assert!(json.get("spec").is_some_and(serde_json::Value::is_null));
     }
 
     #[test]
-    fn local_state_checks_reject_mismatched_preconditions() {
-        let current = initial();
-        assert_eq!(
-            current.next_commit(
-                Generation::new(2).unwrap(),
-                EntityVersion::INITIAL,
-                "wrong-generation",
-                200
-            ),
-            Err(CatalogError::Conflict)
-        );
-        assert_eq!(
-            current.next_commit(
-                Generation::INITIAL,
-                EntityVersion::new(2).unwrap(),
-                "wrong-version",
-                200
-            ),
-            Err(CatalogError::Conflict)
-        );
-        assert_eq!(
-            current.delete(
-                Generation::new(2).unwrap(),
-                EntityVersion::INITIAL,
-                "wrong-delete",
-                200
-            ),
-            Err(CatalogError::Conflict)
+    fn validation_rejects_broken_invariants() {
+        let record = active();
+        record.validate(1, "source").unwrap();
+        assert!(record.validate(2, "source").is_err());
+        assert!(record.validate(1, "mount").is_err());
+
+        let mut empty_revision = active();
+        empty_revision.revision = String::new();
+        assert!(empty_revision.validate(1, "source").is_err());
+
+        let mut no_spec = active();
+        no_spec.spec = None;
+        assert!(no_spec.validate(1, "source").is_err());
+
+        let mut tombstone_with_spec =
+            EntityRecord::<String>::tombstone(1, "source", "rev-3", 100, 300, 300);
+        tombstone_with_spec.spec = Some("spec".to_owned());
+        assert!(tombstone_with_spec.validate(1, "source").is_err());
+    }
+
+    #[test]
+    fn a_new_revision_changes_the_encoded_bytes() {
+        let first = EntityRecord::active(1, "source", "rev-a", 100, 100, "spec".to_owned());
+        let second = EntityRecord::active(1, "source", "rev-b", 100, 100, "spec".to_owned());
+        assert_ne!(
+            serde_json::to_vec(&first).unwrap(),
+            serde_json::to_vec(&second).unwrap()
         );
     }
 
     #[test]
-    fn stale_local_copy_requires_storage_cas_not_another_local_check() {
-        let stale = initial();
-        let published = stale
-            .next_commit(
-                Generation::INITIAL,
-                EntityVersion::INITIAL,
-                "update-002",
-                200,
-            )
-            .unwrap();
-
-        // This only builds a candidate. The repository must publish `stale`
-        // and `published` using their original, distinct storage tokens.
-        let stale_candidate = stale
-            .next_commit(
-                Generation::INITIAL,
-                EntityVersion::INITIAL,
-                "stale-write",
-                300,
-            )
-            .unwrap();
-        assert_eq!(published.state, stale_candidate.state);
-        assert_ne!(published.operation_id, stale_candidate.operation_id);
-    }
-
-    #[test]
-    fn recreation_increments_generation_and_restarts_version() {
-        let deleted = initial()
-            .delete(
-                Generation::INITIAL,
-                EntityVersion::INITIAL,
-                "delete-002",
-                200,
-            )
-            .unwrap();
-        let recreated = deleted
-            .recreate(Generation::INITIAL, "recreate-003", 300)
-            .unwrap();
-        assert_eq!(
-            recreated.state,
-            CommitState::Active {
-                generation: Generation::new(2).unwrap(),
-                version: EntityVersion::INITIAL,
-                record_key: layout()
-                    .version_key(Generation::new(2).unwrap(), EntityVersion::INITIAL),
-            }
-        );
-        recreated.validate(&layout()).unwrap();
-
-        assert_eq!(
-            deleted.recreate(Generation::new(2).unwrap(), "old-writer", 400),
-            Err(CatalogError::Conflict)
-        );
-        assert_eq!(
-            recreated.delete(
-                Generation::INITIAL,
-                EntityVersion::INITIAL,
-                "old-incarnation",
-                400
-            ),
-            Err(CatalogError::Conflict)
-        );
-    }
-
-    #[test]
-    fn pointer_serialization_has_an_explicit_stable_envelope() {
-        let pointer = initial();
-        let json = serde_json::to_value(&pointer).unwrap();
+    fn descriptor_serialization_is_stable() {
+        let json = serde_json::to_value(CatalogDescriptor::new("epoch-1")).unwrap();
         assert_eq!(json["schema_version"], 1);
-        assert_eq!(json["state"], "active");
-        assert_eq!(json["generation"], 1);
-        assert_eq!(json["version"], 1);
-        assert_eq!(json["operation_id"], "create-001");
-        assert!(json.get("record_key").is_some());
-
-        let decoded: CommitPointer = serde_json::from_value(json).unwrap();
-        decoded.validate(&layout()).unwrap();
-    }
-
-    #[test]
-    fn validation_rejects_foreign_version_objects() {
-        let mut pointer = initial();
-        pointer.state = CommitState::Active {
-            generation: Generation::INITIAL,
-            version: EntityVersion::INITIAL,
-            record_key: "_tarn/v1/sources/other/generations/00000000000000000001/versions/00000000000000000001.json".into(),
-        };
-        assert!(matches!(
-            pointer.validate(&layout()),
-            Err(CatalogError::InvalidRecordKey { .. })
-        ));
-    }
-
-    #[test]
-    fn result_unknown_recovery_can_recognize_completed_operation() {
-        let current = initial();
-        assert!(current.is_operation("create-001"));
-        assert!(!current.is_operation("create-002"));
+        assert_eq!(json["epoch"], "epoch-1");
     }
 }

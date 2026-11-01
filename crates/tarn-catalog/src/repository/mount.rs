@@ -1,17 +1,13 @@
-//! Mount repository: Mount metadata reads and commits over the shared entity
-//! repository core. A mount path is percent-encoded into one object-key
-//! component (`/finance/reports` becomes `%2Ffinance%2Freports`), so no
-//! logical path can escape the `_tarn/v1/mounts/` prefix.
+//! Mount repository: Mount metadata as one object per entity under
+//! `_tarn/v1/mounts/<encoded-path>.json`.
 
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_storage::opendal::ObjectStore;
 
-use super::{
-    EntityKind, EntityRecordEnvelope, EntityRepository, PutOutcome, RepoError,
-};
-use crate::layout::{MOUNTS_PREFIX, EntityLayout};
+use super::{EntityKind, EntityRecord, EntityRepository, PutOutcome, RepoError};
+use crate::layout::{MOUNTS_PREFIX, mount_key};
+use crate::model::ENTITY_RECORD_SCHEMA_VERSION;
 
-pub const MOUNT_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const MOUNT_ENTITY: &str = "mount";
 
 /// Marks [`MountSpec`] records as the Mount entity.
@@ -19,22 +15,26 @@ pub const MOUNT_ENTITY: &str = "mount";
 pub(crate) struct MountKind;
 
 impl EntityKind for MountKind {
-    const SCHEMA_VERSION: u32 = MOUNT_RECORD_SCHEMA_VERSION;
+    const SCHEMA_VERSION: u32 = ENTITY_RECORD_SCHEMA_VERSION;
     const ENTITY: &'static str = MOUNT_ENTITY;
     type Spec = MountSpec;
+
+    fn validate_spec(spec: &MountSpec) -> Result<(), String> {
+        spec.validate().map_err(|err| err.to_string())
+    }
 }
 
-/// The on-disk record of one Mount incarnation.
-pub type MountRecord = EntityRecordEnvelope<MountSpec>;
+/// The on-disk record of one active Mount (or of its tombstone).
+pub type MountRecord = EntityRecord<MountSpec>;
 
 /// The published state of a Mount, as returned by reads and writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountEntity {
     pub path: MountPath,
     pub spec: MountSpec,
-    pub generation: u64,
-    pub version: u64,
+    pub revision: String,
     pub created_at: u64,
+    pub updated_at: u64,
 }
 
 /// Read/commit access to Mount metadata over an [`ObjectStore`].
@@ -46,19 +46,10 @@ impl MountRepository {
         Self(EntityRepository::new(store))
     }
 
-    /// Direct store access for tests (key surgery, record inspection).
+    /// Direct store access for tests (raw record inspection, CAS races).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ObjectStore {
         self.0.store()
-    }
-
-    /// Ensure the catalog descriptor exists and is a supported schema version.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or an unsupported existing
-    /// descriptor; the caller must not write metadata afterwards.
-    pub async fn init_catalog(&self, epoch: &str) -> Result<(), RepoError> {
-        self.0.init_catalog(epoch).await
     }
 
     /// Read the published state of a Mount.
@@ -66,8 +57,8 @@ impl MountRepository {
     /// # Errors
     /// Returns `RepoError::NotFound` for a missing or tombstoned Mount.
     pub async fn get(&self, path: &MountPath) -> Result<MountEntity, RepoError> {
-        let record = self.0.get_record(&EntityLayout::mount(path)).await?;
-        Ok(entity_from(path.clone(), record))
+        let record = self.0.get_record(&mount_key(path)).await?;
+        entity_from(path.clone(), record)
     }
 
     /// List all active Mounts, ordered by logical path.
@@ -80,69 +71,60 @@ impl MountRepository {
         let mut entities = listed
             .into_iter()
             .map(|listed| {
-                let path =
-                    MountPath::from_key_component(&listed.key_component).map_err(|_| {
-                        RepoError::Corrupt {
-                            key: format!("{MOUNTS_PREFIX}{}", listed.key_component),
-                            detail: "listed mount key component is not a canonical mount path"
-                                .into(),
-                        }
-                    })?;
-                Ok(entity_from(path, listed.record))
+                let path = MountPath::from_key_component(&listed.key_component).map_err(|_| {
+                    RepoError::Corrupt {
+                        key: format!("{MOUNTS_PREFIX}{}.json", listed.key_component),
+                        detail: "listed mount key component is not a canonical mount path".into(),
+                    }
+                })?;
+                entity_from(path, listed.record)
             })
             .collect::<Result<Vec<_>, RepoError>>()?;
         entities.sort_by(|a, b| a.path.cmp(&b.path));
         Ok(entities)
     }
 
-    /// Mount or update a path (`PUT` semantics): create when absent, publish
-    /// the next version when active, recreate when tombstoned. Re-publishing
-    /// the identical spec is a no-op.
+    /// Mount or update a path (`PUT` semantics): create when absent, replace
+    /// the record when active, recreate when tombstoned. Re-publishing the
+    /// identical spec is a no-op.
     ///
     /// # Errors
-    /// Returns `RepoError::Conflict` when concurrent writers keep winning the
-    /// race; the caller may retry with the same operation ID.
+    /// Returns `RepoError::InvalidSpec` before any write when the spec is
+    /// invalid, and `RepoError::Conflict` when concurrent writers keep winning
+    /// the race.
     pub async fn put(
         &self,
         path: &MountPath,
         spec: MountSpec,
-        operation_id: &str,
-        committed_at: u64,
+        now: u64,
     ) -> Result<PutOutcome<MountEntity>, RepoError> {
-        let outcome = self
-            .0
-            .put_record(&EntityLayout::mount(path), spec, operation_id, committed_at)
-            .await?;
+        let outcome = self.0.put_record(&mount_key(path), spec, now).await?;
         Ok(PutOutcome {
-            entity: entity_from(path.clone(), outcome.record),
+            entity: entity_from(path.clone(), outcome.record)?,
             created: outcome.created,
         })
     }
 
-    /// Unmount a path by publishing a tombstone over its active pointer.
+    /// Unmount a path by replacing its record with a tombstone.
     ///
     /// # Errors
     /// Returns `RepoError::NotFound` when the Mount is missing or already
     /// deleted, `RepoError::Conflict` when the race cannot be won.
-    pub async fn delete(
-        &self,
-        path: &MountPath,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<(), RepoError> {
-        self.0
-            .delete_record(&EntityLayout::mount(path), operation_id, committed_at)
-            .await
+    pub async fn delete(&self, path: &MountPath, now: u64) -> Result<(), RepoError> {
+        self.0.delete_record(&mount_key(path), now).await
     }
 }
 
-#[must_use]
-fn entity_from(path: MountPath, record: MountRecord) -> MountEntity {
-    MountEntity {
+fn entity_from(path: MountPath, record: MountRecord) -> Result<MountEntity, RepoError> {
+    let spec = record.spec.ok_or_else(|| RepoError::Corrupt {
+        key: mount_key(&path),
+        detail: "active record is missing its spec".into(),
+    })?;
+    Ok(MountEntity {
         path,
-        spec: record.spec,
-        generation: record.generation.get(),
-        version: record.version.get(),
+        spec,
+        revision: record.revision,
         created_at: record.created_at,
-    }
+        updated_at: record.updated_at,
+    })
 }

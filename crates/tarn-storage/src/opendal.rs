@@ -1,9 +1,9 @@
 //! `OpenDAL` adapter carrying the conditional-write semantics the catalog
-//! commit protocol requires ([Catalog 设计](../../design/catalog.md)).
+//! record protocol requires ([Catalog design](../../design/catalog.md)).
 //!
 //! Two kinds of backends exist:
 //!
-//! - `Native` (S3 and compatible stores): create and replace `current.json`
+//! - `Native` (S3 and compatible stores): create and replace entity records
 //!   with server-side conditions (`if_not_exists` / `if_match` on the `ETag`).
 //!   Whether a concrete S3-compatible vendor honors these conditions must be
 //!   verified per backend; see design/catalog.md §8.
@@ -124,7 +124,7 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
     }
 }
 
-/// Object storage for catalog metadata with commit-protocol semantics.
+/// Object storage for catalog metadata with conditional-write semantics.
 ///
 /// Cheaply cloneable: clones share one backend and one write guard, so a
 /// single backend can back several repositories (Source, Mount) while their
@@ -244,6 +244,8 @@ impl ObjectStore {
                             }));
                         }
                         Err(err) if err.kind() == ErrorKind::ConditionNotMatch => {}
+                        // The object was deleted between `stat` and `read`.
+                        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                         Err(err) => return Err(err.into()),
                     }
                 }
@@ -267,24 +269,6 @@ impl ObjectStore {
         }
     }
 
-    /// Write an object at an immutable path (fresh version objects). Callers
-    /// must only use keys that can never be republished.
-    ///
-    /// # Errors
-    /// Returns `StoreError` on backend failures.
-    pub async fn write(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) => {
-                operator.write(key, bytes.to_vec()).await?;
-            }
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.exclusive().await?;
-                operator.write(key, bytes.to_vec()).await?;
-            }
-        }
-        Ok(())
-    }
-
     /// List every object key under `prefix`, recursively. Used by catalog
     /// enumeration; normal entity reads never list.
     ///
@@ -302,7 +286,10 @@ impl ObjectStore {
                 operator.list_options(prefix, options).await?
             }
         };
-        Ok(entries.iter().map(|entry| entry.path().to_owned()).collect())
+        Ok(entries
+            .iter()
+            .map(|entry| entry.path().to_owned())
+            .collect())
     }
 
     /// Create `key` atomically only if it does not exist yet
@@ -317,7 +304,10 @@ impl ObjectStore {
                     if_not_exists: true,
                     ..WriteOptions::default()
                 };
-                operator.write_options(key, bytes.to_vec(), options).await?;
+                map_write_result(
+                    operator.write_options(key, bytes.to_vec(), options).await,
+                    false,
+                )?;
             }
             StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.exclusive().await?;
@@ -348,7 +338,10 @@ impl ObjectStore {
                     if_match: Some(token.as_str().to_owned()),
                     ..WriteOptions::default()
                 };
-                operator.write_options(key, bytes.to_vec(), options).await?;
+                map_write_result(
+                    operator.write_options(key, bytes.to_vec(), options).await,
+                    true,
+                )?;
             }
             StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.exclusive().await?;
@@ -368,6 +361,34 @@ impl ObjectStore {
             }
         }
         Ok(())
+    }
+}
+
+/// Map an `OpenDAL` write failure onto the catalog's conflict category.
+///
+/// S3 reports a failed `If-Match` / `If-None-Match` as 412 (`ConditionNotMatch`
+/// in `OpenDAL`), a conflicting concurrent operation as 409 (`Conflict`), and a
+/// conditional overwrite whose object was deleted as 404. All three mean the
+/// read-modify-write lost its race. `missing_is_conflict` controls whether 404
+/// is a lost race (conditional replace) or a real error (create).
+fn map_write_result<T>(
+    result: Result<T, Error>,
+    missing_is_conflict: bool,
+) -> Result<(), StoreError> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::ConditionNotMatch | ErrorKind::Conflict
+            ) =>
+        {
+            Err(StoreError::ConditionNotMatch)
+        }
+        Err(err) if missing_is_conflict && err.kind() == ErrorKind::NotFound => {
+            Err(StoreError::ConditionNotMatch)
+        }
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -396,4 +417,48 @@ async fn lock_file(lock_path: &Path, shared: bool) -> Result<std::fs::File, Stor
     })
     .await
     .map_err(|err| StoreError::Task(err.to_string()))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conditional_write_failures_map_to_the_retryable_conflict_category() {
+        let precondition = Error::new(ErrorKind::ConditionNotMatch, "412");
+        assert!(matches!(
+            map_write_result::<()>(Err(precondition), false),
+            Err(StoreError::ConditionNotMatch)
+        ));
+
+        // S3 may return 409 ConditionalRequestConflict for a conflicting
+        // conditional write; OpenDAL reports it as ErrorKind::Conflict.
+        let conflicting = Error::new(ErrorKind::Conflict, "409");
+        assert!(matches!(
+            map_write_result::<()>(Err(conflicting), false),
+            Err(StoreError::ConditionNotMatch)
+        ));
+
+        // A conditional replace loses its race if the object was deleted.
+        let deleted = Error::new(ErrorKind::NotFound, "404");
+        assert!(matches!(
+            map_write_result::<()>(Err(deleted), true),
+            Err(StoreError::ConditionNotMatch)
+        ));
+    }
+
+    #[test]
+    fn unrelated_write_failures_remain_backend_errors() {
+        let missing = Error::new(ErrorKind::NotFound, "404");
+        assert!(matches!(
+            map_write_result::<()>(Err(missing), false),
+            Err(StoreError::Backend(_))
+        ));
+
+        let denied = Error::new(ErrorKind::PermissionDenied, "403");
+        assert!(matches!(
+            map_write_result::<()>(Err(denied), false),
+            Err(StoreError::Backend(_))
+        ));
+    }
 }

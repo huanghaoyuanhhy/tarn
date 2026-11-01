@@ -2,76 +2,110 @@
 
 [English](catalog.md)
 
-本文定义 Tarn 控制面元数据在对象存储中的持久化和提交协议。代码边界见[代码架构](arch.zh-CN.md)，Source/Mount API 见 [MVP 设计](ch.md)。
+本文定义 Tarn 如何在对象存储上持久化和提交 Source 与 Mount 元数据。crate 边界见[代码架构](arch.zh-CN.md)，Source/Mount API 见 [MVP 设计](ch.md)。
 
 ## 1. 范围与保证
 
-Catalog 是 Source 和 Mount 元数据的唯一权威存储。对象存储是唯一持久化层；路由、缓存和句柄都是可重建的派生状态。
+Catalog 是 Source 和 Mount 元数据的唯一权威存储。对象存储是唯一的持久化层；路由、缓存和句柄都是从它派生、可重建的状态。
 
-MVP 保证的目标是：
+Tarn 为**每个实体保存一个对象**。完整的当前记录就在这个对象里，一次条件 PUT 就是提交。MVP 的目标是：
 
-- **每个 Source 或 Mount 独立原子提交**：读者看到完整旧版本或完整新版本，不看到半次更新。
-- **乐观并发控制**：基于旧状态的写入者不能覆盖已提交的新状态。
-- **删除后重建隔离**：同名新实体与旧实体属于不同 generation，旧写入者不能复活旧实体。
-- **提交结果可恢复**：超时后能通过 operation ID 判断操作是否已发布。
-- **读取不依赖目录列举**：正常读取通过 current 精确定位版本对象；唯一的例外是显式的实体枚举（§6）。
+- **原子发布**：读者看到完整的旧记录或完整的新记录，永远不会看到半截更新。
+- **乐观并发**：基于过期对象读取的写者会输掉 compare-and-swap，重新读取已发布记录后重试（或收到 409）。
+- **删除/重建隔离**：每次写入都带一个新的随机 `revision`，即使 spec 不变，字节和存储 token 也会变化。删除/重建之前捕获的 token 永远无法匹配新 incarnation，从而在 token 是内容哈希的后端上避免 ABA。
+- **删除即清除凭证**：tombstone 把 spec 置为 `null`，删除 Source 时静态凭证也从当前记录中移除。
+- **无需 operation ID 也能恢复未知结果**：`PUT` 按值幂等，`GET` 可以确定结果；删除已删除实体返回 `404`。没有 operation ID 历史需要核对。
+- **读不需要 listing**：读单个实体就是一次 `GET`；listing 只用于实体枚举。
 
-MVP **不保证跨 Source、跨 Mount 或 Source 与 Mount 之间的多实体事务**，也不通过全局锁或全局 current 伪装这种保证。
+MVP **不提供**：
 
-当前代码实现对象布局、持久化信封、纯状态转换、OpenDAL 对象存储（位于 `tarn-storage`）、Source 仓库和 Source HTTP API。S3 的条件写由服务端执行（`If-None-Match: *` / `If-Match`）；`ram` 和 `fs` 采用锁串行化加内容哈希 token，适用范围分别为单进程和单机。具体 S3 兼容服务的条件写行为仍需对每个声明的后端逐一验证。
+- 实体对象内部的版本历史、审计或时间旅行；
+- 跨 Source、跨 Mount，或两者之间的多实体事务；
+- Mount 与 Source 之间的引用完整性；
+- tombstone 的自动垃圾回收；
+- 在未经验证的后端上安全的条件写（见 §7）。
 
-## 2. 为什么需要 current
-
-不可变版本对象适合保存完整记录，但不能单独说明哪个版本已经发布。`current.json` 是每个 Source/Mount 的唯一提交点：
-
-1. 新版本完整写入不可变对象；
-2. 通过条件写切换 current；
-3. current 切换成功才代表提交成功，读者才能看到新版本。
-
-直接覆盖业务记录虽然可能单次写入原子，却不能提供旧版本保护、删除代数、审计历史和恢复语义。版本对象未发布时，即使上传成功，也不影响读者。
-
-## 3. 对象布局
+## 2. 每个实体一个对象
 
 ```text
 _tarn/v1/
-├── catalog.json
+├── catalog.json                      # 格式描述符
 ├── sources/
-│   └── <encoded-source-name>/
-│       ├── current.json
-│       └── generations/
-│           └── <020-digit-generation>/
-│               └── versions/
-│                   ├── <020-digit-version>.json
-│                   └── ...
-└── mounts/
-    └── <encoded-mount-path>/
-        ├── current.json
-        └── generations/
-            └── <020-digit-generation>/
-                └── versions/
-                    ├── <020-digit-version>.json
-                    └── ...
+│   └── <encoded-source-name>.json
+├── mounts/
+│   └── <encoded-mount-path>.json
+└── .writer.lock                      # 仅 fs 后端
 ```
 
-例如 Source `s3-prod` 的第 1 代第 2 版：
+Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/reports` 变成 `%2Ffinance%2Freports`。编码保证名字或路径不能增加 key 段。
 
-```text
-_tarn/v1/sources/s3-prod/generations/00000000000000000001/versions/00000000000000000002.json
+为什么用单对象，而不是“指针 + 不可变版本记录”：
+
+- Source/Mount 记录很小，一次 `PUT` 就能原子发布；
+- 不存在“写完记录、再发布指针”之间的窗口，因此指针不可能指向另一个操作写的记录；
+- 正常读取是一次 `GET`，而不是指针加记录；
+- listing 每个实体读一个对象，而不是指针加记录。
+
+旧的嵌套布局（`<entity>/current.json` 加 `generations/<g>/versions/<v>.json`）不再读取。目前没有生产数据；旧的测试 bucket 应当清空或使用新的 base path。
+
+## 3. 记录结构
+
+active 记录：
+
+```json
+{
+  "schema_version": 1,
+  "entity": "source",
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900,
+  "deleted_at": null,
+  "spec": {
+    "provider": "s3",
+    "provider_config": {
+      "bucket": "corp-lakehouse",
+      "base_path": "warehouse",
+      "region": "us-west-2",
+      "cred": { "type": "iam" }
+    }
+  }
+}
 ```
 
-Mount `/finance/reports` 的提交指针：
+tombstone：
 
-```text
-_tarn/v1/mounts/%2Ffinance%2Freports/current.json
+```json
+{
+  "schema_version": 1,
+  "entity": "source",
+  "revision": "b6d767d2f8ed5d21a44b0e5886680cb9",
+  "created_at": 1793404800,
+  "updated_at": 1793405200,
+  "deleted_at": 1793405200,
+  "spec": null
+}
 ```
 
-名称和逻辑路径分别经百分号编码为一个 key 段，防止碰撞和额外路径段。版本号固定为 20 位十进制，使 key 可排序；但正常读取**不得依赖对象列表或最大版本号推测 current**。
+字段：
 
-generation 必须属于版本对象路径。若删除后从 version 1 重建，却仍复用旧版本路径，就会违反不可变性，并让异步 GC 可能删除新记录。
+- `schema_version`：记录格式版本。不支持的版本会被拒绝，而不会被覆盖。
+- `entity`：`"source"` 或 `"mount"`。Mount 记录的该字段是 `"mount"`，尽管 key 位于 `mounts/` 下。
+- `revision`：每次写入生成的新 UUID。它是用于 ABA 防护和未来客户端 `If-Match` 的写令牌，**不是**历史链；只保存最新 revision。
+- `created_at`：当前 incarnation 首次创建的时间；更新时保留，重建时重置。
+- `updated_at`：本记录最后一次写入的时间（包括删除）。
+- `deleted_at`：active 记录为 `null`；tombstone 为删除时间。
+- `spec`：完整的 `SourceSpec` 或 `MountSpec`；tombstone 为 `null`。
 
-## 4. 根描述文件不是事务指针
+写入和读取时都会校验的不变量：
 
-`catalog.json` 描述控制面格式与整个 Catalog 的初始化身份：
+- schema 和 entity 标记匹配；
+- `revision` 非空；
+- active（有 `spec`、无 `deleted_at`）或 tombstone（无 `spec`、有 `deleted_at`），不能混合；
+- active spec 通过 `SourceSpec::validate` 或 `MountSpec::validate`。
+
+## 4. 描述符
+
+`_tarn/v1/catalog.json` 描述控制面格式：
 
 ```json
 {
@@ -80,203 +114,175 @@ generation 必须属于版本对象路径。若删除后从 version 1 重建，�
 }
 ```
 
-- `schema_version` 控制持久化格式演进；
-- `epoch` 只在有意重新初始化整个 Catalog 时改变；
-- 它不负责 Source/Mount 的每次提交；
-- 它不是全局锁，也不让多个实体写入成为事务。
+`epoch` 只在整库被刻意重新初始化时改变。描述符**不是**事务指针，也不参与实体提交。初始化用 `If-None-Match: *` 避免覆盖并发创建的描述符；已存在的描述符会被校验并返回，因此进程日志里打印的是实际 epoch，而不是本地生成的随机值。
 
-正常启动时，如果 descriptor 不存在，需要通过 `If-None-Match: *` 或等价机制防止并发初始化覆盖。发现已有 descriptor 后必须校验格式版本；不支持时不能继续写入。
+## 5. 读协议
 
-## 5. current 与版本记录
+读取 Source/Mount：
 
-一个 active current 示例：
+1. 对精确 key 执行 `GET`。
+2. 解析记录并校验 schema、entity 标记和身份。
+3. tombstone 对普通调用者返回 `NotFound`。
+4. 校验 active spec。
+5. 返回 spec，以及 `revision`、`created_at`、`updated_at`。
 
-```json
-{
-  "schema_version": 1,
-  "entity": "_tarn/v1/mounts/%2Ffinance%2Freports",
-  "state": "active",
-  "generation": 3,
-  "version": 42,
-  "record_key": "_tarn/v1/mounts/%2Ffinance%2Freports/generations/00000000000000000003/versions/00000000000000000042.json",
-  "operation_id": "01JYOPERATION...",
-  "committed_at": 1793404800
-}
-```
+没有指针要跟随，也没有 record key 要校验。并发写可能在读取之后替换对象；读者手里已经是一个完整、自包含的值。
 
-`record_key` 指向该实体、该 generation、该 version 的不可变记录。读取时必须校验其归属，不能盲目追随指针。`committed_at` 是 Unix 秒时间戳，只用于审计和调试，不参与并发正确性。
+### Listing
 
-版本记录应包含完整业务状态，而不是要求读取者拼接未定义的 diff。建议 Mount 版本记录使用如下 envelope：
+`GET /v1/sources` 和 `GET /v1/mounts` 枚举 active 实体。listing 是唯一允许列目录的操作：
 
-```json
-{
-  "schema_version": 1,
-  "entity": "mount",
-  "generation": 3,
-  "version": 42,
-  "spec": {
-    "source": "s3-prod",
-    "subpath": "finance/quarterly_reports",
-    "format": "iceberg",
-    "vector_schema": { "column": "embedding", "metric": "cosine" },
-    "cache_policy": { "metadata_ttl_seconds": 300 }
-  }
-}
-```
+1. 递归列出 `sources/` 或 `mounts/` 前缀；
+2. 只保留直接的 `<encoded>.json`；描述符、writer lock 和任何嵌套 key 都不是实体；
+3. 逐个读取、校验并跳过 tombstone；
+4. 按名字或逻辑路径排序。
 
-上述业务版本记录的 envelope 是后续 repository 实现契约，目前代码只实现 current 和状态机。持久化模型与 HTTP DTO 分离；不能在 API 响应中暴露静态凭证。
+Listing 按实体最终一致：每一项反映调用过程中某一时刻的已提交状态，并发提交或删除的实体可能相对彼此出现或消失；没有跨实体快照。
 
-## 6. 读取协议
+## 6. 创建、更新、删除与重建
 
-正常读取一个 Source/Mount：
-
-1. 精确读取它的 `current.json`；
-2. 校验 schema version、entity、generation、version 和 record key；
-3. 如果是 tombstone，返回 Not Found，但保留墓碑供写入协调；
-4. 如果是 active，精确读取 record key 指向的版本对象；
-5. 校验版本记录身份和完整性，再构造领域对象。
-
-一个 current 对应一个提交视图。读取过程中另一个提交可以发生，但只要版本对象未被 GC，当前读者仍读完整旧版本。current 与其版本对象的读取不是一个跨对象事务，因此 GC 必须尊重活跃读取的保留期限或引用保护。
-
-### 枚举（Listing）
-
-`GET /v1/sources` 与 `GET /v1/mounts` 枚举实体，这是唯一允许列目录的读取路径：
-
-1. 在 `sources/` 或 `mounts/` 前缀下递归列出 `current.json`；版本对象与无关键一律忽略；
-2. 对每个命中的指针重新读取，并按单实体读取同样地校验；
-3. 跳过 tombstone：已删除的实体不出现。
-
-枚举是逐实体的最终一致快照：每个实体反映的是调用期间某一时刻的已提交状态，并发提交或删除的实体相互之间可能出现或不出现，不存在跨实体快照。
-
-## 7. 创建、更新和删除
+所有变更使用同一顺序：读取当前对象（如果有），构造一个带新 `revision` 的完整记录，再用一次条件写发布。
 
 ### 创建
 
-1. 确认 current 不存在；
-2. 构造 generation 1、version 1 的不可变版本记录；
-3. 完整上传版本对象；
-4. 用 `If-None-Match: *` 创建 current；
-5. 条件写成功才返回 Created。
-
-若 current 已存在，不能把创建当作普通更新；如果它是 tombstone，必须走重建流程。
+1. 读取精确 key，必须不存在。
+2. 构造 active 记录，`created_at = updated_at = now`。
+3. 用 `If-None-Match: *` 执行 `PUT`。
+4. 只有条件写成功后才返回 Created。
 
 ### 更新
 
-1. 读取 current，保留存储返回的 ETag 或对象版本 token；
-2. 校验业务 requirements 和预期 generation/version；
-3. 生成 operation ID 和下一版完整记录；
-4. 写入新的不可变版本对象；
-5. 用 previous ETag 对应的 `If-Match` 替换 current；
-6. 条件写成功即提交；ConditionNotMatch 表示冲突。
+1. 读取当前 active 记录，保留其存储 token。
+2. 如果 spec 完全相同，返回当前记录，不写入、不产生新 revision。
+3. 构造下一条 active 记录：保留 `created_at`，设置 `updated_at = now`，生成新 `revision`。
+4. 用第 1 步的 token 做 `If-Match` 条件 `PUT`。
+5. 成功即提交；条件失败表示输掉竞争。
 
-冲突后必须重新读取 current，并重新验证业务前提。不能盲目重试同一个 CAS，也不能直接覆盖新 current。可复用未发布的版本对象，但只有新 current 指向它后才生效。
-
-**状态机检查和 ETag 条件写都必要，但作用不同：**
-
-- generation/version 是业务状态和删除隔离；
-- ETag/对象版本 token 是存储提交时的互斥条件；
-- 客户端计算“下一版本”不等于已原子发布。
+如果实体是 tombstone，`PUT` 会重建它（见下文）。
 
 ### 删除
 
-1. 读取 active current 并保留 ETag；
-2. 基于相同 generation/version 构造 tombstone current；
-3. 用 `If-Match` 替换 current；
-4. 成功后不再向普通读取者返回实体；
-5. 异步回收历史版本，不在提交路径里立即擦除 current 和历史。
+1. 读取 active 记录，保留其存储 token。
+2. 构造 tombstone：`deleted_at = updated_at = now`，`spec = null`，新 `revision`；保留 `created_at`。
+3. 用 `If-Match` 条件 `PUT`。
+4. 普通读取不再看到该实体；tombstone 保留。
+5. 删除不存在或已删除的实体返回 `NotFound`。
 
-tombstone 示例：
+### 重建
 
-```json
-{
-  "schema_version": 1,
-  "entity": "_tarn/v1/sources/s3-prod",
-  "state": "tombstone",
-  "generation": 3,
-  "operation_id": "01JYDELETE...",
-  "committed_at": 1793404900
-}
+对 tombstone 执行 `PUT` 会构造新的 active 记录：`created_at = updated_at = now`、新 `revision`、给定 spec，然后用 tombstone 的 token 做 `If-Match` 替换。旧 incarnation 的写者无法获胜：它们的 token 属于已经不存在的字节，而新记录的 revision 又保证字节唯一。
+
+### 输掉竞争
+
+条件失败表示另一个写者先发布。仓库重新读取当前记录，并在有界次数（32 次）内重试。每次重试之间让出调度，避免一个写者在紧凑的读/CAS 循环里饿死另一个写者。次数耗尽后 API 返回 `409 Conflict`。
+
+`PUT` 是 upsert：如果实体被并发删除，重试会重建它。重复发布相同的 active spec 是无操作。创建和重建返回 `201`；更新和无操作返回 `200`。
+
+## 7. 各后端的条件写
+
+S3 及 S3 兼容服务：
+
+- 创建使用 `If-None-Match: *`（`PUT` 的 `If-None-Match`）；
+- 更新、删除、重建使用读取时捕获的 ETag 做 `If-Match`。
+
+OpenDAL 把失败的条件写表示为 `ConditionNotMatch`（412）。S3 在并发冲突时还可能返回 409 `ConditionalRequestConflict`，以及在 `If-Match` 覆盖时对象被并发删除返回 404；OpenDAL 分别表示为 `Conflict` 和 `NotFound`。`tarn-storage` 把这三者都映射成 `StoreError::ConditionNotMatch`，让仓库重新读取并重试，而不是把瞬态冲突暴露成 503。`If-None-Match` 需要 `s3:PutObject`；`If-Match` 还需要 `s3:GetObject`。条件写要求 Signature Version 4，SDK 路径会自动使用。
+
+上面的保证适用于 S3 general purpose bucket。Directory bucket 和 S3 on Outposts 的功能与一致性支持不同，不是目标。开启 versioning 时，`If-None-Match` 针对当前版本，delete marker 视为不存在；Tarn 不依赖 versioning，但开启后会保留旧对象版本（包括旧凭证），直到 lifecycle 规则清理。
+
+S3 路径由 `crates/tarn-catalog/tests/s3_live.rs` 在 RustFS 上验证；MinIO 和 AWS S3 需要同样验证后才能声明支持。
+
+`fs`：
+
+- 创建和条件替换在 `_tarn/v1/.writer.lock` 的独占 `flock` 下模拟；读取使用共享锁，因此读者不会看到写了一半的文件；
+- token 是对象字节的 SHA-256；
+- `flock` 只在同一主机有效，因此不支持跨主机共享 catalog root。
+
+`ram`：
+
+- 进程级互斥锁串行化写者；后端只存在于一个进程内，元数据不会跨重启保留。
+
+如果后端没有安全的条件写，只有两个诚实的选项：声明它不支持多写者部署，或者引入具备真实 CAS 语义的外部协调服务。普通覆盖写和本地 read-then-write 都不是提交。
+
+## 8. 未知结果与重试
+
+记录里没有 operation ID。丢失响应后的结果由已发布状态确定：
+
+- `PUT` 按值幂等：用相同 body 重试；如果 `GET` 已经显示相同 spec，操作已完成。重复发布相同的 active spec 是无操作。
+- 删除不存在或已删除的实体返回 `404`；如果意图是删除，重试可以把它当作成功。调用前应确认 API 契约。
+- `GET` 始终是当前状态的权威来源；没有历史可供重建。
+
+本轮的 HTTP API 不向客户端暴露 precondition。并发 `PUT` 由服务端 CAS 循环串行化，但后写者获胜；API 在值层面是 last-writer-wins。如果调用方需要检测丢失更新，后续 API 可以接受针对读取时返回的 `revision` 的 `If-Match`（不是后端 ETag）。
+
+## 9. 引用完整性与多实体操作
+
+Mount 只保存 Source 的逻辑名称，不保存引用计数或钉住的 incarnation。不存在跨实体事务：
+
+- 创建 Mount 时做一次“Source 存在”的尽力检查。并发的 Source 删除仍可能留下悬空 Mount；该检查是建议性的，不是外键。
+- 查询使用 Mount 时重新解析 Source。Source 不存在或后端不可达时，查询明确失败。
+- 删除 Source 不会事务性地删除或拒绝其 Mount。已经解析到 Source 的运行中查询可以用内存里的 spec 完成；新的解析得到 `404`。
+
+这就是懒删除契约。要强制“有 Mount 引用时不能删 Source”，需要引用追踪或真正事务化的 catalog，明确不在范围内。
+
+## 10. Tombstone、凭证与垃圾回收
+
+删除发布 tombstone，不删除对象，而且 **tombstone 会保留**。对控制面来说这是刻意的：tombstone 只有几百字节，listing 会跳过，且 `spec` 为 `null`，不携带凭证。
+
+没有自动 GC。在 S3 上“删除旧 tombstone”的朴素做法是不安全的，因为 S3 的条件删除不是基于 ETag 的（OpenDAL 也没有暴露）：GC 决定删除 tombstone 后，可能与一次重建竞争——重建发布了新的 active 对象，而无条件 DELETE 随后把新实体删掉。grace period 只能缩小窗口，不能让删除变成条件删除。
+
+如果将来必须回收 tombstone，安全选项是：
+
+1. 开启 S3 versioning，按具体的旧 `versionId` 删除（绝不动当前版本）；
+2. 按 incarnation 分 key，让旧 tombstone 和新实体成为不同对象，GC 旧 key 不可能碰到新实体；
+3. 显式的维护窗口或离线 purge，绝不在热路径上 GC。
+
+删除 Source 不是安全擦除：S3 的 versioning、lifecycle 规则或备份可能仍保留旧字节。凭证清除只针对当前记录（tombstone 的 `spec: null`），不保证覆盖所有历史副本。
+
+## 11. 历史与审计是分开的
+
+实体对象只存当前状态。历史和审计刻意不混入其中：
+
+- **审计**是独立的 append-only 事件流（尚未实现）。事件包含 `event_id`、实体 key、操作、`before_revision`、`after_revision`、actor、request id、时间、结果和脱敏摘要。它不含凭证，永不出现在查询路径上，拥有独立的访问控制和保留策略。在声称它是审计轨迹之前，必须明确交付保证（提交后 best-effort，还是 intent/outbox + 对账）。没有认证就没有 actor；认证是前提。
+- **历史 / 时间旅行**是第三件事：它需要完整的旧 spec（含凭证），必须有严格的访问控制和加密，既不是审计流，也不是实体对象。
+
+这两套系统以后都可以在不改变读路径和实体记录结构的前提下加入。
+
+## 12. 数据面是另一份契约
+
+Catalog 给读者一份完整的 Mount/Source 配置；快照引用来自表格式自身的提交元数据。Catalog 不保证数据文件仍然存在。查询必须：
+
+- 在开始时解析一次 Mount、Source 和表快照，然后在查询生命周期内钉住；
+- 缺失、损坏或无权限的数据文件是明确错误，不能当成空文件；
+- 默认返回严格结果；如果将来提供 partial，必须显式标记并列出失败；
+- 统计信息不可读时选择“不裁剪、多读”，绝不能“跳过文件”；
+- 给整个查询设置 deadline。
+
+Catalog 的条件写不能替代这份契约；它只保证配置和快照引用是原子的。
+
+## 13. 测试
+
+单元测试覆盖受保护后端（`ram`、`fs`）：
+
+- 创建/更新/无操作/删除/重建生命周期与时间戳；
+- tombstone 清空 `spec` 和凭证；
+- revision 变化，以及删除/重建后的 ABA 拒绝；
+- 持有同一 token 的两个写者只有一个成功；
+- 写入和读取时的校验，以及损坏记录拒绝；
+- listing 顺序、跳过 tombstone、Source 与 Mount 的 key 隔离。
+
+Live 套件（`crates/tarn-catalog/tests/s3_live.rs`）在真实 S3 兼容端点上验证同样的不变量和原始 `If-None-Match`/`If-Match` 行为。它默认 ignored，运行方式：
+
+```bash
+TARN_TEST_S3_ENDPOINT=http://127.0.0.1:9000 \
+TARN_TEST_S3_BUCKET=tarn-test \
+TARN_TEST_S3_ACCESS_KEY=... \
+TARN_TEST_S3_SECRET_KEY=... \
+cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
 ```
 
-### 同名重建
+测试已在 RustFS 1.0.4 上通过。串行执行避免独立测试 runtime 与共享 HTTP 客户端之间的干扰。关键不变量是：同一 token 的两个写者恰好一个提交；删除/重建前捕获的 token 不能覆盖新记录；tombstone 没有 spec；`get` 返回的记录就是存储上的对象。
 
-只有 tombstone 可以触发重建。读取旧 tombstone，构造 generation + 1、version 1 的版本对象和 current，再对 tombstone 的 ETag 做条件切换。
+## 14. 兼容与演进
 
-旧 incarnation 的写入者即使仍持有旧 version，也不能通过新 generation 校验。旧版本对象保持不可变，历史不会与新 incarnation 混淆。
+对象布局仍在 `_tarn/v1` 下；上一版实现的嵌套 key（`<entity>/current.json`、`generations/`、`versions/`）不会被解析，会被忽略。没有生产数据，清空或换一个 base path 就是预期的迁移方式。
 
-## 8. 后端条件写不是默认假设
-
-S3 的条件写、S3 兼容服务和 OpenDAL 后端能力并不完全一致。需要分别为每个支持的后端验证：
-
-- `If-None-Match: *` 是否提供互斥创建；
-- `If-Match` 是否真正比较对象当前 ETag；
-- 并发覆盖时是否返回可识别的条件冲突；
-- ETag 是否能安全用作 CAS token；
-- current 写成功后何时可被其他客户端读取；
-- 超时、连接中断时结果是否未知。
-
-如果后端不能提供安全条件写，只有两种诚实选择：
-
-1. 声明该后端不支持多写入者，并限制为单写入者部署；
-2. 引入具备事务/CAS 能力的外部协调服务。
-
-普通覆盖写、本地锁、进程内 mutex 或先读后写在多节点下都不等价于原子提交，也不能因为单进程测试通过就宣称满足 Catalog 协议。若引入外部协调服务，需要重新审视“对象存储唯一持久化状态”的产品约束。
-
-## 9. 结果未知、重试与幂等
-
-current 切换后响应可能丢失。每次写操作必须有稳定的 operation ID：
-
-- 创建/更新/删除/重建时，将其放入待发布 current；
-- 超时后先重读 current；
-- 若 current 的 operation ID 与本次相同，且状态符合预期，则操作已成功；
-- 若不同，则读取最新状态并重新校验要求；
-- 不确定时返回结果未知，不能声称提交失败。
-
-客户端重试同一逻辑操作应复用 operation ID。不同逻辑操作必须使用不同 ID，避免把新操作误判为已完成。当前模型保存最近一次 operation ID，不承诺保存所有历史幂等结果。
-
-## 10. 引用完整性与跨实体事务
-
-创建 Mount 时读到 Source 存在，并不阻止另一节点随后删除 Source。单 Mount current 的 CAS 无法同时锁住 Source。
-
-因此 MVP 选择明确边界：
-
-- Mount 保存 Source 的逻辑名称；
-- 使用时重新解析 Source；
-- Source 不可用或已删除时返回明确的引用失效错误；
-- 不宣称创建 Mount 与 Source 生命周期之间具有外键事务保证；
-- 后续若禁止删除被引用 Source，需设计引用跟踪、删除状态和恢复协议，或采用真正支持事务的 Catalog。
-
-若需要批量切换多个 Mount，必须另设事务记录和明确的批量提交协议。单个全局 current 会让无关写入互相冲突，还涉及整份命名空间复制、读一致性、失败恢复和 GC，不能作为 MVP 的默认方案。
-
-## 11. 缓存、路由和进行中操作
-
-路由表和 Source/Mount handle 都只是已发布 current 的派生缓存：
-
-- 只能根据 current 定位已发布版本，不扫描 versions 猜最新状态；
-- 缓存更新失败不影响权威元数据；
-- 卸载需要删除/tombstone current，并使路由缓存失效；
-- 已持有旧 handle 的查询可以继续使用其不可变版本，直到完成，或按明确的取消策略终止；
-- Source 变更是否影响已构建连接和正在执行的查询，需要独立生命周期策略，不属于 Mount 指针原子切换本身。
-
-## 12. 垃圾回收与恢复
-
-版本对象先于 current 写入，因此崩溃可能留下不可达对象。GC 是异步维护过程：
-
-- 不删除 current 指向的对象；
-- 不删除仍在提交保留窗口内、可能被并发提交引用的对象；
-- 不删除仍允许活跃读取使用的旧版本；
-- tombstone 必须按删除协调需要保留，不能和普通业务版本同时立即清理；
-- 只有新 current 已发布后，旧版本才成为回收候选；
-- 清理必须容错，回收失败不影响读取正确性。
-
-保留窗口是运维和正确性参数，不是仅靠“文件看起来旧”即可安全删除。后续实现 GC 前，需要定义最大提交耗时、读者快照保留期限、时钟偏差和恢复扫描规则。
-
-## 13. 实现顺序与测试
-
-1. 将 current 和不可变版本记录的序列化、身份校验及状态转换保持为纯 Rust 测试；
-2. 实现 OpenDAL repository，分离业务记录写入与 current 条件发布；
-3. 对每个声明支持的后端运行并发创建、更新、删除重建和结果未知测试；
-4. 加入路由缓存和读取保留规则后，再实现 GC；
-5. 在任何文档或 API 中，只声明经过真实后端测试的一致性能力。
-
-重点测试不是单纯 JSON round-trip，而是两个写入者基于同一 ETag 提交时只能一个成功、旧 generation 不能覆盖新 incarnation、超时重试不会重复发布，以及 current 指向的版本对象不会被 GC 提前删除。
+记录带 `schema_version`；未知版本会被拒绝而不是覆盖。请求体和持久化 spec 目前是同一个类型（`SourceSpec`/`MountSpec`）。因此对该类型的增量修改需要 schema bump 和兼容策略；在 catalog 冻结之前，把 wire DTO 与持久化模型分开是计划中的后续工作。

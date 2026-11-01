@@ -11,15 +11,13 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{AppState, router};
-use tarn_catalog::repository::{MountRepository, SourceRepository};
+use tarn_catalog::repository::Catalog;
 use tarn_core::source::SourceSpec;
 use tarn_storage::opendal::ObjectStore;
 
 fn app() -> axum::Router {
-    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     let state = Arc::new(AppState {
-        catalog: SourceRepository::new(store.clone()),
-        mounts: MountRepository::new(store),
+        catalog: Catalog::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap()),
     });
     router(state)
 }
@@ -78,6 +76,12 @@ async fn source_crud_round_trip_over_http() {
     assert_eq!(body["source_name"], "s3-prod");
     assert_eq!(body["provider"], "ram");
     assert_eq!(body["status"], "ready");
+    assert!(
+        body["revision"]
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty())
+    );
+    assert!(body["updated_at"].is_number());
     // Credentials must never be echoed.
     assert!(body.get("provider_config").is_none());
 
@@ -210,7 +214,13 @@ async fn list_endpoints_return_active_entities_in_order() {
     assert_eq!(body, json!([]));
 
     for name in ["s3-prod", "another"] {
-        let (status, _) = send(&app, "PUT", &format!("/v1/sources/{name}"), Some(ram_body())).await;
+        let (status, _) = send(
+            &app,
+            "PUT",
+            &format!("/v1/sources/{name}"),
+            Some(ram_body()),
+        )
+        .await;
         assert_eq!(status, StatusCode::CREATED, "{name}");
     }
     for path in ["finance/reports", "finance", "algo/recall"] {
@@ -227,7 +237,11 @@ async fn list_endpoints_return_active_entities_in_order() {
     let (status, body) = send(&app, "GET", "/v1/sources", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body.as_array().unwrap().iter().map(|s| s["source_name"].clone()).collect::<Vec<_>>(),
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["source_name"].clone())
+            .collect::<Vec<_>>(),
         ["another", "s3-prod"]
     );
     assert!(body[0].get("provider_config").is_none());
@@ -235,7 +249,11 @@ async fn list_endpoints_return_active_entities_in_order() {
     let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body.as_array().unwrap().iter().map(|m| m["path"].clone()).collect::<Vec<_>>(),
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].clone())
+            .collect::<Vec<_>>(),
         ["/algo/recall", "/finance", "/finance/reports"]
     );
 
@@ -251,7 +269,11 @@ async fn list_endpoints_return_active_entities_in_order() {
     let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body.as_array().unwrap().iter().map(|m| m["path"].clone()).collect::<Vec<_>>(),
+        body.as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["path"].clone())
+            .collect::<Vec<_>>(),
         ["/algo/recall", "/finance/reports"]
     );
 }
@@ -287,6 +309,11 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["subpath"], "finance/quarterly_reports");
     assert_eq!(body["format"], "iceberg");
     assert_eq!(body["status"], "ready");
+    assert!(
+        body["revision"]
+            .as_str()
+            .is_some_and(|revision| !revision.is_empty())
+    );
     assert_eq!(body["vector_schema"]["column"], "embedding");
     assert_eq!(body["vector_schema"]["metric"], "cosine");
     assert_eq!(body["cache_policy"]["metadata_ttl_seconds"], 300);
@@ -296,7 +323,7 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["path"], "/finance/reports");
     assert_eq!(body["source"], "s3-prod");
 
-    // Updating publishes the next version with 200.
+    // Updating replaces the single record with 200.
     let update = json!({
         "source": "s3-prod",
         "subpath": "finance/other",

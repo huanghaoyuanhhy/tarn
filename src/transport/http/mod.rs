@@ -10,15 +10,15 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, put};
-use tarn_catalog::repository::{MountRepository, SourceRepository};
+use tarn_catalog::repository::Catalog;
 
 pub use error::ApiError;
 
-/// Shared service state. Both repositories share one object store, so their
-/// guarded writers serialize with each other.
+/// Shared service state. The catalog shares one object store between the
+/// Source and Mount repositories, so their guarded writers serialize with each
+/// other.
 pub struct AppState {
-    pub catalog: SourceRepository,
-    pub mounts: MountRepository,
+    pub catalog: Catalog,
 }
 
 /// Build the `/v1` router for the current API surface. The collection routes

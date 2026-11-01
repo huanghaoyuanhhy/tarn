@@ -12,11 +12,11 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 
 - The root `tarn` package remains the executable and workspace root.
 - `tarn-core` owns transport-independent domain types.
-- `tarn-catalog` defines the versioned control-plane object-key layout, current commit pointers and delete/recreate state machine.
+- `tarn-catalog` defines the single-object control-plane record layout, the record schema (revision, tombstone) and atomic conditional publication.
 - `tarn-storage` validates and resolves bucket-relative object locations and owns physical object access.
 - Existing startup behavior, including Clap, Tokio, tracing, configuration tests, and the `tarn.toml` contract, is preserved.
 
-**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the Source and Mount repositories following the catalog commit protocol over it (`tarn-catalog/repository.rs` and `tarn-catalog/repository/mount.rs`), and the axum HTTP service exposing the Source and Mount APIs (`src/transport/http/`).
+**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the single-object Source and Mount repositories with tombstones over it (`tarn-catalog/repository.rs` and `tarn-catalog/repository/mount.rs`), the axum HTTP service exposing the Source and Mount APIs (`src/transport/http/`), and a live S3-compatible suite (RustFS) for `If-Match` / `If-None-Match` behavior.
 
 **Not yet implemented:** namespace routing, table-format readers, and search execution. Their planned locations below are extension points, not claims of existing functionality.
 
@@ -37,9 +37,9 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 │   ├── tarn-catalog/
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── layout.rs      # Immutable versions scoped by generation, current keys
-│   │       ├── model.rs       # Current envelope and delete/recreate state machine
-│   │       └── repository.rs  # Generic commit protocol, Source and Mount repositories
+│   │       ├── layout.rs      # Single-object entity keys and listing parser
+│   │       ├── model.rs       # Catalog descriptor and record schema (revision, tombstone)
+│   │       └── repository.rs  # Conditional-write protocol, Source and Mount repositories
 │   └── tarn-storage/
 │       └── src/
 │           ├── lib.rs
@@ -77,23 +77,21 @@ Do not turn this crate into a collection of generic utilities, all error types, 
 
 Owns Source and Mount metadata persistence. Object storage is authoritative; memory routes and metadata caches are disposable projections.
 
-Each Source/Mount has an independent current commit point, with immutable versions scoped by generation:
+Each Source or Mount is one object:
 
 ```text
 _tarn/v1/catalog.json
-_tarn/v1/sources/<encoded-name>/current.json
-_tarn/v1/sources/<encoded-name>/generations/<generation>/versions/<version>.json
-_tarn/v1/mounts/<encoded-path>/current.json
-_tarn/v1/mounts/<encoded-path>/generations/<generation>/versions/<version>.json
+_tarn/v1/sources/<encoded-name>.json
+_tarn/v1/mounts/<encoded-path>.json
 ```
 
-A Source name or Mount path is percent-encoded into one key component; `/finance/reports` becomes `%2Ffinance%2Freports`. Current records active or tombstone state, generation, version location and operation ID. Recreating a name uses a new generation and never overwrites old immutable records.
+A Source name or Mount path is percent-encoded into one key component; `/finance/reports` becomes `%2Ffinance%2Freports`. The old nested pointer/version layout is not read.
 
-`layout.rs` implements object-key contracts and `model.rs` implements pure commit-state transitions. `repository.rs` implements the generic entity commit protocol plus the Source repository, and `repository/mount.rs` adds the Mount repository over the same protocol, committing through the object store provided by `tarn-storage`; the catalog crate itself carries no storage-SDK dependency.
+`layout.rs` builds and parses the keys. `model.rs` defines the catalog descriptor and the record schema: a complete current spec, a random per-write `revision`, `created_at`/`updated_at`, and a tombstone whose `spec` is null. `repository.rs` implements the read/conditional-write protocol, the `Catalog` facade and the Source repository; `repository/mount.rs` adds the Mount repository over the same store; the crate itself carries no storage-SDK dependency.
 
-`v1` versions the key namespace; each record also carries an explicit schema version. Create and update must write the immutable version first, then publish through a conditional current ETag swap. The state machine alone does not provide cross-node mutual exclusion; plain overwrite is not CAS. The MVP provides single-entity commits, not cross-Source/Mount transactions.
+Every mutation is one conditional PUT: `create_new` for a new name and `compare_and_swap` for updates, tombstones and recreations. The random revision changes the bytes on every write, so a token captured before a delete/recreate can never match the new record (ABA). Tombstones are retained; delete clears the spec and credentials. There is no version history, generation, commit pointer or operation ID in the record: history and audit belong to separate append-only systems, not to the entity object. The MVP provides single-entity commits, not cross-Source/Mount transactions.
 
-See the [Catalog design](catalog.md) for the complete commit, recovery, backend-verification and GC protocols.
+See the [Catalog design](catalog.md) for the record schema, conditional-write behavior and tombstone constraints.
 
 ### `tarn-storage`
 
@@ -102,7 +100,7 @@ Owns physical object access and bucket-relative locations. It does not understan
 - `StorageLocation` derives a bucket and normalized base path from a `SourceSpec` (an `fs` root acts as the container; `ram` has no physical location).
 - `ObjectLocation` represents an object key, always using `/`, independently of the host OS.
 - Startup `base_path` tolerates leading/trailing separators and redundant `.` segments. Mount subpaths and object keys are strict: absolute paths, empty or ambiguous segments, backslashes, NUL bytes and `..` traversal are rejected.
-- `opendal.rs` hosts the OpenDAL object store with the conditional-write semantics the catalog commit protocol requires: S3 uses server-side `If-None-Match: *` / `If-Match` conditions, while `ram` and `fs` serialize writers with a lock (process-wide mutex and host-wide file lock respectively) and verify a content-hash token. Data-plane operators, connection reuse and credential lifecycle for registered Sources belong here or in clearly named submodules.
+- `opendal.rs` hosts the OpenDAL object store with the conditional-write semantics the catalog record protocol requires: S3 uses server-side `If-None-Match: *` / `If-Match` conditions, while `ram` and `fs` serialize writers with a lock (process-wide mutex and host-wide file lock respectively) and verify a content-hash token. The store exposes `read`, `create_new`, `compare_and_swap` and `list`; there is no unconditional catalog write. A server-side condition failure is mapped to `StoreError::ConditionNotMatch` so the repository's retry loop is backend-independent. Data-plane operators, connection reuse and credential lifecycle for registered Sources belong here or in clearly named submodules.
 - Callers resolve physical locations; the query layer must not receive or manipulate Source credentials.
 
 The `OpenDAL` SDK is introduced here first, behind a real and tested conditional-write client; data-plane readers follow when implemented.
@@ -187,7 +185,7 @@ Split an existing crate when an internal module has a stable interface and an in
 
 ## 8. MVP implementation order
 
-1. Implement catalog records and OpenDAL persistence, including backend-specific conditional-write behavior and concurrency tests.
+1. Implement single-object catalog records and conditional writes, including per-backend verification (RustFS/MinIO/AWS) and concurrency tests.
 2. Implement Source/Mount services and canonical longest-prefix routing over rebuildable snapshots.
 3. Implement one format reader, preferably Parquet, and validate the execution contracts against real metadata.
 4. Implement query orchestration: pruning, vector scan, distance calculation and bounded Top-K; add lazy projection after correctness tests.

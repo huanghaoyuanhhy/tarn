@@ -6,7 +6,7 @@ Tarn is a search engine for the Lakehouse. It aims to provide a unified logical 
 
 Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates physical storage, logical mounts, and query execution. Queries target logical paths without exposing the location or credentials of the underlying object storage.
 
-> **Project status**: Tarn is in early development. The Source and Mount control planes are working end to end: Sources and Mounts are registered in an object-storage catalog through an atomic, optimistic-concurrency commit protocol, and the HTTP service exposes the Source and Mount APIs below. The search pipeline is still design-stage, and Mount responses currently carry the published mapping only—snapshot, schema, and stats fields arrive with the table-format readers.
+> **Project status**: Tarn is in early development. The Source and Mount control planes are working end to end: Sources and Mounts are stored as single objects in an object-storage catalog and committed with atomic conditional writes, and the HTTP service exposes the Source and Mount APIs below. The search pipeline is still design-stage, and Mount responses currently carry the published mapping only—snapshot, schema, and stats fields arrive with the table-format readers.
 
 ## Core Design Principles
 
@@ -119,7 +119,7 @@ provider = "ram"
 
 For `s3`, credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
 
-The catalog commit protocol (immutable version objects plus conditional `current.json` swaps) is described in the [Catalog design](design/catalog.md). On S3 the conditions run server-side (`If-None-Match: *` / `If-Match` on the ETag); `ram` and `fs` serialize writers with a lock, so they are scoped to a single process and a single host respectively.
+The catalog stores **one object per Source/Mount**. The object holds the complete current record plus a random `revision`; a delete replaces it with a tombstone whose spec is null. Every mutation is a single conditional PUT, so there is no pointer/record window. See the [Catalog design](design/catalog.md) for the record schema, tombstone lifecycle and backend behavior. On S3 the conditions run server-side (`If-None-Match: *` / `If-Match` on the ETag); `ram` and `fs` serialize writers with a lock, so they are scoped to a single process and a single host respectively. The S3 path is exercised against RustFS by `crates/tarn-catalog/tests/s3_live.rs` (ignored by default).
 
 ## API
 
@@ -130,11 +130,11 @@ All endpoints use `/v1/{action}/{*path}` prefix routing. The Source and Mount en
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source | Implemented |
 | `GET` | `/v1/sources/{source_name}` | Check Source connectivity | Implemented |
 | `GET` | `/v1/sources` | List registered Sources | Implemented |
-| `DELETE` | `/v1/sources/{source_name}` | Delete a Source and release its connection resources | Implemented |
+| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (publish a tombstone; data is untouched) | Implemented |
 | `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Implemented |
 | `GET` | `/v1/mounts/{*path}` | Get Mount metadata | Implemented |
 | `GET` | `/v1/mounts` | List all mounts | Implemented |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path and evict its metadata cache | Implemented |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (publish a tombstone) | Implemented |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering | Planned |
 
 ### 1. Register a Source
@@ -162,11 +162,13 @@ The first registration answers `201 Created`, updates answer `200 OK`, and respo
   "source_name": "s3-prod",
   "provider": "s3",
   "status": "ready",
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
-`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. `DELETE` answers `204 No Content` and tombstones the record; re-registering the same name later starts a new generation, so stale writers of the old incarnation can never revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
+`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. `DELETE` answers `204 No Content` and replaces the record with a tombstone whose spec (and credentials) are cleared; re-registering the same name later replaces the tombstone with a new revision, so stale writers of the old incarnation cannot revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
 
 ### 2. Mount a Source subpath
 
@@ -198,13 +200,15 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   "status": "ready",
   "vector_schema": { "column": "embedding", "metric": "cosine" },
   "cache_policy": { "metadata_ttl_seconds": 300 },
-  "created_at": 1793404800
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
 
 `subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
 
-`GET /v1/mounts/{*path}` returns the same body; `DELETE` answers `204 No Content` and tombstones the mount. Re-mounting a deleted path starts a new generation, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
+`GET /v1/mounts/{*path}` returns the same body; `DELETE` answers `204 No Content` and replaces the record with a tombstone. Re-mounting a deleted path replaces the tombstone with a new revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
 
 ### 3. Execute a Search (planned)
 
@@ -233,7 +237,7 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 ├── Cargo.toml             # Workspace and executable configuration
 ├── crates/
 │   ├── tarn-core/         # Domain types: Source, Mount, query and schema
-│   ├── tarn-catalog/      # Object layout, commit state machine, Source/Mount repositories
+│   ├── tarn-catalog/      # Object layout, record schema, atomic Source/Mount repositories
 │   └── tarn-storage/      # Object locations + OpenDAL store (conditional writes)
 ├── design/
 │   ├── en.md / ch.md      # Product and API design
@@ -258,7 +262,7 @@ For crate boundaries, module responsibilities, and the implementation roadmap, s
 - [English Code Architecture](design/arch.md)
 - [中文代码架构](design/arch.zh-CN.md)
 
-For the atomic metadata commit protocol, conditional writes, recovery and garbage collection, see:
+For the single-object record model, conditional writes, tombstones, and the history/audit boundary, see:
 
 - [English Catalog Design](design/catalog.md)
 - [中文 Catalog 设计](design/catalog.zh-CN.md)

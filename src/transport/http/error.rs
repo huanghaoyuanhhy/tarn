@@ -16,7 +16,7 @@ pub enum ApiError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
-    #[error("source storage is unreachable: {0}")]
+    #[error("{0}")]
     Unavailable(String),
     #[error("internal error: {0}")]
     Internal(String),
@@ -63,15 +63,20 @@ impl From<RepoError> for ApiError {
                 "catalog state kept changing; gave up after {attempts} attempts, retry with a new request"
             )),
             RepoError::Corrupt { key, detail } => {
+                tracing::error!(%key, %detail, "catalog record is corrupt");
                 Self::Internal(format!("catalog record {key} is corrupt: {detail}"))
             }
+            RepoError::Encode(detail) => {
+                tracing::error!(%detail, "catalog record could not be encoded");
+                Self::Internal(format!("catalog record could not be encoded: {detail}"))
+            }
+            RepoError::InvalidSpec(detail) => Self::InvalidInput(detail),
             RepoError::UnsupportedSchema(version) => Self::Internal(format!(
                 "catalog schema version {version} is not supported; refusing to serve"
             )),
-            RepoError::StateMachine(err) => Self::Internal(err.to_string()),
             RepoError::Store(err) => {
                 tracing::error!(%err, "catalog store failure");
-                Self::Internal("catalog storage failure".into())
+                Self::Unavailable("catalog storage is temporarily unavailable".into())
             }
         }
     }

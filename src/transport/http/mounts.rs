@@ -32,7 +32,7 @@ pub async fn put_mount(
     // provides no cross-entity transaction: the Source may still be deleted
     // or recreated afterwards, so the Mount only ever holds its logical name
     // and must be resolved again when used (design/catalog.md §10).
-    if let Err(err) = state.catalog.get(&spec.source).await {
+    if let Err(err) = state.catalog.sources().get(&spec.source).await {
         return Err(match err {
             RepoError::NotFound => ApiError::NotFound(format!(
                 "source {} is not registered; register it before mounting",
@@ -42,17 +42,12 @@ pub async fn put_mount(
         });
     }
 
-    let operation_id = format!("put-{}", uuid::Uuid::new_v4().simple());
-    let outcome = state
-        .mounts
-        .put(&path, spec, &operation_id, unix_now())
-        .await?;
+    let outcome = state.catalog.mounts().put(&path, spec, unix_now()).await?;
     info!(
         mount = %path,
         source = %outcome.entity.spec.source,
-        %operation_id,
         created = outcome.created,
-        version = outcome.entity.version,
+        revision = %outcome.entity.revision,
         "mount committed"
     );
     let status = if outcome.created {
@@ -70,7 +65,7 @@ pub async fn put_mount(
 pub async fn list_mounts(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<MountResponse>>, ApiError> {
-    let entities = state.mounts.list().await.map_err(mount_error)?;
+    let entities = state.catalog.mounts().list().await.map_err(mount_error)?;
     Ok(Json(entities.iter().map(MountResponse::of).collect()))
 }
 
@@ -84,7 +79,12 @@ pub async fn get_mount(
     Path(raw_path): Path<String>,
 ) -> Result<Json<MountResponse>, ApiError> {
     let path = valid_path(&raw_path)?;
-    let entity = state.mounts.get(&path).await.map_err(mount_error)?;
+    let entity = state
+        .catalog
+        .mounts()
+        .get(&path)
+        .await
+        .map_err(mount_error)?;
     Ok(Json(MountResponse::of(&entity)))
 }
 
@@ -98,13 +98,13 @@ pub async fn delete_mount(
     Path(raw_path): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let path = valid_path(&raw_path)?;
-    let operation_id = format!("del-{}", uuid::Uuid::new_v4().simple());
     state
-        .mounts
-        .delete(&path, &operation_id, unix_now())
+        .catalog
+        .mounts()
+        .delete(&path, unix_now())
         .await
         .map_err(mount_error)?;
-    info!(mount = %path, %operation_id, "mount deleted");
+    info!(mount = %path, "mount deleted");
     Ok(StatusCode::NO_CONTENT)
 }
 

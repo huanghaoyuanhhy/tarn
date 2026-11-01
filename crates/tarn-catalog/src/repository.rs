@@ -1,69 +1,54 @@
-//! Entity repository: reads and commits Source and Mount metadata following
-//! the catalog commit protocol ([Catalog 设计](../../design/catalog.md)).
+//! Entity repository: Source and Mount metadata as one object per entity.
 //!
-//! Every mutation writes a complete immutable version object first, then
-//! publishes it by conditionally replacing `current.json`. The storage token
-//! (`ETag` or content hash) captured when reading `current` is replayed as the
-//! compare-and-swap condition, so two writers based on the same state cannot
-//! both commit. After a lost race the loop re-reads `current`; when it already
-//! carries this operation's ID, an earlier attempt of the same logical
-//! operation committed and the result is returned instead of retried (§9).
+//! Publication is a single conditional PUT: `create_new` for a new name and
+//! `compare_and_swap` for updates, deletes and recreations. Every write embeds
+//! a fresh random revision, so the bytes — and therefore the storage token —
+//! change even when the spec does not; a token captured before a
+//! delete/recreate can never match the new incarnation.
 //!
-//! The commit machinery is generic over an [`EntityKind`]; `SourceRepository`
-//! and `MountRepository` are thin wrappers that contribute their layout and
-//! entity mapping.
+//! There is no version history, generation or commit pointer in the entity
+//! object. History and audit, if required, belong to separate append-only
+//! systems and never sit on the read path.
 
 use std::marker::PhantomData;
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use tarn_core::source::{SourceName, SourceSpec};
 
-use crate::layout::{CATALOG_DESCRIPTOR_KEY, EntityLayout, SOURCES_PREFIX};
+use crate::layout::{CATALOG_DESCRIPTOR_KEY, SOURCES_PREFIX, parse_key, source_key};
 use crate::model::{
-    CATALOG_DESCRIPTOR_SCHEMA_VERSION, CatalogDescriptor, CatalogError, CommitPointer, CommitState,
-    EntityVersion, Generation,
+    CATALOG_DESCRIPTOR_SCHEMA_VERSION, CatalogDescriptor, ENTITY_RECORD_SCHEMA_VERSION,
+    EntityRecord,
 };
-use tarn_storage::opendal::{ObjectStore, StoreError, StoreToken};
+use tarn_storage::opendal::{ObjectStore, StoreError};
 
 mod mount;
 
 pub use mount::{MountEntity, MountRepository};
 
-pub const SOURCE_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const SOURCE_ENTITY: &str = "source";
 
 /// Re-read/compare-and-swap attempts before giving up with [`RepoError::Conflict`].
-const MAX_CAS_ATTEMPTS: usize = 8;
+const MAX_CAS_ATTEMPTS: usize = 32;
 
-/// Binds a spec type to the entity kind that persists it: the envelope
-/// constants stamped into every record of that kind.
+/// Binds a spec type to the entity kind that persists it.
 pub(crate) trait EntityKind: 'static {
     /// Record envelope schema version.
     const SCHEMA_VERSION: u32;
     /// Entity tag written into every record (e.g. `"source"`).
     const ENTITY: &'static str;
-    /// The business state carried by each version object.
-    type Spec: Clone + PartialEq;
-}
+    /// The business state carried by an active record.
+    type Spec: Clone + PartialEq + Serialize + DeserializeOwned;
 
-/// The persisted business record of one entity incarnation. The envelope is
-/// the repository contract from design/catalog.md §5; HTTP responses are
-/// derived from it and must never echo credentials.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EntityRecordEnvelope<S> {
-    pub schema_version: u32,
-    pub entity: String,
-    pub generation: Generation,
-    pub version: EntityVersion,
-    /// Unix seconds when this incarnation was first published; carried
-    /// forward across updates within the same incarnation.
-    pub created_at: u64,
-    pub spec: S,
+    /// Validate business rules before a record is written or accepted.
+    ///
+    /// # Errors
+    /// Returns a description of the invalid spec.
+    fn validate_spec(spec: &Self::Spec) -> Result<(), String>;
 }
 
 /// The on-disk record of one Source incarnation.
-pub type SourceRecord = EntityRecordEnvelope<SourceSpec>;
+pub type SourceRecord = EntityRecord<SourceSpec>;
 
 /// Result of an upsert: the published entity plus whether this call created
 /// (or recreated) the incarnation.
@@ -73,19 +58,16 @@ pub struct PutOutcome<E> {
     pub created: bool,
 }
 
-/// Result of a generic upsert over the raw record; the entity wrappers map it
-/// onto their published entity types.
+/// Result of a generic upsert over the raw record.
 pub(crate) struct RecordOutcome<R> {
     pub(crate) record: R,
     pub(crate) created: bool,
 }
 
-/// One active entity found by a catalog listing: the entity's encoded key
-/// component (between the entity prefix and `/current.json`) plus its
-/// published record.
+/// One active entity found by a catalog listing.
 pub(crate) struct ListedRecord<S> {
     pub(crate) key_component: String,
-    pub(crate) record: EntityRecordEnvelope<S>,
+    pub(crate) record: EntityRecord<S>,
 }
 
 /// The published state of a Source, as returned by reads and writes.
@@ -93,9 +75,9 @@ pub(crate) struct ListedRecord<S> {
 pub struct SourceEntity {
     pub name: SourceName,
     pub spec: SourceSpec,
-    pub generation: u64,
-    pub version: u64,
+    pub revision: String,
     pub created_at: u64,
+    pub updated_at: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -106,19 +88,14 @@ pub enum RepoError {
     Conflict { attempts: usize },
     #[error("catalog record at {key} is corrupt: {detail}")]
     Corrupt { key: String, detail: String },
+    #[error("catalog record could not be encoded: {0}")]
+    Encode(String),
+    #[error("entity spec is invalid: {0}")]
+    InvalidSpec(String),
     #[error("catalog schema version {0} is not supported")]
     UnsupportedSchema(u32),
     #[error(transparent)]
-    StateMachine(#[from] CatalogError),
-    #[error(transparent)]
     Store(#[from] StoreError),
-}
-
-/// How a new pointer must be published over `current.json`: created atomically
-/// when the entity has no current, or swapped in when a previous state exists.
-enum Publication<'a> {
-    Create,
-    Replace(&'a StoreToken),
 }
 
 /// Marks [`SourceSpec`] records as the Source entity.
@@ -126,9 +103,13 @@ enum Publication<'a> {
 pub(crate) struct SourceKind;
 
 impl EntityKind for SourceKind {
-    const SCHEMA_VERSION: u32 = SOURCE_RECORD_SCHEMA_VERSION;
+    const SCHEMA_VERSION: u32 = ENTITY_RECORD_SCHEMA_VERSION;
     const ENTITY: &'static str = SOURCE_ENTITY;
     type Spec = SourceSpec;
+
+    fn validate_spec(spec: &SourceSpec) -> Result<(), String> {
+        spec.validate().map_err(|err| err.to_string())
+    }
 }
 
 /// Read/commit access to one entity kind's metadata over an [`ObjectStore`].
@@ -140,7 +121,6 @@ pub(crate) struct EntityRepository<K: EntityKind> {
 impl<K> EntityRepository<K>
 where
     K: EntityKind,
-    K::Spec: Serialize + DeserializeOwned,
 {
     fn new(store: ObjectStore) -> Self {
         Self {
@@ -149,7 +129,7 @@ where
         }
     }
 
-    /// Direct store access for tests (descriptor surgery, CAS races).
+    /// Direct store access for tests (raw record inspection, CAS races).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ObjectStore {
         &self.store
@@ -157,20 +137,16 @@ where
 
     /// Ensure the catalog descriptor exists and is a supported schema version.
     /// Concurrent initialization races on an atomic create; the winner's
-    /// descriptor is validated by the loser.
+    /// descriptor is validated by the loser and returned to both.
     ///
     /// # Errors
     /// Returns `RepoError` on store failures or an unsupported existing
     /// descriptor; the caller must not write metadata afterwards.
-    pub(crate) async fn init_catalog(&self, epoch: &str) -> Result<(), RepoError> {
-        let bytes = serde_json::to_vec(&CatalogDescriptor::new(epoch)).map_err(|err| {
-            RepoError::Corrupt {
-                key: CATALOG_DESCRIPTOR_KEY.into(),
-                detail: err.to_string(),
-            }
-        })?;
+    pub(crate) async fn init_catalog(&self, epoch: &str) -> Result<CatalogDescriptor, RepoError> {
+        let descriptor = CatalogDescriptor::new(epoch);
+        let bytes = encode_json(CATALOG_DESCRIPTOR_KEY, &descriptor)?;
         match self.store.create_new(CATALOG_DESCRIPTOR_KEY, &bytes).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(descriptor),
             Err(StoreError::ConditionNotMatch) => {
                 let stored = self
                     .store
@@ -180,8 +156,12 @@ where
                         key: CATALOG_DESCRIPTOR_KEY.into(),
                         detail: "descriptor vanished after a create race".into(),
                     })?;
-                validate_descriptor(&stored.bytes)?;
-                Ok(())
+                let existing: CatalogDescriptor =
+                    decode_json(CATALOG_DESCRIPTOR_KEY, &stored.bytes)?;
+                if existing.schema_version != CATALOG_DESCRIPTOR_SCHEMA_VERSION {
+                    return Err(RepoError::UnsupportedSchema(existing.schema_version));
+                }
+                Ok(existing)
             }
             Err(err) => Err(err.into()),
         }
@@ -191,25 +171,18 @@ where
     ///
     /// # Errors
     /// Returns `RepoError::NotFound` for a missing or tombstoned entity.
-    pub(crate) async fn get_record(
-        &self,
-        layout: &EntityLayout,
-    ) -> Result<EntityRecordEnvelope<K::Spec>, RepoError> {
-        let Some(stored) = self.store.read(&layout.current_key()).await? else {
+    pub(crate) async fn get_record(&self, key: &str) -> Result<EntityRecord<K::Spec>, RepoError> {
+        let Some(stored) = self.store.read(key).await? else {
             return Err(RepoError::NotFound);
         };
-        let pointer = decode_pointer(&stored.bytes, layout)?;
-        if !matches!(pointer.state, CommitState::Active { .. }) {
+        let record = decode_record::<K>(key, &stored.bytes)?;
+        if record.is_deleted() {
             return Err(RepoError::NotFound);
         }
-        self.load_record(layout, &pointer).await
+        Ok(record)
     }
 
-    /// Enumerate the active entities under `entity_prefix`: list for
-    /// `current.json` pointers, then follow each one. Tombstoned (deleted)
-    /// entities are not listed, and the only directory listing performed is
-    /// this enumeration — normal reads still go through the exact
-    /// `current.json` key (design/catalog.md §1, §6).
+    /// Enumerate the active entities under `entity_prefix`.
     ///
     /// The result is an eventually consistent snapshot per entity: each listed
     /// entity reflects one committed state at some point during the call, and
@@ -217,27 +190,25 @@ where
     /// relative to each other.
     ///
     /// # Errors
-    /// Returns `RepoError` on store failures or when a listed pointer or
-    /// record fails validation.
+    /// Returns `RepoError` on store failures or when a listed record fails
+    /// validation.
     pub(crate) async fn list_records(
         &self,
         entity_prefix: &str,
     ) -> Result<Vec<ListedRecord<K::Spec>>, RepoError> {
         let mut listed = Vec::new();
         for key in self.store.list(entity_prefix).await? {
-            let Some(layout) = EntityLayout::from_current_key(entity_prefix, &key) else {
+            let Some(key_component) = parse_key(entity_prefix, &key) else {
                 continue;
             };
-            // Re-read the pointer: the entity may have changed since the listing.
+            // Re-read the object: it may have changed since the listing.
             let Some(stored) = self.store.read(&key).await? else {
                 continue;
             };
-            let pointer = decode_pointer(&stored.bytes, &layout)?;
-            if pointer.active_record_key().is_none() {
+            let record = decode_record::<K>(&key, &stored.bytes)?;
+            if record.is_deleted() {
                 continue;
             }
-            let record = self.load_record(&layout, &pointer).await?;
-            let key_component = layout.key().as_str()[entity_prefix.len()..].to_owned();
             listed.push(ListedRecord {
                 key_component,
                 record,
@@ -247,387 +218,159 @@ where
     }
 
     /// Register or update an entity (`PUT` semantics): create when absent,
-    /// publish the next version when active, recreate when tombstoned.
+    /// replace the record when active, recreate when tombstoned.
     /// Re-publishing the identical spec is a no-op.
     ///
     /// # Errors
-    /// Returns `RepoError::Conflict` when concurrent writers keep winning the
-    /// race; the caller may retry with the same operation ID.
+    /// Returns `RepoError::InvalidSpec` before any write when the spec is
+    /// invalid, and `RepoError::Conflict` when concurrent writers keep winning
+    /// the race.
     pub(crate) async fn put_record(
         &self,
-        layout: &EntityLayout,
+        key: &str,
         spec: K::Spec,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<RecordOutcome<EntityRecordEnvelope<K::Spec>>, RepoError> {
+        now: u64,
+    ) -> Result<RecordOutcome<EntityRecord<K::Spec>>, RepoError> {
+        K::validate_spec(&spec).map_err(RepoError::InvalidSpec)?;
+
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let outcome = match self.store.read(&layout.current_key()).await? {
+            match self.store.read(key).await? {
                 None => {
-                    self.create_incarnation(layout, &spec, operation_id, committed_at)
-                        .await?
-                }
-                Some(stored) => {
-                    let pointer = decode_pointer(&stored.bytes, layout)?;
-                    match pointer.state {
-                        CommitState::Active {
-                            generation,
-                            version,
-                            ..
-                        } => {
-                            self.update_active_incarnation(
-                                layout,
-                                &pointer,
-                                generation,
-                                version,
-                                &stored.token,
-                                &spec,
-                                operation_id,
-                                committed_at,
-                            )
-                            .await?
+                    let record = EntityRecord::active(
+                        K::SCHEMA_VERSION,
+                        K::ENTITY,
+                        new_revision(),
+                        now,
+                        now,
+                        spec.clone(),
+                    );
+                    match self
+                        .store
+                        .create_new(key, &encode_json(key, &record)?)
+                        .await
+                    {
+                        Ok(()) => {
+                            return Ok(RecordOutcome {
+                                record,
+                                created: true,
+                            });
                         }
-                        CommitState::Tombstone { generation } => {
-                            self.recreate_incarnation(
-                                layout,
-                                &pointer,
-                                generation,
-                                &stored.token,
-                                &spec,
-                                operation_id,
-                                committed_at,
-                            )
-                            .await?
-                        }
+                        Err(StoreError::ConditionNotMatch) => {}
+                        Err(err) => return Err(err.into()),
                     }
                 }
-            };
-            // `None` means this attempt lost the compare-and-swap race and
-            // the loop must re-read the published state.
-            if let Some(outcome) = outcome {
-                return Ok(outcome);
+                Some(stored) => {
+                    let current = decode_record::<K>(key, &stored.bytes)?;
+                    if !current.is_deleted() && current.spec.as_ref() == Some(&spec) {
+                        return Ok(RecordOutcome {
+                            record: current,
+                            created: false,
+                        });
+                    }
+                    let created = current.is_deleted();
+                    let created_at = if created { now } else { current.created_at };
+                    let record = EntityRecord::active(
+                        K::SCHEMA_VERSION,
+                        K::ENTITY,
+                        new_revision(),
+                        created_at,
+                        now,
+                        spec.clone(),
+                    );
+                    match self
+                        .store
+                        .compare_and_swap(key, &stored.token, &encode_json(key, &record)?)
+                        .await
+                    {
+                        Ok(()) => return Ok(RecordOutcome { record, created }),
+                        Err(StoreError::ConditionNotMatch) => {}
+                        Err(err) => return Err(err.into()),
+                    }
+                }
             }
+            // Give a competing writer a chance instead of starving it in a
+            // tight read/CAS loop.
+            tokio::task::yield_now().await;
         }
         Err(RepoError::Conflict {
             attempts: MAX_CAS_ATTEMPTS,
         })
     }
 
-    /// Publish the first incarnation of a name. `Ok(None)` = lost race.
-    async fn create_incarnation(
-        &self,
-        layout: &EntityLayout,
-        spec: &K::Spec,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<Option<RecordOutcome<EntityRecordEnvelope<K::Spec>>>, RepoError> {
-        let pointer = CommitPointer::initial_commit(layout, operation_id, committed_at)?;
-        let record = initial_record::<K>(spec.clone(), committed_at);
-        match self
-            .publish(layout, &pointer, &record, Publication::Create)
-            .await
-        {
-            Ok(()) => Ok(Some(RecordOutcome {
-                record,
-                created: true,
-            })),
-            Err(StoreError::ConditionNotMatch) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Publish the next version of an active incarnation. `Ok(None)` = lost race.
-    #[allow(clippy::too_many_arguments)]
-    async fn update_active_incarnation(
-        &self,
-        layout: &EntityLayout,
-        pointer: &CommitPointer,
-        generation: Generation,
-        version: EntityVersion,
-        token: &StoreToken,
-        spec: &K::Spec,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<Option<RecordOutcome<EntityRecordEnvelope<K::Spec>>>, RepoError> {
-        if pointer.is_operation(operation_id) {
-            // An earlier attempt of this logical operation already published;
-            // report its outcome instead of writing again (§9). `created`
-            // replays whether that attempt established the incarnation
-            // (version 1) or updated it.
-            let record = self.load_record(layout, pointer).await?;
-            return Ok(Some(RecordOutcome {
-                created: pointer.active_version() == Some(EntityVersion::INITIAL),
-                record,
-            }));
-        }
-        let record = self.load_record(layout, pointer).await?;
-        if record.spec == *spec {
-            return Ok(Some(RecordOutcome {
-                created: false,
-                record,
-            }));
-        }
-        let next = pointer.next_commit(generation, version, operation_id, committed_at)?;
-        let CommitState::Active {
-            generation,
-            version,
-            ..
-        } = next.state
-        else {
-            return Err(RepoError::Corrupt {
-                key: layout.current_key(),
-                detail: "next commit pointer is not active".into(),
-            });
-        };
-        let next_record = carried_forward_record::<K>(&record, spec.clone(), generation, version);
-        match self
-            .publish(layout, &next, &next_record, Publication::Replace(token))
-            .await
-        {
-            Ok(()) => Ok(Some(RecordOutcome {
-                record: next_record,
-                created: false,
-            })),
-            Err(StoreError::ConditionNotMatch) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Recreate a tombstoned name as a fresh incarnation (new generation,
-    /// version 1). Old incarnation writers cannot follow because their
-    /// generation is stale. `Ok(None)` = lost race.
-    #[allow(clippy::too_many_arguments)]
-    async fn recreate_incarnation(
-        &self,
-        layout: &EntityLayout,
-        pointer: &CommitPointer,
-        tombstone_generation: Generation,
-        token: &StoreToken,
-        spec: &K::Spec,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<Option<RecordOutcome<EntityRecordEnvelope<K::Spec>>>, RepoError> {
-        let next = pointer.recreate(tombstone_generation, operation_id, committed_at)?;
-        let CommitState::Active { generation, .. } = next.state else {
-            return Err(RepoError::Corrupt {
-                key: layout.current_key(),
-                detail: "recreate produced a tombstone".into(),
-            });
-        };
-        let record = recreated_record::<K>(spec.clone(), generation, committed_at);
-        match self
-            .publish(layout, &next, &record, Publication::Replace(token))
-            .await
-        {
-            Ok(()) => Ok(Some(RecordOutcome {
-                record,
-                created: true,
-            })),
-            Err(StoreError::ConditionNotMatch) => Ok(None),
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Delete an entity by publishing a tombstone over its active pointer.
+    /// Delete an entity by replacing its record with a tombstone. The
+    /// tombstone keeps the key, clears the spec (and any credentials) and is
+    /// retained; there is no automatic tombstone garbage collection.
     ///
     /// # Errors
     /// Returns `RepoError::NotFound` when the entity is missing or already
     /// deleted, `RepoError::Conflict` when the race cannot be won.
-    pub(crate) async fn delete_record(
-        &self,
-        layout: &EntityLayout,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<(), RepoError> {
+    pub(crate) async fn delete_record(&self, key: &str, now: u64) -> Result<(), RepoError> {
         for _ in 0..MAX_CAS_ATTEMPTS {
-            let Some(stored) = self.store.read(&layout.current_key()).await? else {
+            let Some(stored) = self.store.read(key).await? else {
                 return Err(RepoError::NotFound);
             };
-            let pointer = decode_pointer(&stored.bytes, layout)?;
-            let outcome = match pointer.state {
-                CommitState::Active {
-                    generation,
-                    version,
-                    ..
-                } => {
-                    let tombstone =
-                        pointer.delete(generation, version, operation_id, committed_at)?;
-                    let tombstone_bytes = serialize_json(&layout.current_key(), &tombstone)
-                        .map_err(|detail| RepoError::Corrupt {
-                            key: layout.current_key(),
-                            detail,
-                        })?;
-                    match self
-                        .store
-                        .compare_and_swap(&layout.current_key(), &stored.token, &tombstone_bytes)
-                        .await
-                    {
-                        Ok(()) => Some(()),
-                        Err(StoreError::ConditionNotMatch) => None,
-                        Err(err) => return Err(err.into()),
-                    }
-                }
-                CommitState::Tombstone { .. } => {
-                    // A tombstone carrying our operation ID means an earlier
-                    // attempt of this delete already committed (§9).
-                    if pointer.is_operation(operation_id) {
-                        Some(())
-                    } else {
-                        return Err(RepoError::NotFound);
-                    }
-                }
-            };
-            if outcome.is_some() {
-                return Ok(());
+            let current = decode_record::<K>(key, &stored.bytes)?;
+            if current.is_deleted() {
+                return Err(RepoError::NotFound);
             }
+            let tombstone: EntityRecord<K::Spec> = EntityRecord::tombstone(
+                K::SCHEMA_VERSION,
+                K::ENTITY,
+                new_revision(),
+                current.created_at,
+                now,
+                now,
+            );
+            match self
+                .store
+                .compare_and_swap(key, &stored.token, &encode_json(key, &tombstone)?)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(StoreError::ConditionNotMatch) => {}
+                Err(err) => return Err(err.into()),
+            }
+            tokio::task::yield_now().await;
         }
         Err(RepoError::Conflict {
             attempts: MAX_CAS_ATTEMPTS,
         })
     }
-
-    /// Write the immutable version object, then publish it by conditionally
-    /// replacing `current.json`. The version object of a lost race is an
-    /// unreachable orphan and becomes garbage-collection fodder (§12).
-    async fn publish(
-        &self,
-        layout: &EntityLayout,
-        pointer: &CommitPointer,
-        record: &EntityRecordEnvelope<K::Spec>,
-        publication: Publication<'_>,
-    ) -> Result<(), StoreError> {
-        let record_key = pointer
-            .active_record_key()
-            .ok_or(StoreError::ConditionNotMatch)?;
-        self.store
-            .write(
-                record_key,
-                &serialize_json(record_key, record).map_err(StoreError::Task)?,
-            )
-            .await?;
-        let pointer_bytes =
-            serialize_json(&layout.current_key(), pointer).map_err(StoreError::Task)?;
-        match publication {
-            Publication::Create => {
-                self.store
-                    .create_new(&layout.current_key(), &pointer_bytes)
-                    .await
-            }
-            Publication::Replace(token) => {
-                self.store
-                    .compare_and_swap(&layout.current_key(), token, &pointer_bytes)
-                    .await
-            }
-        }
-    }
-
-    async fn load_record(
-        &self,
-        layout: &EntityLayout,
-        pointer: &CommitPointer,
-    ) -> Result<EntityRecordEnvelope<K::Spec>, RepoError> {
-        let record_key = pointer
-            .active_record_key()
-            .ok_or_else(|| RepoError::Corrupt {
-                key: layout.current_key(),
-                detail: "active pointer has no record key".into(),
-            })?;
-        let stored = self
-            .store
-            .read(record_key)
-            .await?
-            .ok_or_else(|| RepoError::Corrupt {
-                key: record_key.to_owned(),
-                detail: "commit pointer references a missing version object".into(),
-            })?;
-        let record: EntityRecordEnvelope<K::Spec> =
-            serde_json::from_slice(&stored.bytes).map_err(|err| RepoError::Corrupt {
-                key: record_key.to_owned(),
-                detail: err.to_string(),
-            })?;
-        validate_record::<K>(&record, layout, pointer)?;
-        Ok(record)
-    }
 }
 
-fn initial_record<K: EntityKind>(
-    spec: K::Spec,
-    committed_at: u64,
-) -> EntityRecordEnvelope<K::Spec> {
-    EntityRecordEnvelope {
-        schema_version: K::SCHEMA_VERSION,
-        entity: K::ENTITY.into(),
-        generation: Generation::INITIAL,
-        version: EntityVersion::INITIAL,
-        created_at: committed_at,
-        spec,
-    }
+fn new_revision() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// The next version of an active incarnation, carrying its `created_at`.
-fn carried_forward_record<K: EntityKind>(
-    previous: &EntityRecordEnvelope<K::Spec>,
-    spec: K::Spec,
-    generation: Generation,
-    version: EntityVersion,
-) -> EntityRecordEnvelope<K::Spec> {
-    EntityRecordEnvelope {
-        schema_version: K::SCHEMA_VERSION,
-        entity: K::ENTITY.into(),
-        generation,
-        version,
-        created_at: previous.created_at,
-        spec,
-    }
+fn encode_json<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, RepoError> {
+    serde_json::to_vec(value).map_err(|err| RepoError::Encode(format!("{key}: {err}")))
 }
 
-fn recreated_record<K: EntityKind>(
-    spec: K::Spec,
-    generation: Generation,
-    committed_at: u64,
-) -> EntityRecordEnvelope<K::Spec> {
-    EntityRecordEnvelope {
-        schema_version: K::SCHEMA_VERSION,
-        entity: K::ENTITY.into(),
-        generation,
-        version: EntityVersion::INITIAL,
-        created_at: committed_at,
-        spec,
-    }
+fn decode_json<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, RepoError> {
+    serde_json::from_slice(bytes).map_err(|err| RepoError::Corrupt {
+        key: key.to_owned(),
+        detail: err.to_string(),
+    })
 }
 
-/// Validate record identity against the pointer that publishes it.
-fn validate_record<K: EntityKind>(
-    record: &EntityRecordEnvelope<K::Spec>,
-    layout: &EntityLayout,
-    pointer: &CommitPointer,
-) -> Result<(), RepoError> {
-    let key = pointer
-        .active_record_key()
-        .map_or_else(|| layout.current_key(), str::to_owned);
-    if record.schema_version != K::SCHEMA_VERSION {
-        return Err(RepoError::UnsupportedSchema(record.schema_version));
+fn decode_record<K: EntityKind>(
+    key: &str,
+    bytes: &[u8],
+) -> Result<EntityRecord<K::Spec>, RepoError> {
+    let record: EntityRecord<K::Spec> = decode_json(key, bytes)?;
+    record
+        .validate(K::SCHEMA_VERSION, K::ENTITY)
+        .map_err(|detail| RepoError::Corrupt {
+            key: key.to_owned(),
+            detail,
+        })?;
+    if let Some(spec) = record.spec.as_ref() {
+        K::validate_spec(spec).map_err(|detail| RepoError::Corrupt {
+            key: key.to_owned(),
+            detail: format!("stored spec is invalid: {detail}"),
+        })?;
     }
-    if record.entity != K::ENTITY {
-        return Err(RepoError::Corrupt {
-            key,
-            detail: format!(
-                "record entity is {:?}, expected {:?}",
-                record.entity,
-                K::ENTITY
-            ),
-        });
-    }
-    match (pointer.active_generation(), pointer.active_version()) {
-        (Some(generation), Some(version))
-            if record.generation == generation && record.version == version => {}
-        _ => {
-            return Err(RepoError::Corrupt {
-                key,
-                detail: "record generation/version do not match the commit pointer".into(),
-            });
-        }
-    }
-    Ok(())
+    Ok(record)
 }
 
 /// Read/commit access to Source metadata over an [`ObjectStore`].
@@ -639,19 +382,10 @@ impl SourceRepository {
         Self(EntityRepository::new(store))
     }
 
-    /// Direct store access for tests (descriptor surgery, CAS races).
+    /// Direct store access for tests (raw record inspection, CAS races).
     #[cfg(test)]
     pub(crate) fn store(&self) -> &ObjectStore {
         self.0.store()
-    }
-
-    /// Ensure the catalog descriptor exists and is a supported schema version.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or an unsupported existing
-    /// descriptor; the caller must not write metadata afterwards.
-    pub async fn init_catalog(&self, epoch: &str) -> Result<(), RepoError> {
-        self.0.init_catalog(epoch).await
     }
 
     /// Read the published state of a Source.
@@ -659,8 +393,8 @@ impl SourceRepository {
     /// # Errors
     /// Returns `RepoError::NotFound` for a missing or tombstoned Source.
     pub async fn get(&self, name: &SourceName) -> Result<SourceEntity, RepoError> {
-        let record = self.0.get_record(&EntityLayout::source(name)).await?;
-        Ok(entity_from(name.clone(), record))
+        let record = self.0.get_record(&source_key(name)).await?;
+        entity_from(name.clone(), record)
     }
 
     /// List all active Sources, ordered by name. Read-only: unlike [`Self::get`],
@@ -676,11 +410,11 @@ impl SourceRepository {
             .map(|listed| {
                 let name = SourceName::from_key_component(&listed.key_component).map_err(|_| {
                     RepoError::Corrupt {
-                        key: format!("{SOURCES_PREFIX}{}", listed.key_component),
+                        key: format!("{SOURCES_PREFIX}{}.json", listed.key_component),
                         detail: "listed source key component is not a valid source name".into(),
                     }
                 })?;
-                Ok(entity_from(name, listed.record))
+                entity_from(name, listed.record)
             })
             .collect::<Result<Vec<_>, RepoError>>()?;
         entities.sort_by(|a, b| a.name.cmp(&b.name));
@@ -688,93 +422,85 @@ impl SourceRepository {
     }
 
     /// Register or update a Source (`PUT` semantics): create when absent,
-    /// publish the next version when active, recreate when tombstoned.
+    /// replace the record when active, recreate when tombstoned.
     /// Re-publishing the identical spec is a no-op.
     ///
     /// # Errors
-    /// Returns `RepoError::Conflict` when concurrent writers keep winning the
-    /// race; the caller may retry with the same operation ID.
+    /// Returns `RepoError::InvalidSpec` before any write when the spec is
+    /// invalid, and `RepoError::Conflict` when concurrent writers keep winning
+    /// the race.
     pub async fn put(
         &self,
         name: &SourceName,
         spec: SourceSpec,
-        operation_id: &str,
-        committed_at: u64,
+        now: u64,
     ) -> Result<PutOutcome<SourceEntity>, RepoError> {
-        let outcome = self
-            .0
-            .put_record(
-                &EntityLayout::source(name),
-                spec,
-                operation_id,
-                committed_at,
-            )
-            .await?;
+        let outcome = self.0.put_record(&source_key(name), spec, now).await?;
         Ok(PutOutcome {
-            entity: entity_from(name.clone(), outcome.record),
+            entity: entity_from(name.clone(), outcome.record)?,
             created: outcome.created,
         })
     }
 
-    /// Delete a Source by publishing a tombstone over its active pointer.
+    /// Delete a Source by replacing its record with a tombstone.
     ///
     /// # Errors
     /// Returns `RepoError::NotFound` when the Source is missing or already
     /// deleted, `RepoError::Conflict` when the race cannot be won.
-    pub async fn delete(
-        &self,
-        name: &SourceName,
-        operation_id: &str,
-        committed_at: u64,
-    ) -> Result<(), RepoError> {
-        self.0
-            .delete_record(&EntityLayout::source(name), operation_id, committed_at)
-            .await
+    pub async fn delete(&self, name: &SourceName, now: u64) -> Result<(), RepoError> {
+        self.0.delete_record(&source_key(name), now).await
     }
 }
 
-#[must_use]
-fn entity_from(name: SourceName, record: SourceRecord) -> SourceEntity {
-    SourceEntity {
+fn entity_from(name: SourceName, record: SourceRecord) -> Result<SourceEntity, RepoError> {
+    let spec = record.spec.ok_or_else(|| RepoError::Corrupt {
+        key: source_key(&name),
+        detail: "active record is missing its spec".into(),
+    })?;
+    Ok(SourceEntity {
         name,
-        spec: record.spec,
-        generation: record.generation.get(),
-        version: record.version.get(),
+        spec,
+        revision: record.revision,
         created_at: record.created_at,
-    }
+        updated_at: record.updated_at,
+    })
 }
 
-fn serialize_json<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, String> {
-    serde_json::to_vec(value).map_err(|err| format!("serialize {key}: {err}"))
+/// A catalog over one object store. Both entity repositories share the store,
+/// so guarded backends (`fs`, `ram`) serialize their writers with each other.
+pub struct Catalog {
+    sources: SourceRepository,
+    mounts: MountRepository,
 }
 
-fn decode_pointer(bytes: &[u8], layout: &EntityLayout) -> Result<CommitPointer, RepoError> {
-    let key = layout.current_key();
-    let pointer: CommitPointer =
-        serde_json::from_slice(bytes).map_err(|err| RepoError::Corrupt {
-            key: key.clone(),
-            detail: err.to_string(),
-        })?;
-    match pointer.validate(layout) {
-        Ok(()) => Ok(pointer),
-        Err(CatalogError::UnsupportedSchema(version)) => Err(RepoError::UnsupportedSchema(version)),
-        Err(err) => Err(RepoError::Corrupt {
-            key,
-            detail: err.to_string(),
-        }),
+impl Catalog {
+    #[must_use]
+    pub fn new(store: ObjectStore) -> Self {
+        Self {
+            sources: SourceRepository::new(store.clone()),
+            mounts: MountRepository::new(store),
+        }
     }
-}
 
-fn validate_descriptor(bytes: &[u8]) -> Result<(), RepoError> {
-    let descriptor: CatalogDescriptor =
-        serde_json::from_slice(bytes).map_err(|err| RepoError::Corrupt {
-            key: CATALOG_DESCRIPTOR_KEY.into(),
-            detail: err.to_string(),
-        })?;
-    if descriptor.schema_version != CATALOG_DESCRIPTOR_SCHEMA_VERSION {
-        return Err(RepoError::UnsupportedSchema(descriptor.schema_version));
+    #[must_use]
+    pub fn sources(&self) -> &SourceRepository {
+        &self.sources
     }
-    Ok(())
+
+    #[must_use]
+    pub fn mounts(&self) -> &MountRepository {
+        &self.mounts
+    }
+
+    /// Ensure the catalog descriptor exists and is a supported schema version.
+    /// Returns the stored descriptor, so callers can log the actual epoch.
+    ///
+    /// # Errors
+    /// Returns `RepoError` on store failures or an unsupported existing
+    /// descriptor; the caller must not write metadata afterwards.
+    pub async fn init(&self, epoch: &str) -> Result<CatalogDescriptor, RepoError> {
+        self.sources.0.init_catalog(epoch).await
+    }
 }
 
 #[cfg(test)]
