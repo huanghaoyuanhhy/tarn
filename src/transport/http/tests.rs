@@ -682,7 +682,7 @@ async fn search_returns_ranked_hits_with_payload_columns() {
     let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["took_ms"].is_number());
-    assert_eq!(body["total_hits"], 2);
+    assert_eq!(body["returned_hits"], 2);
 
     let hits = body["hits"].as_array().unwrap();
     // No non-nullable string field exists: the id falls back to the locator.
@@ -690,7 +690,10 @@ async fn search_returns_ranked_hits_with_payload_columns() {
     assert_eq!(hits[1]["id"], "table/data/part-a.parquet#2");
     assert_eq!(hits[0]["score"], 1.0);
     let second = hits[1]["score"].as_f64().unwrap();
-    assert!((second - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6, "{second}");
+    assert!(
+        (second - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6,
+        "{second}"
+    );
     assert_eq!(hits[0]["fields"]["id"], 5);
     assert_eq!(hits[0]["fields"]["label"], "apple");
     assert_eq!(hits[1]["fields"]["label"], serde_json::Value::Null);
@@ -724,7 +727,7 @@ async fn search_filters_rows_and_uses_the_id_column() {
     });
     let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["total_hits"], 1);
+    assert_eq!(body["returned_hits"], 1);
     let hit = &body["hits"][0];
     // The id column's own value serves as the hit id.
     assert_eq!(hit["id"], "apple");
@@ -821,7 +824,13 @@ async fn search_errors_follow_the_design_categories() {
         "top_k": 1,
         "filter": { "field": "id", "op": "eq", "value": "five" }
     });
-    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_literal)).await;
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/search/finance/reports",
+        Some(bad_literal),
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // Dimension mismatch → 400.

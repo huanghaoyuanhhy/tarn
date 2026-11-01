@@ -128,7 +128,12 @@ fn compare(column: &ScalarColumn, row: usize, op: CompareOp, literal: &LiteralVa
     let ordering = compare_values(value, literal);
     match op {
         CompareOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
-        CompareOp::Neq => ordering != Some(std::cmp::Ordering::Equal),
+        // Incomparable values (a type mismatch the plan should have ruled
+        // out) never pass, for `neq` just like for every other operator.
+        CompareOp::Neq => matches!(
+            ordering,
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Greater)
+        ),
         CompareOp::Gt => ordering == Some(std::cmp::Ordering::Greater),
         CompareOp::Gte => ordering.is_some_and(|o| o != std::cmp::Ordering::Less),
         CompareOp::Lt => ordering == Some(std::cmp::Ordering::Less),
@@ -141,7 +146,6 @@ fn compare(column: &ScalarColumn, row: usize, op: CompareOp, literal: &LiteralVa
 /// comparable (a plan-validated filter cannot produce this, so it evaluates
 /// to false rather than failing the request).
 fn compare_values(value: LiteralRef<'_>, literal: &LiteralValue) -> Option<std::cmp::Ordering> {
-    
     match (value, literal) {
         (LiteralRef::Bool(a), LiteralValue::Bool(b)) => Some(a.cmp(b)),
         (LiteralRef::Str(a), LiteralValue::Str(b)) => Some(a.cmp(b.as_str())),
@@ -205,11 +209,7 @@ mod tests {
         let either = CompiledFilter::Or(vec![gt, lt]);
         assert_eq!(evaluate(&either, &batch).selection().0, vec![0, 1, 2]);
 
-        let not = CompiledFilter::Not(Box::new(cmp(
-            "n",
-            CompareOp::Eq,
-            LiteralValue::Int64(1),
-        )));
+        let not = CompiledFilter::Not(Box::new(cmp("n", CompareOp::Eq, LiteralValue::Int64(1))));
         // Null rows: `not (n == 1)` is `not false` = true for null too, since
         // the inner comparison is false on nulls and `not` flips the mask.
         assert_eq!(evaluate(&not, &batch).selection().0, vec![1, 2, 3]);
@@ -235,6 +235,15 @@ mod tests {
     fn missing_columns_and_short_columns_are_safe() {
         let batch = int_batch(vec![Some(1)]);
         let filter = cmp("absent", CompareOp::Eq, LiteralValue::Int64(1));
+        assert!(!evaluate(&filter, &batch).any());
+    }
+
+    #[test]
+    fn incomparable_types_never_pass() {
+        // An Int64 row value against a float literal (schema and physical
+        // dtype drifted apart): every operator, `neq` included, is false.
+        let batch = int_batch(vec![Some(1), None]);
+        let filter = cmp("n", CompareOp::Neq, LiteralValue::Float64(1.0));
         assert!(!evaluate(&filter, &batch).any());
     }
 }

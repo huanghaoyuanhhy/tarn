@@ -27,11 +27,13 @@ use crate::source::ScanSource;
 use crate::topk::TopK;
 
 /// A search response: native-metric scores (L2 distances are reported as
-/// positive, lower-is-better values), hits ordered best first.
+/// positive, lower-is-better values), hits ordered best first. `returned_hits`
+/// is the number of hits in this response (at most `top_k`), not the number of
+/// rows that matched the filter.
 #[derive(Debug)]
 pub struct SearchResponse {
     pub took_ms: u64,
-    pub total_hits: usize,
+    pub returned_hits: usize,
     pub hits: Vec<SearchHit>,
 }
 
@@ -74,6 +76,13 @@ where
         let span = info_span!(
             "search",
             snapshot_id = source.snapshot_id,
+            took_ms = tracing::field::Empty,
+            files_total = tracing::field::Empty,
+            files_scanned = tracing::field::Empty,
+            row_groups_scanned = tracing::field::Empty,
+            rows_scanned = tracing::field::Empty,
+            rows_selected = tracing::field::Empty,
+            hits = tracing::field::Empty,
         );
 
         let started_plan = Instant::now();
@@ -108,7 +117,7 @@ where
 
         // The morsel pump: one task per file, bounded by the task limit.
         let filter = plan.filter.clone().map(Arc::new);
-        let filter_columns = scan::filter_columns_of(plan.filter.as_ref());
+        let filter_columns = plan.filter_columns.clone();
         let mut tasks = JoinSet::new();
         let task_permits = Arc::new(tokio::sync::Semaphore::new(self.limits.max_file_tasks));
         for (file_idx, file) in survivors {
@@ -151,6 +160,7 @@ where
         span.record("row_groups_scanned", counters.row_groups_scanned);
         span.record("rows_scanned", counters.rows_scanned);
         span.record("rows_selected", counters.rows_selected);
+        span.record("hits", hits.len());
         tracing::info!(
             parent: &span,
             took_ms,
@@ -164,7 +174,7 @@ where
         );
         Ok(SearchResponse {
             took_ms,
-            total_hits: hits.len(),
+            returned_hits: hits.len(),
             hits,
         })
     }
@@ -250,9 +260,10 @@ where
                         )
                     }
                 },
-                IdColumn::Locator => {
-                    locator_id(&source.files[candidate.file_idx as usize].path, candidate.row)
-                }
+                IdColumn::Locator => locator_id(
+                    &source.files[candidate.file_idx as usize].path,
+                    candidate.row,
+                ),
             };
             let mut fields = BTreeMap::new();
             for column in &plan.projection_columns {

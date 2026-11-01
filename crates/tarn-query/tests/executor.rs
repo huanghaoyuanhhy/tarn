@@ -1,0 +1,560 @@
+//! Executor integration tests over a fake [`FileScanner`]: the morsel pump,
+//! file and row-group pruning, Top-K merge, per-metric scoring, dimension
+//! validation and late projection, without an object store.
+
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::ops::Range;
+use std::sync::{Arc, Mutex};
+
+use serde_json::Value;
+use tarn_core::data::{DataFileInfo, FileStatistics};
+use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, VectorSchema};
+use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
+use tarn_core::schema::{DataType, Field, Schema};
+use tarn_core::source::SourceName;
+use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
+use tarn_query::error::{ScanError, SearchError};
+use tarn_query::scan::{FileLayout, FileScanner, FileScannerFactory, RowGroupLayout, SearchLimits};
+use tarn_query::{ScanSource, SearchExecutor};
+
+// ---- fake data ----
+
+/// One scalar column of a fake row group.
+#[derive(Clone)]
+enum FakeValues {
+    Int64(Vec<Option<i64>>),
+    Str(Vec<Option<String>>),
+}
+
+impl FakeValues {
+    fn column(&self, start: usize, len: usize) -> ScalarColumn {
+        match self {
+            Self::Int64(values) => ScalarColumn::Int64(values[start..start + len].to_vec()),
+            Self::Str(values) => ScalarColumn::String(values[start..start + len].to_vec()),
+        }
+    }
+
+    fn json_at(&self, row: usize) -> Value {
+        match self {
+            Self::Int64(values) => {
+                values[row].map_or(Value::Null, |value| serde_json::json!(value))
+            }
+            Self::Str(values) => values[row]
+                .as_ref()
+                .map_or(Value::Null, |value| Value::String(value.clone())),
+        }
+    }
+}
+
+struct FakeGroup {
+    vectors: Vec<Option<Vec<f32>>>,
+    scalars: BTreeMap<String, FakeValues>,
+    statistics: FileStatistics,
+}
+
+struct FakeFile {
+    path: String,
+    groups: Vec<FakeGroup>,
+    statistics: FileStatistics,
+}
+
+struct FakeStore {
+    files: Vec<FakeFile>,
+    /// `(file index, row group)` of every `scan_batch` call, in order.
+    scans: Mutex<Vec<(usize, usize)>>,
+}
+
+impl FakeStore {
+    fn group_start(&self, file: usize, row_group: usize) -> usize {
+        self.files[file].groups[..row_group]
+            .iter()
+            .map(|group| group.vectors.len())
+            .sum()
+    }
+
+    fn file_info(&self) -> Vec<DataFileInfo> {
+        self.files
+            .iter()
+            .map(|file| DataFileInfo {
+                path: file.path.clone(),
+                file_size_in_bytes: 1024,
+                record_count: file
+                    .groups
+                    .iter()
+                    .map(|group| group.vectors.len() as u64)
+                    .sum(),
+                statistics: file.statistics.clone(),
+            })
+            .collect()
+    }
+}
+
+fn vector(x: f32, y: f32, z: f32) -> Vec<f32> {
+    vec![x, y, z]
+}
+
+fn group(
+    vectors: Vec<Option<Vec<f32>>>,
+    labels: Vec<Option<&str>>,
+    ids: Vec<i64>,
+    statistics: FileStatistics,
+) -> FakeGroup {
+    let rows = vectors.len();
+    assert_eq!(labels.len(), rows);
+    assert_eq!(ids.len(), rows);
+    let mut scalars = BTreeMap::new();
+    scalars.insert(
+        "id".to_owned(),
+        FakeValues::Int64(ids.into_iter().map(Some).collect()),
+    );
+    scalars.insert(
+        "label".to_owned(),
+        FakeValues::Str(
+            labels
+                .into_iter()
+                .map(|label| label.map(str::to_owned))
+                .collect(),
+        ),
+    );
+    FakeGroup {
+        vectors,
+        scalars,
+        statistics,
+    }
+}
+
+fn bounds(field: &str, lower: Value, upper: Value) -> FileStatistics {
+    FileStatistics {
+        lower_bounds: [(field.to_owned(), lower)].into_iter().collect(),
+        upper_bounds: [(field.to_owned(), upper)].into_iter().collect(),
+        null_counts: BTreeMap::new(),
+    }
+}
+
+// ---- fake scanner ----
+
+struct FakeScanner {
+    store: Arc<FakeStore>,
+    file: usize,
+}
+
+impl FileScanner for FakeScanner {
+    fn metadata(&mut self) -> impl Future<Output = Result<FileLayout, ScanError>> + Send {
+        let layout = FileLayout {
+            row_groups: self.store.files[self.file]
+                .groups
+                .iter()
+                .map(|group| RowGroupLayout {
+                    num_rows: group.vectors.len() as u64,
+                    statistics: group.statistics.clone(),
+                })
+                .collect(),
+        };
+        async move { Ok(layout) }
+    }
+
+    fn scan_batch(
+        &mut self,
+        row_group: usize,
+        rows: Range<u64>,
+        columns: &ScanColumns,
+    ) -> impl Future<Output = Result<RowBatch, ScanError>> + Send {
+        let store = Arc::clone(&self.store);
+        let file = self.file;
+        let scalars = columns.scalars.clone();
+        let want_vector = columns.vector;
+        async move {
+            store.scans.lock().unwrap().push((file, row_group));
+            let group =
+                store.files[file]
+                    .groups
+                    .get(row_group)
+                    .ok_or_else(|| ScanError::Corrupt {
+                        key: format!("fake/{file}"),
+                        detail: format!("row group {row_group} out of range"),
+                    })?;
+            let start = usize::try_from(rows.start).unwrap() - store.group_start(file, row_group);
+            let len = usize::try_from(rows.end - rows.start).unwrap();
+
+            let mut batch = RowBatch {
+                rows: rows.clone(),
+                vector: VectorColumn::default(),
+                scalars: BTreeMap::new(),
+            };
+            if want_vector {
+                batch.vector = vector_column(group, start, len);
+            }
+            for name in &scalars {
+                let values = group.scalars.get(name).ok_or_else(|| ScanError::Corrupt {
+                    key: format!("fake/{file}"),
+                    detail: format!("column `{name}` missing"),
+                })?;
+                batch
+                    .scalars
+                    .insert(name.clone(), values.column(start, len));
+            }
+            Ok(batch)
+        }
+    }
+
+    fn fetch_rows(
+        &mut self,
+        row_group: usize,
+        rows: &[u64],
+        columns: &[String],
+    ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send {
+        let store = Arc::clone(&self.store);
+        let file = self.file;
+        let rows = rows.to_vec();
+        let columns = columns.to_vec();
+        async move {
+            let group =
+                store.files[file]
+                    .groups
+                    .get(row_group)
+                    .ok_or_else(|| ScanError::Corrupt {
+                        key: format!("fake/{file}"),
+                        detail: format!("row group {row_group} out of range"),
+                    })?;
+            let group_start = store.group_start(file, row_group);
+            let mut rendered = BTreeMap::new();
+            for name in &columns {
+                let values = group.scalars.get(name).ok_or_else(|| ScanError::Corrupt {
+                    key: format!("fake/{file}"),
+                    detail: format!("column `{name}` missing"),
+                })?;
+                let cells = rows
+                    .iter()
+                    .map(|row| values.json_at(usize::try_from(*row).unwrap() - group_start))
+                    .collect();
+                rendered.insert(name.clone(), cells);
+            }
+            Ok(ProjectionBatch {
+                rows: rows.clone(),
+                columns: rendered,
+            })
+        }
+    }
+}
+
+fn vector_column(group: &FakeGroup, start: usize, len: usize) -> VectorColumn {
+    let mut offsets = vec![0u64];
+    let mut values = Vec::new();
+    let mut validity = Vec::new();
+    for row in start..start + len {
+        match &group.vectors[row] {
+            Some(vector) => {
+                values.extend_from_slice(vector);
+                validity.push(true);
+            }
+            None => validity.push(false),
+        }
+        offsets.push(values.len() as u64);
+    }
+    VectorColumn {
+        offsets,
+        values,
+        validity,
+    }
+}
+
+struct FakeFactory {
+    store: Arc<FakeStore>,
+}
+
+impl FileScannerFactory for FakeFactory {
+    type Scanner = FakeScanner;
+
+    fn open(&self, file: &DataFileInfo) -> Result<Self::Scanner, ScanError> {
+        let index = self
+            .store
+            .files
+            .iter()
+            .position(|candidate| candidate.path == file.path)
+            .ok_or_else(|| ScanError::Corrupt {
+                key: file.path.clone(),
+                detail: "file not seeded in the fake store".into(),
+            })?;
+        Ok(FakeScanner {
+            store: Arc::clone(&self.store),
+            file: index,
+        })
+    }
+}
+
+// ---- fixtures ----
+
+fn schema() -> Schema {
+    Schema {
+        fields: vec![
+            Field {
+                name: "id".into(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Field {
+                name: "label".into(),
+                data_type: DataType::String,
+                nullable: true,
+            },
+            Field {
+                name: "embedding".into(),
+                data_type: DataType::List {
+                    element: Box::new(DataType::Float32),
+                },
+                nullable: true,
+            },
+        ],
+    }
+}
+
+fn source(store: &FakeStore, metric: DistanceMetric) -> ScanSource {
+    ScanSource {
+        spec: MountSpec {
+            source: SourceName::new("lake").unwrap(),
+            subpath: String::new(),
+            format: TableFormat::Parquet,
+            vector_schema: VectorSchema {
+                column: "embedding".into(),
+                metric,
+            },
+            id_column: Some("label".into()),
+            cache_policy: CachePolicy {
+                metadata_ttl_seconds: 0,
+            },
+        },
+        snapshot_id: Some(1),
+        schema: schema(),
+        files: store.file_info(),
+    }
+}
+
+fn query(vector: Vec<f32>, top_k: usize, filter: Option<Filter>, columns: &[&str]) -> SearchQuery {
+    SearchQuery {
+        vector,
+        top_k: std::num::NonZeroUsize::new(top_k).unwrap(),
+        filter,
+        columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+    }
+}
+
+/// Two files, three row groups total; cosine with query `[1, 0, 0]`:
+/// `a` = 1.0, `c` and `e` = 1/√2 (ties break by locator), `b`/`d` = 0, and
+/// `f`'s vector is null.
+fn store_fixture() -> Arc<FakeStore> {
+    Arc::new(FakeStore {
+        files: vec![
+            FakeFile {
+                path: "a.parquet".into(),
+                statistics: FileStatistics::default(),
+                groups: vec![
+                    group(
+                        vec![
+                            Some(vector(1.0, 0.0, 0.0)),
+                            Some(vector(0.0, 1.0, 0.0)),
+                            Some(vector(1.0, 1.0, 0.0)),
+                        ],
+                        vec![Some("a"), Some("b"), Some("c")],
+                        vec![5, 6, 7],
+                        bounds("label", serde_json::json!("a"), serde_json::json!("c")),
+                    ),
+                    group(
+                        vec![Some(vector(0.0, 0.0, 1.0))],
+                        vec![Some("d")],
+                        vec![8],
+                        bounds("label", serde_json::json!("d"), serde_json::json!("d")),
+                    ),
+                ],
+            },
+            FakeFile {
+                path: "b.parquet".into(),
+                // Lets the row-group pruning test drop this file at file
+                // level: its labels cannot contain the filter literal.
+                statistics: bounds("label", serde_json::json!("e"), serde_json::json!("f")),
+                groups: vec![group(
+                    vec![Some(vector(1.0, 0.0, 1.0)), None],
+                    vec![Some("e"), Some("f")],
+                    vec![9, 10],
+                    FileStatistics::default(),
+                )],
+            },
+        ],
+        scans: Mutex::new(Vec::new()),
+    })
+}
+
+async fn run(
+    store: &Arc<FakeStore>,
+    metric: DistanceMetric,
+    query: SearchQuery,
+) -> Result<tarn_query::SearchResponse, SearchError> {
+    let factory = FakeFactory {
+        store: Arc::clone(store),
+    };
+    let executor = SearchExecutor::with_limits(factory, SearchLimits::default());
+    executor.search(&source(store, metric), &query).await
+}
+
+// ---- tests ----
+
+#[tokio::test]
+async fn merges_files_ranks_by_cosine_and_projects_payload() {
+    let store = store_fixture();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 3, None, &["id"]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.returned_hits, 3);
+    let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+    // `c` (file 0) and `e` (file 1) tie at 1/√2; the locator tie-break keeps
+    // the lower (file_idx, row) first.
+    assert_eq!(ids, vec!["a", "c", "e"]);
+    assert_eq!(response.hits[0].score, 1.0);
+    let tied = 1.0f32 / 2.0f32.sqrt();
+    assert!((response.hits[1].score - tied).abs() < 1e-6);
+    assert!((response.hits[2].score - tied).abs() < 1e-6);
+    // Payload columns come through the late projection.
+    assert_eq!(response.hits[0].fields["id"], 5);
+    assert_eq!(response.hits[2].fields["id"], 9);
+}
+
+#[tokio::test]
+async fn row_group_statistics_prune_before_the_scan() {
+    let store = store_fixture();
+    let filter = Filter::Comparison(Comparison {
+        field: "label".into(),
+        op: CompareOp::Eq,
+        value: serde_json::json!("a"),
+    });
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(filter), &[]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.returned_hits, 1);
+    assert_eq!(response.hits[0].id, "a");
+    // Only file 0's first row group could match: the second row group's label
+    // bounds and the whole of file 1 are out of range. A surviving row group
+    // is read twice — filter columns first, then the vector column.
+    let scans = store.scans.lock().unwrap().clone();
+    assert_eq!(scans, vec![(0, 0), (0, 0)]);
+}
+
+#[tokio::test]
+async fn file_statistics_prune_the_whole_file() {
+    let store = Arc::new(FakeStore {
+        files: vec![FakeFile {
+            path: "a.parquet".into(),
+            statistics: bounds("id", serde_json::json!(5), serde_json::json!(9)),
+            groups: vec![group(
+                vec![Some(vector(1.0, 0.0, 0.0))],
+                vec![Some("a")],
+                vec![5],
+                FileStatistics::default(),
+            )],
+        }],
+        scans: Mutex::new(Vec::new()),
+    });
+    let filter = Filter::Comparison(Comparison {
+        field: "id".into(),
+        op: CompareOp::Eq,
+        value: serde_json::json!(99),
+    });
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(filter), &[]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.returned_hits, 0);
+    assert!(store.scans.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn l2_reports_squared_distances_without_collapsing_near_duplicates() {
+    let store = Arc::new(FakeStore {
+        files: vec![FakeFile {
+            path: "a.parquet".into(),
+            statistics: FileStatistics::default(),
+            groups: vec![group(
+                vec![
+                    Some(vector(10_000.001, 0.0, 0.0)),
+                    Some(vector(10_000.0, 0.0, 0.0)),
+                    Some(vector(10_000.5, 0.0, 0.0)),
+                ],
+                vec![Some("near"), Some("exact"), Some("far")],
+                vec![1, 2, 3],
+                FileStatistics::default(),
+            )],
+        }],
+        scans: Mutex::new(Vec::new()),
+    });
+    let response = run(
+        &store,
+        DistanceMetric::L2,
+        query(vec![10_000.0, 0.0, 0.0], 3, None, &[]),
+    )
+    .await
+    .unwrap();
+
+    let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, vec!["exact", "near", "far"]);
+    assert_eq!(response.hits[0].score, 0.0);
+    // 1/1024 is exact in f32; the expansion form reports 0 here.
+    let near = (1.0f32 / 1024.0) * (1.0 / 1024.0);
+    assert_eq!(response.hits[1].score, near);
+    assert_eq!(response.hits[2].score, 0.25);
+}
+
+#[tokio::test]
+async fn ragged_vectors_fail_the_query_as_corrupt_data() {
+    let store = Arc::new(FakeStore {
+        files: vec![FakeFile {
+            path: "a.parquet".into(),
+            statistics: FileStatistics::default(),
+            groups: vec![group(
+                vec![Some(vector(1.0, 0.0, 0.0)), Some(vec![1.0, 0.0])],
+                vec![Some("a"), Some("b")],
+                vec![1, 2],
+                FileStatistics::default(),
+            )],
+        }],
+        scans: Mutex::new(Vec::new()),
+    });
+    let err = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, None, &[]),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(&err, SearchError::Internal(detail) if detail.contains("dimensional")),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn query_dimension_mismatch_is_invalid_input() {
+    let store = store_fixture();
+    let err = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0], 5, None, &[]),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(matches!(err, SearchError::InvalidInput(_)), "{err}");
+}

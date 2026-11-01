@@ -255,7 +255,7 @@ the same evaluator runs over typed footer min/max via one small trait.
              │   for each row-range slice (~8k rows) as morsel:              │
              │     evaluate filter → mask → selection                        │
              │     fetch vector pages for the slice (skip empty pages)       │
-             │     fused distance kernel over selected rows                  │
+             │     distance kernel over selected rows                        │
              │     local Top-K heap (bounded, threshold-checked)             │
              └───────────────────────────────────────────────────────────────┘
  global merge of per-task heaps → k locators (file, row_group, row)
@@ -290,7 +290,7 @@ impl SearchExecutor<_> {
     pub async fn search(&self, mount: &ResolvedMount, query: SearchQuery)
         -> Result<SearchResponse, SearchError>;
 }
-// SearchResponse { took_ms, total_hits, hits: Vec<SearchHit> }
+// SearchResponse { took_ms, returned_hits, hits: Vec<SearchHit> }
 ```
 
 ## 7. Distance kernels
@@ -300,34 +300,45 @@ One internal convention: **the score the heap sees is always higher-is-better**
 The response reports each metric's native value (L2 = distance, lower is
 better); ordering semantics belong to the metric, not to the engine.
 
-- **Fused kernels.** One pass per row computes `dot(q,v)` and `Σv²` together
-  (two independent accumulator groups). Cosine = `dot / √(Σq²·Σv²)` with
-  `Σq²` computed once per query; L2² = `Σq² + Σv² − 2·dot`. Zero-norm rows
-  score 0 for cosine; NaN guards follow the manifest-statistics precedent
-  (drop rather than propagate).
-- **Auto-vectorization without dispatch.** Kernels use the multi-accumulator
-  chunk form — `chunks_exact(8).zip(...)` with a fixed inner loop updating an
-  `[f32; 8]` accumulator array — which LLVM packs into baseline SIMD
-  (SSE2/NEON). Two measured pitfalls dictate this shape (benchmarked on this
-  dev machine's Zen 2, harness in `.zcode/bench/`): floating-point reductions
-  never auto-vectorize (exact FP semantics forbid reassociation, so
+- **One kernel per metric.** L2 uses the direct difference `Σ(q−v)²` (three
+  flops per element, no cancellation); inner product uses the dot product only
+  (two flops); cosine is the only metric that also needs `Σv²`, so it keeps
+  the fused dot + squared-norm pass with `Σq²` computed once per query. The
+  expansion `Σq² + Σv² − 2·dot` is deliberately not used for L2: it subtracts
+  O(|v|²) terms to produce an O(|q−v|²) result, so f32 loses every significant
+  digit once the vectors are close (measured on near-duplicate trials:
+  relative error up to ~2.8×, 1–4 % negative distances, up to 19 % collapsing
+  to exactly 0). Zero-norm rows score 0 for cosine; NaN guards follow the
+  manifest-statistics precedent (drop rather than propagate).
+- **Metric dispatch per row group, not per row.** The executor matches on the
+  metric once per row group and calls a generic scoring loop, so each metric
+  gets its own monomorphized loop with its kernel inlined; no branch on the
+  metric survives in the hot path.
+- **Auto-vectorization without dispatch.** Single-output kernels use
+  `as_chunks::<8>()` with a fixed inner loop updating an `[f32; 8]`
+  accumulator array; cosine keeps the 4-accumulator slice form, because the
+  vectorizer packs that two-output loop 4 lanes wide and scalarizes the
+  8-lane variants. Two measured pitfalls dictate these shapes (benchmarked on
+  this dev machine's Zen 2, harness in `.zcode/bench/`): floating-point
+  reductions never auto-vectorize (exact FP semantics forbid reassociation, so
   `iter().zip().map().sum()` stays scalar), and a hand-written
   `while i + 8 <= n` unrolled loop does not vectorize either (per-element
-  bounds checks survive and block the vectorizer) — only the chunk form
-  compiles to vector code. The same measurements confirm the DuckDB stance:
-  **shape beats width**. On an L1-resident 768-dim pair: naive scalar 2.7 →
-  vectorized 21.6 GFLOP/s (8×); `target-cpu=native` (AVX2 on Zen 2, which
-  decodes 256-bit ops as two 128-bit µops) added only ~13%. The streaming
-  regime a brute-force scan actually runs in was memory-bandwidth-bound
-  (~20 GB/s/core) for every vectorized build alike. No
-  `unsafe`/`target_feature`/nightly enters the workspace
-  (`unsafe_code = forbid`). If profiling ever demands more, explicit
-  `f32::mul_add` unlocks FMA (this CPU class carries `+fma`), and
+  bounds checks survive and block the vectorizer). The same measurements
+  confirm the DuckDB stance: **shape beats width**. At 768 dimensions the
+  single-output kernels reach 75 ns/row (L2) and 83 ns/row (dot), i.e.
+  ~18–22 GB/s per core of streaming; the fused cosine kernel is latency-bound
+  at 143 ns/row (~10–12 GB/s) because its two outputs share one 4-lane chain,
+  and `target-cpu=native` (AVX2 on Zen 2, which decodes 256-bit ops as two
+  128-bit µops) adds only ~13%. No `unsafe`/`target_feature`/nightly enters
+  the workspace (`unsafe_code = forbid`). If profiling ever demands more,
+  explicit `f32::mul_add` unlocks FMA (this CPU class carries `+fma`), and
   `pulp`-style runtime dispatch is an isolated kernel-internal change.
-- **Complexity:** O(selected_rows × D) flops, memory-bandwidth-bound. With
-  the I/O numbers of §1 the kernel is never the bottleneck for MVP scale;
-  filtered queries get proportionally cheaper because only selected rows
-  reach the kernel.
+- **Complexity:** O(selected_rows × D) flops. At 768 dimensions the
+  single-output kernels run at the per-core streaming ceiling and the fused
+  cosine kernel is compute-bound, so the lever is per-metric kernels rather
+  than wider vectors. With the I/O numbers of §1 the kernel is still rarely
+  the bottleneck for MVP scale; filtered queries get proportionally cheaper
+  because only selected rows reach the kernel.
 
 ## 8. Top-K
 

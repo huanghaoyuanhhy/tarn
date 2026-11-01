@@ -218,7 +218,7 @@ DuckDB 的 zone-map 逻辑用到 manifest 统计上，也正是 `FileStatistics`
              │   对每个行区间切片（约 8k 行）作为 morsel：                    │
              │     求值 filter → 掩码 → selection                            │
              │     取该切片的向量页（跳过全空页）                            │
-             │     对选中行跑融合距离 kernel                                 │
+             │     对选中行跑对应 metric 的距离 kernel                       │
              │     本地 Top-K 堆（有界、过阈值检查）                         │
              └───────────────────────────────────────────────────────────────┘
  全局归并各任务堆 → k 个定位器 (file, row_group, row)
@@ -247,7 +247,7 @@ impl SearchExecutor<_> {
     pub async fn search(&self, mount: &ResolvedMount, query: SearchQuery)
         -> Result<SearchResponse, SearchError>;
 }
-// SearchResponse { took_ms, total_hits, hits: Vec<SearchHit> }
+// SearchResponse { took_ms, returned_hits, hits: Vec<SearchHit> }
 ```
 
 ## 7. 距离 kernel
@@ -256,23 +256,32 @@ impl SearchExecutor<_> {
 平方距离。响应报告各 metric 的原生气值（L2 = 距离，低者更优）；排序语义属于
 metric，不属于引擎。
 
-- **融合 kernel。**每行一趟同时算 `dot(q,v)` 与 `Σv²`（两组独立累加器）。cosine =
-  `dot / √(Σq²·Σv²)`，`Σq²` 每查询算一次；L2² = `Σq² + Σv² − 2·dot`。零范数行
-  cosine 记 0 分；NaN 处理沿用 manifest 统计的先例（丢弃而非传播）。
-- **无分派的自动向量化。**kernel 采用多累加器分块形态 —— `chunks_exact(8).zip(...)`
-  配内层固定循环更新 `[f32; 8]` 累加数组 —— LLVM 会将其打包为基线 SIMD
-  （SSE2/NEON）。两个实测过的坑决定了这个形状（在本机 Zen 2 上实测，基准在
-  `.zcode/bench/`）：浮点归约永不自动向量化（精确 FP 语义禁止重结合，
-  `iter().zip().map().sum()` 保持标量）；手写 `while i + 8 <= n` 展开同样不向量化
-  （逐元素边界检查会存活并阻断向量化器）—— 只有分块形态能编出向量码。同一组测量
-  也印证了 DuckDB 立场：**形状胜过宽度**。常驻 L1 的 768 维点积：朴素标量 2.7 →
-  向量化 21.6 GFLOP/s（8×）；`target-cpu=native`（Zen 2 的 AVX2，256-bit 指令解码为
-  两个 128-bit µop）只多 ~13%。而暴力扫描真正所处的流式场景则是内存带宽墙
-  （每核 ~20 GB/s），所有向量化构建无一例外。`unsafe`/`target_feature`/nightly
+- **每个 metric 一个 kernel。**L2 用直差 `Σ(q−v)²`（每元素 3 次浮点，无抵消）；
+  内积只算点积（每元素 2 次）；cosine 是唯一还需要 `Σv²` 的 metric，因此保留
+  dot + 平方范数的融合趟，`Σq²` 每查询算一次。L2 **刻意不用**展开式
+  `Σq² + Σv² − 2·dot`：它用 O(|v|²) 量级的项相减得到 O(|q−v|²) 的结果，向量接近时
+  f32 会丢掉全部有效数字（近重复向量实测：相对误差最高 ~2.8×、1–4% 出现负距离、
+  最多 19% 直接塌成 0）。零范数行 cosine 记 0 分；NaN 处理沿用 manifest 统计的
+  先例（丢弃而非传播）。
+- **按 row group 分派 metric，而不是按行。**执行器每个 row group 只 match 一次
+  metric，然后调用泛型打分循环，于是每个 metric 得到自己单态化的循环、kernel 内联
+  其中；热路径上不再有 metric 分支。
+- **无分派的自动向量化。**单输出 kernel 采用 `as_chunks::<8>()` 配内层固定循环更新
+  `[f32; 8]` 累加数组；cosine 保留 4 累加器切片形态，因为向量化器只会把这种双输出
+  循环打包成 4 lane，8-lane 变体会被标量化。两个实测过的坑决定了这些形状（在本机
+  Zen 2 上实测，基准在 `.zcode/bench/`）：浮点归约永不自动向量化（精确 FP 语义禁止
+  重结合，`iter().zip().map().sum()` 保持标量）；手写 `while i + 8 <= n` 展开同样不
+  向量化（逐元素边界检查会存活并阻断向量化器）。同一组测量也印证了 DuckDB 立场：
+  **形状胜过宽度**。768 维下单输出 kernel 达到 75 ns/行（L2）与 83 ns/行（dot），
+  即每核 ~18–22 GB/s 的流式吞吐；融合的 cosine kernel 因两个输出共用一条 4-lane 链
+  而受延迟约束，143 ns/行（~10–12 GB/s），`target-cpu=native`（Zen 2 的 AVX2，
+  256-bit 指令解码为两个 128-bit µop）只多 ~13%。`unsafe`/`target_feature`/nightly
   不进工作区（`unsafe_code = forbid`）。若日后剖析需要更多，显式 `f32::mul_add`
   可解锁 FMA（这类 CPU 带 `+fma`），`pulp` 式运行时分派是 kernel 内部的孤立改动。
-- **复杂度：**O(选中行数 × D) 浮点，受内存带宽约束。按 §1 的 I/O 数字，MVP 规模下
-  kernel 永远不是瓶颈；过滤查询按比例更便宜，因为只有选中行到达 kernel。
+- **复杂度：**O(选中行数 × D) 浮点。768 维下单输出 kernel 已在每核流式上限，融合
+  cosine kernel 则是计算受限 —— 所以杠杆是按 metric 分核，而不是更宽的向量。按 §1
+  的 I/O 数字，MVP 规模下 kernel 仍很少成为瓶颈；过滤查询按比例更便宜，因为只有
+  选中行到达 kernel。
 
 ## 8. Top-K
 

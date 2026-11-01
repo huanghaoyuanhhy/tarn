@@ -84,16 +84,6 @@ impl TopK {
         }
     }
 
-    /// The local threshold: candidates scoring at or below it cannot enter a
-    /// full collector. `None` while the collector is not full.
-    #[must_use]
-    pub fn threshold(&self) -> Option<f32> {
-        if self.heap.len() < self.capacity {
-            return None;
-        }
-        self.heap.peek().map(|Reverse(worst)| worst.score)
-    }
-
     /// Merge another collector's candidates into this one.
     pub fn merge(&mut self, other: &TopK) {
         for Reverse(candidate) in &other.heap {
@@ -105,8 +95,11 @@ impl TopK {
     /// (the deterministic tie-break).
     #[must_use]
     pub fn into_sorted(self) -> Vec<Candidate> {
-        let mut candidates: Vec<Candidate> =
-            self.heap.into_iter().map(|Reverse(candidate)| candidate).collect();
+        let mut candidates: Vec<Candidate> = self
+            .heap
+            .into_iter()
+            .map(|Reverse(candidate)| candidate)
+            .collect();
         candidates.sort_by(|a, b| b.cmp(a));
         candidates
     }
@@ -139,29 +132,27 @@ mod tests {
             top.offer(candidate(score, file, row));
         }
         let best = top.into_sorted();
-        let ids: Vec<(f32, u32, u64)> = best
-            .iter()
-            .map(|c| (c.score, c.file_idx, c.row))
-            .collect();
+        let ids: Vec<(f32, u32, u64)> = best.iter().map(|c| (c.score, c.file_idx, c.row)).collect();
         // Top 3; the 7.0 tie keeps the two smallest locators, in order.
-        assert_eq!(
-            ids,
-            vec![(9.0, 1, 0), (7.0, 0, 2), (7.0, 0, 3)]
-        );
+        assert_eq!(ids, vec![(9.0, 1, 0), (7.0, 0, 2), (7.0, 0, 3)]);
     }
 
     #[test]
-    fn threshold_reflects_the_worst_admitted_entry() {
+    fn full_heap_admits_only_better_candidates() {
         let mut top = TopK::new(2);
-        assert_eq!(top.threshold(), None);
         top.offer(candidate(1.0, 0, 0));
-        assert_eq!(top.threshold(), None);
         top.offer(candidate(3.0, 0, 0));
-        assert_eq!(top.threshold(), Some(1.0));
+        assert_eq!(top.len(), 2);
+        // Worse than the current worst (1.0): rejected.
         top.offer(candidate(0.5, 0, 0));
         assert_eq!(top.len(), 2);
+        // Better than the current worst: evicts it.
         top.offer(candidate(2.0, 0, 0));
-        assert_eq!(top.threshold(), Some(2.0));
+        let best = top.into_sorted();
+        assert_eq!(
+            best.iter().map(|c| c.score).collect::<Vec<_>>(),
+            vec![3.0, 2.0]
+        );
     }
 
     #[test]

@@ -3,13 +3,83 @@
 //! product as-is, L2 as negative squared distance. The response reports each
 //! metric's native value.
 //!
-//! Kernels are plain loops unrolled with independent accumulators, which the
-// LLVM vectorizer packs into baseline SIMD — the same stance as DuckDB's
+//! Each metric gets the cheapest kernel that computes it:
+//!
+//! - L2 takes the direct difference `Σ(q - v)²`: three flops per element, and
+//!   no cancellation. The algebraically equivalent expansion
+//!   `Σq² + Σv² - 2·dot` subtracts O(|v|²) terms to produce an O(|q-v|²)
+//!   result, which f32 cannot represent once the vectors are close — near
+//!   duplicates collapse to 0 or even go negative.
+//! - Inner product needs the dot product only (two flops per element).
+//! - Cosine is the only metric that also needs `Σv²`, so it keeps the fused
+//!   dot + squared-norm pass; `Σq²` is computed once per query.
+//!
+//! Kernels are plain loops with fixed-size accumulator arrays, which the LLVM
+//! vectorizer packs into baseline SIMD — the same stance as `DuckDB`'s
 //! baseline compile. No `unsafe`, no `target_feature`, no nightly.
+//!
+//! Every kernel walks `min(query.len(), vector.len())` elements; the executor
+//! validates the dimension per row before scoring, so ragged input never
+//! reaches them.
 
 use tarn_core::mount::DistanceMetric;
 
-/// `dot(q, v)` and `Σv²` in one pass, four accumulators per group so the
+/// The NaN guard: a row whose score is not a number is dropped rather than
+/// allowed to corrupt the Top-K.
+#[inline]
+#[must_use]
+pub fn guard(score: f32) -> Option<f32> {
+    if score.is_nan() { None } else { Some(score) }
+}
+
+/// The dot product `Σqᵢvᵢ`, eight independent accumulators per group so the
+/// vectorizer has two interleaved 4-lane chains to work with.
+#[inline]
+#[must_use]
+pub fn dot_product(query: &[f32], vector: &[f32]) -> f32 {
+    let len = query.len().min(vector.len());
+    let (query, vector) = (&query[..len], &vector[..len]);
+    let (q_chunks, q_tail) = query.as_chunks::<8>();
+    let (v_chunks, v_tail) = vector.as_chunks::<8>();
+    let mut acc = [0.0f32; 8];
+    for (q, v) in q_chunks.iter().zip(v_chunks) {
+        for lane in 0..8 {
+            acc[lane] += q[lane] * v[lane];
+        }
+    }
+    let mut total = acc.iter().sum::<f32>();
+    for (q, v) in q_tail.iter().zip(v_tail) {
+        total += q * v;
+    }
+    total
+}
+
+/// The squared L2 distance `Σ(qᵢ - vᵢ)²`. Direct differencing keeps every
+/// intermediate term at the scale of the actual difference, so the result is
+/// usable for near-duplicate vectors.
+#[inline]
+#[must_use]
+pub fn l2_squared(query: &[f32], vector: &[f32]) -> f32 {
+    let len = query.len().min(vector.len());
+    let (query, vector) = (&query[..len], &vector[..len]);
+    let (q_chunks, q_tail) = query.as_chunks::<8>();
+    let (v_chunks, v_tail) = vector.as_chunks::<8>();
+    let mut acc = [0.0f32; 8];
+    for (q, v) in q_chunks.iter().zip(v_chunks) {
+        for lane in 0..8 {
+            let diff = q[lane] - v[lane];
+            acc[lane] += diff * diff;
+        }
+    }
+    let mut total = acc.iter().sum::<f32>();
+    for (q, v) in q_tail.iter().zip(v_tail) {
+        let diff = q - v;
+        total += diff * diff;
+    }
+    total
+}
+
+/// `dot(q, v)` and `Σvᵢ²` in one pass, four accumulators per group so the
 /// vectorizer has independent chains to interleave.
 #[inline]
 #[must_use]
@@ -35,34 +105,41 @@ pub fn fused_dot_sqnorm(query: &[f32], vector: &[f32]) -> (f32, f32) {
     (dot0 + dot1 + dot2 + dot3, norm0 + norm1 + norm2 + norm3)
 }
 
+/// Cosine similarity. Zero-norm rows (or a zero-norm query) score 0: nothing
+/// is distinguishable. `query_sqnorm` is `Σq²`, computed once per query.
+#[inline]
+#[must_use]
+pub fn cosine(query_sqnorm: f32, query: &[f32], vector: &[f32]) -> Option<f32> {
+    let (dot, sqnorm) = fused_dot_sqnorm(query, vector);
+    let score = if sqnorm == 0.0 || query_sqnorm == 0.0 {
+        0.0
+    } else {
+        dot / (query_sqnorm * sqnorm).sqrt()
+    };
+    guard(score)
+}
+
 /// The score for one row under the metric. Returns `None` for rows the heap
 /// must not see (NaN propagation guard: drop rather than corrupt Top-K).
 ///
-/// Zero-norm rows score 0 for cosine; a zero-norm query scores every row 0
-/// (nothing is distinguishable). `query_sqnorm` may be precomputed once per
-/// query.
+/// `query_sqnorm` may be precomputed once per query; L2 and inner product
+/// ignore it (L2 loses it to cancellation, inner product never needs it).
+#[inline]
 #[must_use]
-pub fn score(metric: DistanceMetric, query_sqnorm: f32, query: &[f32], vector: &[f32]) -> Option<f32> {
-    let (dot, sqnorm) = fused_dot_sqnorm(query, vector);
-    let score = match metric {
-        DistanceMetric::Ip => dot,
-        DistanceMetric::Cosine => {
-            if sqnorm == 0.0 || query_sqnorm == 0.0 {
-                0.0
-            } else {
-                dot / (query_sqnorm * sqnorm).sqrt()
-            }
-        }
-        DistanceMetric::L2 => -(query_sqnorm + sqnorm - 2.0 * dot),
-    };
-    if score.is_nan() {
-        None
-    } else {
-        Some(score)
+pub fn score(
+    metric: DistanceMetric,
+    query_sqnorm: f32,
+    query: &[f32],
+    vector: &[f32],
+) -> Option<f32> {
+    match metric {
+        DistanceMetric::Ip => guard(dot_product(query, vector)),
+        DistanceMetric::Cosine => cosine(query_sqnorm, query, vector),
+        DistanceMetric::L2 => guard(-l2_squared(query, vector)),
     }
 }
 
-/// `Σq²`, computed once per query.
+/// `Σvᵢ²`, computed once per query for cosine.
 #[must_use]
 pub fn sqnorm(vector: &[f32]) -> f32 {
     fused_dot_sqnorm(vector, vector).0
@@ -79,6 +156,10 @@ mod tests {
         a.iter().zip(b).map(|(x, y)| x * y).sum()
     }
 
+    fn naive_l2_squared(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y) * (x - y)).sum()
+    }
+
     fn naive_sqnorm(v: &[f32]) -> f32 {
         v.iter().map(|x| x * x).sum()
     }
@@ -88,16 +169,31 @@ mod tests {
     }
 
     #[test]
-    fn fused_kernel_matches_the_scalar_oracle() {
+    fn every_kernel_matches_the_scalar_oracle() {
         for dim in [1, 3, 4, 7, 8, 63, 64, 100, 768] {
             let a = fixture(dim);
             let b = fixture(dim);
-            let (dot, sqnorm) = fused_dot_sqnorm(&a, &b);
             let tolerance = 1e-3 * dim as f32;
-            assert!((dot - naive_dot(&a, &b)).abs() <= tolerance, "dot dim {dim}");
             assert!(
-                (sqnorm - naive_sqnorm(&b)).abs() <= tolerance,
-                "sqnorm dim {dim}"
+                (dot_product(&a, &b) - naive_dot(&a, &b)).abs() <= tolerance,
+                "dot dim {dim}"
+            );
+            assert!(
+                (l2_squared(&a, &b) - naive_l2_squared(&a, &b)).abs() <= tolerance,
+                "l2 dim {dim}"
+            );
+            let (dot, fused_sqnorm) = fused_dot_sqnorm(&a, &b);
+            assert!(
+                (dot - naive_dot(&a, &b)).abs() <= tolerance,
+                "fused dot dim {dim}"
+            );
+            assert!(
+                (fused_sqnorm - naive_sqnorm(&b)).abs() <= tolerance,
+                "fused sqnorm dim {dim}"
+            );
+            assert!(
+                (sqnorm(&b) - naive_sqnorm(&b)).abs() <= tolerance,
+                "query sqnorm dim {dim}"
             );
         }
     }
@@ -131,6 +227,35 @@ mod tests {
         assert_eq!(
             score(DistanceMetric::Ip, q_sq, &[huge, huge], &[huge, -huge]),
             None
+        );
+    }
+
+    /// Regression: the expansion `Σq² + Σv² − 2·dot` rounds this pair to 0
+    /// (every term is O(1e8), the result is O(1e-6)); direct differencing
+    /// keeps the difference exact.
+    #[test]
+    fn l2_survives_near_duplicate_vectors() {
+        let query = [10_000.0f32, 0.0];
+        let vector = [10_000.001f32, 0.0];
+        let expected = (1.0f32 / 1024.0) * (1.0 / 1024.0);
+        let distance = l2_squared(&query, &vector);
+        assert_eq!(distance, expected, "{distance}");
+        assert_eq!(
+            score(DistanceMetric::L2, 1.0, &query, &vector),
+            Some(-expected)
+        );
+    }
+
+    #[test]
+    fn zero_vectors_and_empty_inputs_score_defined_values() {
+        assert_eq!(dot_product(&[], &[]), 0.0);
+        assert_eq!(l2_squared(&[1.0], &[1.0]), 0.0);
+        // Ragged input is truncated to the shorter side by contract; the
+        // executor rejects it before the kernel runs.
+        assert_eq!(l2_squared(&[1.0, 2.0], &[1.0]), 0.0);
+        assert_eq!(
+            score(DistanceMetric::Cosine, 0.0, &[1.0], &[1.0]),
+            Some(0.0)
         );
     }
 }

@@ -22,7 +22,8 @@ use tarn_core::data::{DataFileInfo, FileStatistics};
 use tarn_core::mount::DistanceMetric;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::batch::{ProjectionBatch, RowBatch, RowMask, ScanColumns};
+use crate::batch::{ProjectionBatch, RowBatch, RowMask, ScanColumns, Selection, VectorColumn};
+use crate::distance;
 use crate::error::{ScanError, SearchError};
 use crate::filter::CompiledFilter;
 use crate::prune::{self, TriBool};
@@ -178,8 +179,8 @@ pub struct FileTask<S: FileScanner> {
 }
 
 /// Run one file's scan: footer → row-group pruning → per row group: filter
-/// pass, then (when rows survive) the vector pass and the fused kernel into a
-/// local bounded Top-K. Any failure fails the whole query.
+/// pass, then (when rows survive) the vector pass and the metric's kernel into
+/// a local bounded Top-K. Any failure fails the whole query.
 ///
 /// # Errors
 /// Scan failures (storage faults, corrupt metadata) and the first
@@ -213,10 +214,14 @@ pub async fn scan_file<S: FileScanner>(
         let mask = if let Some(filter) = &task.filter {
             let batch = task
                 .scanner
-                .scan_batch(rg_idx, rows.clone(), &ScanColumns {
-                    vector: false,
-                    scalars: task.filter_columns.clone(),
-                })
+                .scan_batch(
+                    rg_idx,
+                    rows.clone(),
+                    &ScanColumns {
+                        vector: false,
+                        scalars: task.filter_columns.clone(),
+                    },
+                )
                 .await
                 .map_err(SearchError::from)?;
             crate::filter::evaluate(filter, &batch)
@@ -233,44 +238,111 @@ pub async fn scan_file<S: FileScanner>(
         let selection = mask.selection();
         counters.rows_selected += selection.0.len() as u64;
 
-        // Vector pass, then the fused kernel over surviving rows in
-        // morsel-sized slices.
+        // Vector pass, then one metric kernel over the surviving rows in
+        // morsel-sized slices. The metric is dispatched once per row group;
+        // the row loop itself is monomorphized per metric, so no metric
+        // branch reaches the hot path.
         let batch = task
             .scanner
-            .scan_batch(rg_idx, rows.clone(), &ScanColumns {
-                vector: true,
-                scalars: Vec::new(),
-            })
+            .scan_batch(
+                rg_idx,
+                rows.clone(),
+                &ScanColumns {
+                    vector: true,
+                    scalars: Vec::new(),
+                },
+            )
             .await
             .map_err(SearchError::from)?;
         check_dimension(&batch.vector, &task.query, &key)?;
         counters.rows_scanned += batch.vector.row_count() as u64;
 
-        for morsel in selection.0.chunks(task.limits.morsel_rows) {
-            for &row in morsel {
-                let row = row as usize;
-                if !batch.vector.validity.get(row).copied().unwrap_or(false) {
-                    continue;
-                }
-                let vector = batch.vector.slice(row);
-                let Some(score) = crate::distance::score(
-                    task.query.metric,
-                    task.query.query_sqnorm,
-                    &task.query.vector,
-                    vector,
-                ) else {
-                    continue;
-                };
-                top.offer(Candidate {
-                    score,
-                    file_idx: task.file_idx,
-                    row_group: u32::try_from(rg_idx).unwrap_or(u32::MAX),
-                    row: rows.start + row as u64,
-                });
+        let scan = RowScan {
+            selection: &selection,
+            vector: &batch.vector,
+            expected_dimension: task.query.vector.len(),
+            rows_start: rows.start,
+            file_idx: task.file_idx,
+            row_group: u32::try_from(rg_idx).unwrap_or(u32::MAX),
+            morsel_rows: task.limits.morsel_rows,
+            key: &key,
+        };
+        let query = task.query.vector.as_slice();
+        let query_sqnorm = task.query.query_sqnorm;
+        match task.query.metric {
+            DistanceMetric::Ip => {
+                scan_rows(&scan, &mut top, |vector| {
+                    distance::guard(distance::dot_product(query, vector))
+                })?;
+            }
+            DistanceMetric::Cosine => {
+                scan_rows(&scan, &mut top, |vector| {
+                    distance::cosine(query_sqnorm, query, vector)
+                })?;
+            }
+            DistanceMetric::L2 => {
+                scan_rows(&scan, &mut top, |vector| {
+                    distance::guard(-distance::l2_squared(query, vector))
+                })?;
             }
         }
     }
     Ok(top)
+}
+
+/// The per-row inputs of the scoring phase, shared by every metric kernel.
+struct RowScan<'a> {
+    selection: &'a Selection,
+    vector: &'a VectorColumn,
+    expected_dimension: usize,
+    rows_start: u64,
+    file_idx: u32,
+    row_group: u32,
+    morsel_rows: usize,
+    key: &'a str,
+}
+
+/// Score the selected rows with one metric kernel and offer each usable row
+/// to the local Top-K. `score` is a plain closure so the caller's `match`
+/// monomorphizes this loop per metric.
+///
+/// # Errors
+/// A row whose vector is not `expected_dimension` long means the file itself
+/// is inconsistent; the first valid row was already compared with the query,
+/// so anything else here is a corrupt-data failure rather than a bad query.
+fn scan_rows<F>(scan: &RowScan<'_>, top: &mut TopK, score: F) -> Result<(), SearchError>
+where
+    F: Fn(&[f32]) -> Option<f32>,
+{
+    for morsel in scan.selection.0.chunks(scan.morsel_rows) {
+        for &row in morsel {
+            let row = row as usize;
+            if !scan.vector.validity.get(row).copied().unwrap_or(false) {
+                continue;
+            }
+            let vector = scan.vector.slice(row);
+            if vector.len() != scan.expected_dimension {
+                return Err(SearchError::Internal(format!(
+                    "data file `{}` carries a {}-dimensional vector at row {} of row group {}; the query has {} dimensions",
+                    scan.key,
+                    vector.len(),
+                    scan.rows_start + row as u64,
+                    scan.row_group,
+                    scan.expected_dimension
+                )));
+            }
+            let Some(score) = score(vector) else {
+                continue;
+            };
+            top.offer(Candidate {
+                score,
+                file_idx: scan.file_idx,
+                row_group: scan.row_group,
+                row: scan.rows_start + row as u64,
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_dimension(
@@ -287,29 +359,4 @@ fn check_dimension(
         )));
     }
     Ok(())
-}
-
-/// The distinct filter columns of a compiled filter, in appearance order.
-#[must_use]
-pub fn filter_columns_of(filter: Option<&CompiledFilter>) -> Vec<String> {
-    fn collect(filter: &CompiledFilter, columns: &mut Vec<String>) {
-        match filter {
-            CompiledFilter::And(children) | CompiledFilter::Or(children) => {
-                for child in children {
-                    collect(child, columns);
-                }
-            }
-            CompiledFilter::Not(child) => collect(child, columns),
-            CompiledFilter::Comparison { field, .. } | CompiledFilter::InList { field, .. } => {
-                if !columns.contains(field) {
-                    columns.push(field.clone());
-                }
-            }
-        }
-    }
-    let mut columns = Vec::new();
-    if let Some(filter) = filter {
-        collect(filter, &mut columns);
-    }
-    columns
 }

@@ -39,7 +39,7 @@ pub async fn post_search(
     info!(
         mount = %path,
         took_ms = response.took_ms,
-        hits = response.total_hits,
+        hits = response.returned_hits,
         "search request served"
     );
     Ok(Json(SearchResponse::of(response)))
@@ -49,16 +49,16 @@ pub async fn post_search(
 fn search_error(err: SearchServiceError) -> ApiError {
     match err {
         SearchServiceError::Resolve(mount_err) => match mount_err {
-            crate::service::MountError::NotFound
-            | crate::service::MountError::TableNotFound(_) => {
+            crate::service::MountError::NotFound | crate::service::MountError::TableNotFound(_) => {
                 ApiError::NotFound(mount_err.to_string())
             }
-            crate::service::MountError::SourceMissing(_)
-            | crate::service::MountError::Store(_) => ApiError::Unavailable(mount_err.to_string()),
+            crate::service::MountError::SourceMissing(_) | crate::service::MountError::Store(_) => {
+                ApiError::Unavailable(mount_err.to_string())
+            }
             crate::service::MountError::Repo(repo_err) => match repo_err {
-                RepoError::Store(_) => ApiError::Unavailable(
-                    "catalog storage is temporarily unavailable".into(),
-                ),
+                RepoError::Store(_) => {
+                    ApiError::Unavailable("catalog storage is temporarily unavailable".into())
+                }
                 other => other.into(),
             },
             other => {

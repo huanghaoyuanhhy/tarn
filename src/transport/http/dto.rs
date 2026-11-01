@@ -223,11 +223,12 @@ pub struct TableStatsResponse {
 }
 
 /// The search response (MVP design §3.3): native-metric scores, hits ordered
-/// best first.
+/// best first. `returned_hits` is the length of `hits` (at most `top_k`), not
+/// the number of matching rows.
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
     pub took_ms: u64,
-    pub total_hits: usize,
+    pub returned_hits: usize,
     pub hits: Vec<SearchHitResponse>,
 }
 
@@ -245,7 +246,7 @@ impl SearchResponse {
     pub fn of(response: tarn_query::SearchResponse) -> Self {
         Self {
             took_ms: response.took_ms,
-            total_hits: response.total_hits,
+            returned_hits: response.returned_hits,
             hits: response
                 .hits
                 .into_iter()

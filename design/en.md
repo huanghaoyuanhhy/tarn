@@ -308,7 +308,7 @@ Response (`200 OK`):
 ```json
 {
   "took_ms": 18,
-  "total_hits": 10,
+  "returned_hits": 10,
   "hits": [
     {
       "id": "doc_83921",
