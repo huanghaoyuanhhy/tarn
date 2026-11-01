@@ -23,6 +23,6 @@ mod stats;
 pub mod fixtures;
 
 pub use error::ReaderError;
-pub use locator::{PathResolver, METADATA_DIR, VERSION_HINT_FILE};
+pub use locator::{METADATA_DIR, PathResolver, VERSION_HINT_FILE};
 pub use reader::{DataFileEntry, IcebergReader, TableSnapshot};
 pub use stats::FileStatistics;

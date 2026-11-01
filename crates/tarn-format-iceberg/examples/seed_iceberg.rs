@@ -20,10 +20,9 @@ async fn main() {
         .unwrap_or_else(|| "usage: seed_iceberg <dir>".into());
 
     let table = sample_table_at(&format!("file://{root}")).await;
-    let store = ObjectStore::from_source_spec(&SourceSpec::Fs(FsProviderConfig {
-        root: root.clone(),
-    }))
-    .expect("valid fs root");
+    let store =
+        ObjectStore::from_source_spec(&SourceSpec::Fs(FsProviderConfig { root: root.clone() }))
+            .expect("valid fs root");
     table.seed(&store).await;
 
     println!("seeded sample Iceberg table under {root}:");

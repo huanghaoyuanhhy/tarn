@@ -7,7 +7,7 @@ use iceberg::spec::{DataFile, Datum, PrimitiveType, Schema as IcebergSchema, Typ
 use serde::{Deserialize, Serialize};
 use tarn_core::schema::{DataType, Field, Schema};
 
-use crate::error::{Result, ReaderError};
+use crate::error::{ReaderError, Result};
 
 /// Per-file field statistics normalized for pruning: lower/upper bounds keyed
 /// by field name with JSON-encoded scalar values, and null counts. Fields
@@ -153,8 +153,12 @@ mod tests {
             DataType::Float32
         );
         let list = Type::List(iceberg::spec::ListType {
-            element_field: NestedField::list_element(2, Type::Primitive(PrimitiveType::Float), false)
-                .into(),
+            element_field: NestedField::list_element(
+                2,
+                Type::Primitive(PrimitiveType::Float),
+                false,
+            )
+            .into(),
         });
         assert_eq!(
             schema_of(list).fields[0].data_type,
@@ -186,8 +190,9 @@ mod tests {
     #[test]
     fn bounds_outside_the_named_schema_are_dropped() {
         let iceberg_schema = IcebergSchema::builder()
-            .with_fields([NestedField::optional(1, "value", Type::Primitive(PrimitiveType::Long))
-                .into()])
+            .with_fields([
+                NestedField::optional(1, "value", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
             .build()
             .expect("test schema builds");
         let lower = HashMap::from([(1, Datum::long(2)), (99, Datum::long(7))]);
@@ -201,7 +206,14 @@ mod tests {
             .build()
             .expect("data file builds");
         let statistics = normalize_statistics(&data_file, &iceberg_schema);
-        assert_eq!(statistics.lower_bounds.get("value"), Some(&serde_json::json!(2)));
-        assert_eq!(statistics.lower_bounds.len(), 1, "field 99 has no mapped name");
+        assert_eq!(
+            statistics.lower_bounds.get("value"),
+            Some(&serde_json::json!(2))
+        );
+        assert_eq!(
+            statistics.lower_bounds.len(),
+            1,
+            "field 99 has no mapped name"
+        );
     }
 }

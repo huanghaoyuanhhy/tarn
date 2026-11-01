@@ -133,9 +133,7 @@ pub async fn sample_table_at(location_base: &str) -> SampleTable {
             .read()
             .await
             .expect("fixture bytes");
-        let key = uri
-            .strip_prefix(&prefix)
-            .expect("fixture URI");
+        let key = uri.strip_prefix(&prefix).expect("fixture URI");
         objects.push((key.to_owned(), bytes.to_vec()));
     }
 
@@ -148,12 +146,8 @@ pub async fn sample_table_at(location_base: &str) -> SampleTable {
 
 fn fixture_schema() -> SchemaRef {
     let embedding = Type::List(ListType {
-        element_field: NestedField::list_element(
-            4,
-            Type::Primitive(PrimitiveType::Float),
-            false,
-        )
-        .into(),
+        element_field: NestedField::list_element(4, Type::Primitive(PrimitiveType::Float), false)
+            .into(),
     });
     let schema = IcebergSchema::builder()
         .with_fields([

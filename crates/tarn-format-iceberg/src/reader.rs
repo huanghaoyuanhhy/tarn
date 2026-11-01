@@ -5,9 +5,9 @@ use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestList
 use tarn_storage::location::ObjectLocation;
 use tarn_storage::opendal::ObjectStore;
 
-use crate::error::{Result, ReaderError};
-use crate::locator::{PathResolver, METADATA_DIR, VERSION_HINT_FILE};
-use crate::stats::{normalize_schema, normalize_statistics, FileStatistics};
+use crate::error::{ReaderError, Result};
+use crate::locator::{METADATA_DIR, PathResolver, VERSION_HINT_FILE};
+use crate::stats::{FileStatistics, normalize_schema, normalize_statistics};
 
 /// One data file of the current snapshot, ready for the query layer: the
 /// bucket-relative object key plus the manifest statistics pruning needs.
@@ -32,10 +32,7 @@ impl TableSnapshot {
     /// Sum of `record_count` over the snapshot's data files.
     #[must_use]
     pub fn total_records(&self) -> u64 {
-        self.data_files
-            .iter()
-            .map(|file| file.record_count)
-            .sum()
+        self.data_files.iter().map(|file| file.record_count).sum()
     }
 
     /// Number of data files in the snapshot.
@@ -84,7 +81,9 @@ impl IcebergReader {
             });
         };
 
-        let files = self.collect_data_files(&metadata, snapshot.sequence_number()).await?;
+        let files = self
+            .collect_data_files(&metadata, snapshot.sequence_number())
+            .await?;
         Ok(TableSnapshot {
             snapshot_id: Some(snapshot.snapshot_id()),
             schema,
@@ -191,15 +190,18 @@ impl IcebergReader {
                 .read(manifest_key.as_str())
                 .await?
                 .ok_or_else(|| ReaderError::ObjectNotFound(manifest_key.as_str().to_owned()))?;
-            let manifest =
-                Manifest::parse_avro(&stored.bytes).map_err(|err| ReaderError::from_iceberg(&err))?;
+            let manifest = Manifest::parse_avro(&stored.bytes)
+                .map_err(|err| ReaderError::from_iceberg(&err))?;
             for entry in manifest.entries() {
                 if !entry.is_alive() || entry.data_file().content_type() != DataContentType::Data {
                     continue;
                 }
                 // Entries with a sequence number beyond this snapshot's are
                 // not visible to it (only possible in rewritten manifests).
-                if entry.sequence_number().is_some_and(|seq| seq > snapshot_sequence) {
+                if entry
+                    .sequence_number()
+                    .is_some_and(|seq| seq > snapshot_sequence)
+                {
                     continue;
                 }
                 let data_file = entry.data_file();
@@ -229,7 +231,9 @@ fn corrupt_reference(kind: &str, err: ReaderError) -> ReaderError {
 /// Parse the leading version out of a metadata document file name:
 /// `v3.metadata.json` or `v3-0e41fd35-….metadata.json`.
 fn parse_metadata_version(file_name: &str) -> Option<u64> {
-    let stem = file_name.strip_prefix('v')?.strip_suffix(".metadata.json")?;
+    let stem = file_name
+        .strip_prefix('v')?
+        .strip_suffix(".metadata.json")?;
     let digits = stem.split('-').next()?;
     if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;

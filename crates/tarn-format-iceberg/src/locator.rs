@@ -2,9 +2,9 @@
 //! current metadata document for a table root.
 
 use tarn_core::source::SourceSpec;
-use tarn_storage::location::{normalize_base_path, InvalidObjectPath, ObjectLocation};
+use tarn_storage::location::{InvalidObjectPath, ObjectLocation, normalize_base_path};
 
-use crate::error::{Result, ReaderError};
+use crate::error::{ReaderError, Result};
 
 /// Directory holding table metadata documents, relative to the table root.
 pub const METADATA_DIR: &str = "metadata";
@@ -245,10 +245,15 @@ mod tests {
     #[test]
     fn table_keys_are_validated_object_locations() {
         assert_eq!(
-            PathResolver::table_key("db/table", "metadata").unwrap().as_str(),
+            PathResolver::table_key("db/table", "metadata")
+                .unwrap()
+                .as_str(),
             "db/table/metadata"
         );
-        assert_eq!(PathResolver::table_key("", "metadata").unwrap().as_str(), "metadata");
+        assert_eq!(
+            PathResolver::table_key("", "metadata").unwrap().as_str(),
+            "metadata"
+        );
         assert!(matches!(
             PathResolver::table_key("/absolute", "metadata"),
             Err(ReaderError::Corrupt(_))
