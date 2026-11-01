@@ -6,7 +6,7 @@ Tarn 是一个面向 Lakehouse 的搜索引擎，目标是在 S3 等对象存储
 
 项目采用类似 Linux VFS 的三层解耦设计，将物理存储、逻辑挂载和查询执行分离：查询面向逻辑路径发起，无需感知底层对象存储的位置和凭证。
 
-> **项目状态**：项目处于早期开发阶段。Source 控制面已端到端可用：Source 通过原子提交、乐观并发控制的协议注册进对象存储 Catalog，HTTP 服务已提供下述 Source API。Mount、检索流程及其端点仍处于设计阶段。
+> **项目状态**：项目处于早期开发阶段。Source 与 Mount 控制面已端到端可用：Source 和 Mount 通过原子提交、乐观并发控制的协议注册进对象存储 Catalog，HTTP 服务已提供下述 Source 与 Mount API。检索流程仍处于设计阶段，且 Mount 响应当前只返回已发布的映射信息——快照、schema 与统计字段将随表格式读取器一同提供。
 
 ## 核心设计原则
 
@@ -72,7 +72,7 @@ cargo run
 cargo test --workspace
 ```
 
-服务启动后会加载配置、在配置的对象存储中初始化 catalog，并默认在 `127.0.0.1:8080` 提供 Source API（监听地址见下方 `[server]` 段）。`provider = "ram"` 将全部元数据保存在进程内存中，无需任何存储即可体验 API。
+服务启动后会加载配置、在配置的对象存储中初始化 catalog，并默认在 `127.0.0.1:8080` 提供 Source 与 Mount API（监听地址见下方 `[server]` 段）。`provider = "ram"` 将全部元数据保存在进程内存中，无需任何存储即可体验 API。
 
 ## 配置
 
@@ -122,16 +122,18 @@ Catalog 提交协议（不可变版本对象 + `current.json` 条件切换）见
 
 ## API
 
-所有端点采用 `/v1/{action}/{*path}` 前缀路由。下表中的 Source 端点已实现，Mount 与 Search 端点仍在设计阶段：
+所有端点采用 `/v1/{action}/{*path}` 前缀路由。下表中的 Source 与 Mount 端点已实现，Search 端点仍在设计阶段。Mount 响应当前只返回已发布的映射信息；快照、schema 与统计字段将随表格式读取器一同提供。
 
 | 方法 | 路径 | 用途 | 状态 |
 | --- | --- | --- | --- |
 | `PUT` | `/v1/sources/{source_name}` | 注册或更新物理存储 Source | 已实现 |
 | `GET` | `/v1/sources/{source_name}` | 检查 Source 连通性 | 已实现 |
+| `GET` | `/v1/sources` | 列出已注册的 Source | 已实现 |
 | `DELETE` | `/v1/sources/{source_name}` | 删除 Source 并释放连接资源 | 已实现 |
-| `PUT` | `/v1/mounts/{*path}` | 创建或更新逻辑挂载 | 规划中 |
-| `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据、快照和 schema | 规划中 |
-| `DELETE` | `/v1/mounts/{*path}` | 卸载路径并清除元数据缓存 | 规划中 |
+| `PUT` | `/v1/mounts/{*path}` | 创建或更新逻辑挂载 | 已实现 |
+| `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据 | 已实现 |
+| `GET` | `/v1/mounts` | 列出全部挂载 | 已实现 |
+| `DELETE` | `/v1/mounts/{*path}` | 卸载路径并清除元数据缓存 | 已实现 |
 | `POST` | `/v1/search/{*path}` | 执行向量检索和标量过滤 | 规划中 |
 
 ### 1. 注册 Source
@@ -165,7 +167,7 @@ curl -X PUT http://localhost:8080/v1/sources/s3-prod \
 
 `GET` 会对配置的后端做连通性探测（对其根前缀执行一次 list），可达时返回 `200 OK` 与相同结构，探测失败返回 `503 Service Unavailable`。`DELETE` 返回 `204 No Content`，记录以墓碑形式提交；同名重建会进入新的 generation，旧 incarnation 的写入者无法复活旧实体。错误响应为 `{"error": "<code>", "message": "..."}`，code 取值 `invalid_input`、`not_found`、`conflict`、`unavailable` 和 `internal`。
 
-### 2. 挂载数据表（规划中）
+### 2. 挂载 Source 子路径
 
 ```bash
 curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
@@ -184,7 +186,24 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   }'
 ```
 
-`format` 规划支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`；距离度量支持 `cosine`、`l2` 和 `ip`。
+`source` 必须是已注册的 Source；挂载未注册的 Source 会返回 `404 Not Found`。路径首次挂载返回 `201 Created`，更新返回 `200 OK`：
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "s3-prod",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "status": "ready",
+  "vector_schema": { "column": "embedding", "metric": "cosine" },
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "created_at": 1793404800
+}
+```
+
+`subpath` 可省略，默认为 Source 根路径；必须是相对路径，且不含空段、`.` 或 `..`。`format` 支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`（默认）；距离度量支持 `cosine`（默认）、`l2` 和 `ip`。`metadata_ttl_seconds` 为 `-1` 表示元数据固定缓存、不过期。逻辑路径必须规范：不含空段、`.` 或 `..`，也不允许尾部斜杠。
+
+`GET /v1/mounts/{*path}` 返回相同内容；`DELETE` 返回 `204 No Content` 并对挂载写入墓碑。重新挂载已删除的路径会开启新的 generation；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
 
 ### 3. 执行检索（规划中）
 
@@ -213,7 +232,7 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 ├── Cargo.toml             # Workspace 与可执行程序配置
 ├── crates/
 │   ├── tarn-core/         # 领域类型：Source、Mount、查询与 schema
-│   ├── tarn-catalog/      # 对象布局、提交状态机、Source 仓库
+│   ├── tarn-catalog/      # 对象布局、提交状态机、Source/Mount 仓库
 │   └── tarn-storage/      # 对象位置 + 带条件写语义的 OpenDAL 存储
 ├── design/
 │   ├── en.md / ch.md      # 产品与 API 设计

@@ -16,9 +16,9 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 - `tarn-storage` 校验并解析 bucket 内的对象位置，并负责物理对象访问。
 - 保留现有启动行为，包括 Clap、Tokio、tracing、配置测试和 `tarn.toml` 配置契约。
 
-**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上遵循 catalog 提交协议的 Source 仓库（`tarn-catalog/repository.rs`），以及暴露 Source API 的 axum HTTP 服务（`src/transport/http/`）。
+**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上遵循 catalog 提交协议的 Source 与 Mount 仓库（`tarn-catalog/repository.rs` 与 `tarn-catalog/repository/mount.rs`），以及暴露 Source 与 Mount API 的 axum HTTP 服务（`src/transport/http/`）。
 
-**尚未实现：** Mount 仓库、命名空间路由、表格式读取和检索执行。下文的位置是扩展点，不代表现有能力。
+**尚未实现：** 命名空间路由、表格式读取和检索执行。下文的位置是扩展点，不代表现有能力。
 
 ## 2. 当前目录结构
 
@@ -39,7 +39,7 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 │   │       ├── lib.rs
 │   │       ├── layout.rs      # 分 generation 的不可变版本与 current key
 │   │       ├── model.rs       # current 信封、删除/重建状态机
-│   │       └── repository.rs  # Source 读取与协议化提交
+│   │       └── repository.rs  # 通用提交协议，Source 与 Mount 仓库
 │   └── tarn-storage/
 │       └── src/
 │           ├── lib.rs
@@ -89,7 +89,7 @@ _tarn/v1/mounts/<encoded-path>/generations/<generation>/versions/<version>.json
 
 Source 名或 Mount 路径经百分号编码后只占一个 key 段。例如 `/finance/reports` 转为 `%2Ffinance%2Freports`。current 记录 active 或 tombstone 状态、generation、版本对象位置和 operation ID；同名重建使用新 generation，不覆盖旧版本对象。
 
-已实现 `layout.rs` 的对象 key 契约、`model.rs` 的纯提交状态转换，以及 `repository.rs` 的 Source 读取与协议化提交（Mount 操作随 Mount 落地），提交经由 `tarn-storage` 提供的对象存储完成；catalog crate 自身不携带任何存储 SDK 依赖。
+已实现 `layout.rs` 的对象 key 契约、`model.rs` 的纯提交状态转换、`repository.rs` 的通用实体提交协议与 Source 仓库，以及 `repository/mount.rs` 中构建于同一协议之上的 Mount 仓库；提交经由 `tarn-storage` 提供的对象存储完成，catalog crate 自身不携带任何存储 SDK 依赖。
 
 `v1` 表示 key 命名空间版本，每种记录也带显式 schema 版本。创建与更新必须先写不可变版本，再通过 current ETag 条件切换发布。状态机本身不提供跨节点互斥，普通覆盖写不等于 CAS。MVP 只保证单实体提交，不承诺跨 Source/Mount 事务。
 

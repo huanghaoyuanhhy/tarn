@@ -36,9 +36,11 @@ All endpoints use prefix routing (`/v1/{action}/{*path}`) to eliminate path ambi
 | --- | --- | --- |
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source |
 | `GET` | `/v1/sources/{source_name}` | Inspect storage Source connectivity |
+| `GET` | `/v1/sources` | List registered Sources |
 | `DELETE` | `/v1/sources/{source_name}` | Remove a storage Source and release its connection pools |
 | `PUT` | `/v1/mounts/{*path}` | Mount a Source subpath to a logical namespace |
 | `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema |
+| `GET` | `/v1/mounts` | List all mounts |
 | `DELETE` | `/v1/mounts/{*path}` | Unmount and evict the metadata cache |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering |
 
@@ -94,6 +96,27 @@ GET /v1/sources/{source_name}
 ```
 
 Inspect storage Source connectivity.
+
+#### List Sources
+
+```http
+GET /v1/sources
+```
+
+Returns `200 OK` with a JSON array of every registered Source, ordered by name:
+
+```json
+[
+  {
+    "source_name": "corp-lakehouse",
+    "provider": "s3",
+    "status": "ready",
+    "created_at": 1793404800
+  }
+]
+```
+
+Listing is metadata-only: unlike the single-Source GET, it does not probe backends for connectivity. Deleted (tombstoned) Sources do not appear.
 
 #### Delete a Source
 
@@ -180,6 +203,31 @@ GET /v1/mounts/{*path}
 ```
 
 Returns `200 OK` with the schema and status payload shown above.
+
+#### List Mounts
+
+```http
+GET /v1/mounts
+```
+
+Returns `200 OK` with a JSON array of every active mount, ordered by logical path. Each element is the payload of the single-mount GET (currently the published mapping; snapshot, schema and stats fields arrive with the table-format readers):
+
+```json
+[
+  {
+    "path": "/finance/reports",
+    "source": "corp-lakehouse",
+    "subpath": "finance/quarterly_reports",
+    "format": "iceberg",
+    "status": "ready",
+    "vector_schema": { "column": "embedding", "metric": "cosine" },
+    "cache_policy": { "metadata_ttl_seconds": 300 },
+    "created_at": 1793404800
+  }
+]
+```
+
+Unmounted (tombstoned) paths do not appear.
 
 #### Delete a Mount
 

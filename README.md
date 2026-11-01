@@ -6,7 +6,7 @@ Tarn is a search engine for the Lakehouse. It aims to provide a unified logical 
 
 Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates physical storage, logical mounts, and query execution. Queries target logical paths without exposing the location or credentials of the underlying object storage.
 
-> **Project status**: Tarn is in early development. The Source control plane is working end to end: Sources are registered in an object-storage catalog through an atomic, optimistic-concurrency commit protocol, and the HTTP service exposes the Source API below. Mounts, the search pipeline, and the endpoints described for them are still design-stage.
+> **Project status**: Tarn is in early development. The Source and Mount control planes are working end to end: Sources and Mounts are registered in an object-storage catalog through an atomic, optimistic-concurrency commit protocol, and the HTTP service exposes the Source and Mount APIs below. The search pipeline is still design-stage, and Mount responses currently carry the published mapping only—snapshot, schema, and stats fields arrive with the table-format readers.
 
 ## Core Design Principles
 
@@ -72,7 +72,7 @@ cargo run
 cargo test --workspace
 ```
 
-The server loads the startup configuration, initializes the catalog in the configured object storage, and serves the Source API on `127.0.0.1:8080` by default (see the `[server]` section below). `provider = "ram"` keeps all metadata in process memory, which is handy for trying the API without any storage setup.
+The server loads the startup configuration, initializes the catalog in the configured object storage, and serves the Source and Mount APIs on `127.0.0.1:8080` by default (see the `[server]` section below). `provider = "ram"` keeps all metadata in process memory, which is handy for trying the API without any storage setup.
 
 ## Configuration
 
@@ -123,16 +123,18 @@ The catalog commit protocol (immutable version objects plus conditional `current
 
 ## API
 
-All endpoints use `/v1/{action}/{*path}` prefix routing. The Source endpoints below are implemented; the Mount and Search endpoints are still design-stage.
+All endpoints use `/v1/{action}/{*path}` prefix routing. The Source and Mount endpoints below are implemented; the Search endpoints are still design-stage. Mount responses currently carry the published mapping only; snapshot, schema, and stats fields arrive with the table-format readers.
 
 | Method | Path | Purpose | Status |
 | --- | --- | --- | --- |
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source | Implemented |
 | `GET` | `/v1/sources/{source_name}` | Check Source connectivity | Implemented |
+| `GET` | `/v1/sources` | List registered Sources | Implemented |
 | `DELETE` | `/v1/sources/{source_name}` | Delete a Source and release its connection resources | Implemented |
-| `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Planned |
-| `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema | Planned |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path and evict its metadata cache | Planned |
+| `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Implemented |
+| `GET` | `/v1/mounts/{*path}` | Get Mount metadata | Implemented |
+| `GET` | `/v1/mounts` | List all mounts | Implemented |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path and evict its metadata cache | Implemented |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering | Planned |
 
 ### 1. Register a Source
@@ -166,7 +168,7 @@ The first registration answers `201 Created`, updates answer `200 OK`, and respo
 
 `GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. `DELETE` answers `204 No Content` and tombstones the record; re-registering the same name later starts a new generation, so stale writers of the old incarnation can never revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
 
-### 2. Mount a Table (planned)
+### 2. Mount a Source subpath
 
 ```bash
 curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
@@ -185,7 +187,24 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   }'
 ```
 
-The planned `format` values are `iceberg`, `parquet`, `milvus_backup`, and `auto`. Supported distance metrics are `cosine`, `l2`, and `ip`.
+`source` must be a registered Source; mounting an unregistered one answers `404 Not Found`. The first mount of a path answers `201 Created`, updates answer `200 OK`:
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "s3-prod",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "status": "ready",
+  "vector_schema": { "column": "embedding", "metric": "cosine" },
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "created_at": 1793404800
+}
+```
+
+`subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
+
+`GET /v1/mounts/{*path}` returns the same body; `DELETE` answers `204 No Content` and tombstones the mount. Re-mounting a deleted path starts a new generation, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
 
 ### 3. Execute a Search (planned)
 
@@ -214,7 +233,7 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 ├── Cargo.toml             # Workspace and executable configuration
 ├── crates/
 │   ├── tarn-core/         # Domain types: Source, Mount, query and schema
-│   ├── tarn-catalog/      # Object layout, commit state machine, Source repository
+│   ├── tarn-catalog/      # Object layout, commit state machine, Source/Mount repositories
 │   └── tarn-storage/      # Object locations + OpenDAL store (conditional writes)
 ├── design/
 │   ├── en.md / ch.md      # Product and API design

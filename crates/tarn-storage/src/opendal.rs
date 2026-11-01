@@ -14,8 +14,9 @@
 //!   cooperating processes on one host but not across hosts or NFS.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use opendal::options::{ReadOptions, WriteOptions};
+use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
 use opendal::{Error, ErrorKind, Operator};
 use sha2::{Digest, Sha256};
@@ -124,7 +125,16 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
 }
 
 /// Object storage for catalog metadata with commit-protocol semantics.
-pub enum ObjectStore {
+///
+/// Cheaply cloneable: clones share one backend and one write guard, so a
+/// single backend can back several repositories (Source, Mount) while their
+/// guarded writers stay serialized with each other.
+#[derive(Clone)]
+pub struct ObjectStore {
+    inner: Arc<StoreInner>,
+}
+
+enum StoreInner {
     Native(Operator),
     Guarded(GuardedStore),
 }
@@ -176,24 +186,27 @@ impl ObjectStore {
     /// # Errors
     /// Returns the `OpenDAL` builder error for structurally invalid config.
     pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, Error> {
-        match spec {
-            SourceSpec::S3(_) => Ok(Self::Native(build_operator(spec)?)),
+        let inner = match spec {
+            SourceSpec::S3(_) => StoreInner::Native(build_operator(spec)?),
             SourceSpec::Fs(config) => {
                 let operator = build_operator(spec)?;
                 let lock_path = PathBuf::from(&config.root).join(WRITER_LOCK_KEY);
-                Ok(Self::Guarded(GuardedStore {
+                StoreInner::Guarded(GuardedStore {
                     operator,
                     guard: WriteGuard::Fs(lock_path),
-                }))
+                })
             }
             SourceSpec::Ram => {
                 let operator = build_operator(spec)?;
-                Ok(Self::Guarded(GuardedStore {
+                StoreInner::Guarded(GuardedStore {
                     operator,
                     guard: WriteGuard::Ram(Mutex::new(())),
-                }))
+                })
             }
-        }
+        };
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
     }
 
     /// Read an object with a token that is guaranteed to match `bytes`.
@@ -201,8 +214,8 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
     pub async fn read(&self, key: &str) -> Result<Option<StoredObject>, StoreError> {
-        match self {
-            Self::Native(operator) => {
+        match &*self.inner {
+            StoreInner::Native(operator) => {
                 // The token must belong to the exact bytes we return, or a
                 // later `If-Match` could publish a version built from stale
                 // state. Pin the read to the stat'ed ETag and retry when a
@@ -239,7 +252,7 @@ impl ObjectStore {
                     "object kept changing while reading; giving up after retries",
                 )))
             }
-            Self::Guarded(GuardedStore { operator, guard }) => {
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.shared().await?;
                 let bytes = match operator.read(key).await {
                     Ok(buffer) => buffer.to_vec(),
@@ -260,16 +273,36 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures.
     pub async fn write(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        match self {
-            Self::Native(operator) => {
+        match &*self.inner {
+            StoreInner::Native(operator) => {
                 operator.write(key, bytes.to_vec()).await?;
             }
-            Self::Guarded(GuardedStore { operator, guard }) => {
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.exclusive().await?;
                 operator.write(key, bytes.to_vec()).await?;
             }
         }
         Ok(())
+    }
+
+    /// List every object key under `prefix`, recursively. Used by catalog
+    /// enumeration; normal entity reads never list.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures; an absent prefix is `Ok(vec![])`.
+    pub async fn list(&self, prefix: &str) -> Result<Vec<String>, StoreError> {
+        let options = ListOptions {
+            recursive: true,
+            ..ListOptions::default()
+        };
+        let entries = match &*self.inner {
+            StoreInner::Native(operator) => operator.list_options(prefix, options).await?,
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.shared().await?;
+                operator.list_options(prefix, options).await?
+            }
+        };
+        Ok(entries.iter().map(|entry| entry.path().to_owned()).collect())
     }
 
     /// Create `key` atomically only if it does not exist yet
@@ -278,15 +311,15 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError::ConditionNotMatch` when the object already exists.
     pub async fn create_new(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        match self {
-            Self::Native(operator) => {
+        match &*self.inner {
+            StoreInner::Native(operator) => {
                 let options = WriteOptions {
                     if_not_exists: true,
                     ..WriteOptions::default()
                 };
                 operator.write_options(key, bytes.to_vec(), options).await?;
             }
-            Self::Guarded(GuardedStore { operator, guard }) => {
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.exclusive().await?;
                 if operator.stat(key).await.is_ok() {
                     return Err(StoreError::ConditionNotMatch);
@@ -309,15 +342,15 @@ impl ObjectStore {
         token: &StoreToken,
         bytes: &[u8],
     ) -> Result<(), StoreError> {
-        match self {
-            Self::Native(operator) => {
+        match &*self.inner {
+            StoreInner::Native(operator) => {
                 let options = WriteOptions {
                     if_match: Some(token.as_str().to_owned()),
                     ..WriteOptions::default()
                 };
                 operator.write_options(key, bytes.to_vec(), options).await?;
             }
-            Self::Guarded(GuardedStore { operator, guard }) => {
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.exclusive().await?;
                 let current = match operator.read(key).await {
                     Ok(buffer) => buffer.to_vec(),

@@ -36,9 +36,11 @@ Tarn 采用三层解耦模型，设计灵感来自 Linux VFS 和 Kubernetes 存�
 | --- | --- | --- |
 | `PUT` | `/v1/sources/{source_name}` | 注册或更新物理存储 Source |
 | `GET` | `/v1/sources/{source_name}` | 检查存储 Source 的连通性 |
+| `GET` | `/v1/sources` | 列出已注册的 Source |
 | `DELETE` | `/v1/sources/{source_name}` | 删除存储 Source 并释放连接池 |
 | `PUT` | `/v1/mounts/{*path}` | 将 Source 的 subpath 挂载到逻辑命名空间 |
 | `GET` | `/v1/mounts/{*path}` | 获取 Mount 元数据、snapshot 和 schema |
+| `GET` | `/v1/mounts` | 列出全部挂载 |
 | `DELETE` | `/v1/mounts/{*path}` | 卸载并清除元数据缓存 |
 | `POST` | `/v1/search/{*path}` | 执行向量检索和标量过滤 |
 
@@ -94,6 +96,27 @@ GET /v1/sources/{source_name}
 ```
 
 检查存储 Source 的连通性。
+
+#### 列出 Source
+
+```http
+GET /v1/sources
+```
+
+响应为 `200 OK`，返回全部已注册 Source 的 JSON 数组，按名称排序：
+
+```json
+[
+  {
+    "source_name": "corp-lakehouse",
+    "provider": "s3",
+    "status": "ready",
+    "created_at": 1793404800
+  }
+]
+```
+
+列表接口只读元数据：与单个 Source 的 GET 不同，它不会探测后端连通性。已删除（tombstone）的 Source 不会出现。
 
 #### 删除 Source
 
@@ -180,6 +203,31 @@ GET /v1/mounts/{*path}
 ```
 
 响应为 `200 OK`，包含上述 schema 和状态信息。
+
+#### 列出 Mount
+
+```http
+GET /v1/mounts
+```
+
+响应为 `200 OK`，返回全部活跃挂载的 JSON 数组，按逻辑路径排序。每个元素与单个 Mount 的 GET 载荷相同（当前只含已发布的映射信息；快照、schema 与统计字段将随表格式读取器一同提供）：
+
+```json
+[
+  {
+    "path": "/finance/reports",
+    "source": "corp-lakehouse",
+    "subpath": "finance/quarterly_reports",
+    "format": "iceberg",
+    "status": "ready",
+    "vector_schema": { "column": "embedding", "metric": "cosine" },
+    "cache_policy": { "metadata_ttl_seconds": 300 },
+    "created_at": 1793404800
+  }
+]
+```
+
+已卸载（tombstone）的路径不会出现。
 
 #### 删除 Mount
 

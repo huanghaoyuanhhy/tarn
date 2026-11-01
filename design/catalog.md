@@ -14,7 +14,7 @@ The MVP targets:
 - **Optimistic concurrency**: a writer using stale state cannot overwrite a newer committed state.
 - **Delete/recreate isolation**: a new incarnation has a new generation, so an old writer cannot revive the deleted entity.
 - **Recoverable commit outcomes**: an operation ID allows a timeout recovery path to determine whether publication succeeded.
-- **Reads without directory listing**: current points to the exact immutable version object.
+- **Reads without directory listing**: normal reads resolve current to the exact immutable version object; the one listing-based read is explicit entity enumeration (§6).
 
 The MVP **does not provide multi-entity transactions across Sources, across Mounts, or between Sources and Mounts**. A global lock or global current must not be used to imply otherwise.
 
@@ -137,6 +137,16 @@ To read a Source/Mount:
 5. Validate the version record's identity and integrity before constructing the domain object.
 
 A reader observes one committed view. A concurrent commit may publish a newer current while the reader still uses its complete immutable old version. Current and its version object are not a cross-object transaction, so GC must respect active-reader retention or reference protection.
+
+### Listing
+
+`GET /v1/sources` and `GET /v1/mounts` enumerate entities; this is the only read path allowed to list:
+
+1. List the `sources/` or `mounts/` prefix recursively for `current.json` objects; version objects and foreign keys are ignored.
+2. Re-read each found pointer and validate it exactly like a single-entity read.
+3. Skip tombstoned entities: deleted entities do not appear.
+
+Listing is eventually consistent per entity: each listed entity reflects one committed state at some point during the call, and entities committed or deleted concurrently may appear or disappear relative to each other. There is no cross-entity snapshot.
 
 ## 7. Create, update and delete
 

@@ -1,5 +1,5 @@
 //! `Source` API handlers (`design/ch.md` §3.1): register or update, check
-//! connectivity, delete.
+//! connectivity, delete, list.
 
 use std::sync::Arc;
 
@@ -52,6 +52,18 @@ pub async fn put_source(
         StatusCode::OK
     };
     Ok((status, Json(SourceResponse::of(&outcome.entity))).into_response())
+}
+
+/// `GET /v1/sources` — list all registered Sources, ordered by name. Metadata
+/// only: unlike the single-Source GET, no backend connectivity probe runs.
+///
+/// # Errors
+/// Returns `ApiError` for catalog storage failures.
+pub async fn list_sources(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<Vec<SourceResponse>>, ApiError> {
+    let entities = state.catalog.list().await?;
+    Ok(Json(entities.iter().map(SourceResponse::of).collect()))
 }
 
 /// `GET /v1/sources/{source_name}` — return metadata after probing the

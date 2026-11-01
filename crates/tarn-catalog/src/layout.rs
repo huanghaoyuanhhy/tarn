@@ -29,6 +29,22 @@ impl EntityLayout {
         }
     }
 
+    /// Rebuild the layout of an entity enumerated under `entity_prefix` from
+    /// its `current.json` object key. Version objects and foreign keys do not
+    /// publish an entity and return `None`.
+    #[must_use]
+    pub fn from_current_key(entity_prefix: &str, key: &str) -> Option<Self> {
+        let component = key
+            .strip_prefix(entity_prefix)?
+            .strip_suffix("/current.json")?;
+        if component.is_empty() || component.contains('/') {
+            return None;
+        }
+        Some(Self {
+            prefix: format!("{entity_prefix}{component}"),
+        })
+    }
+
     #[must_use]
     pub fn current_key(&self) -> String {
         format!("{}/current.json", self.prefix)
@@ -126,6 +142,38 @@ mod tests {
         assert_ne!(
             layout.version_key(GENERATION, EntityVersion::INITIAL),
             layout.version_key(generation2, EntityVersion::INITIAL)
+        );
+    }
+
+    #[test]
+    fn current_keys_rebuild_layouts_and_reject_foreign_objects() {
+        let source = EntityLayout::source(&SourceName::new("s3-prod").unwrap());
+        let mount = EntityLayout::mount(&MountPath::new("/finance/reports").unwrap());
+
+        assert_eq!(
+            EntityLayout::from_current_key(SOURCES_PREFIX, &source.current_key()),
+            Some(source.clone())
+        );
+        assert_eq!(
+            EntityLayout::from_current_key(MOUNTS_PREFIX, &mount.current_key()),
+            Some(mount)
+        );
+        // Version objects, the catalog descriptor and foreign prefixes are
+        // not published entity state.
+        assert_eq!(
+            EntityLayout::from_current_key(
+                SOURCES_PREFIX,
+                "_tarn/v1/sources/s3-prod/generations/00000000000000000001/versions/00000000000000000001.json"
+            ),
+            None
+        );
+        assert_eq!(
+            EntityLayout::from_current_key(SOURCES_PREFIX, CATALOG_DESCRIPTOR_KEY),
+            None
+        );
+        assert_eq!(
+            EntityLayout::from_current_key(MOUNTS_PREFIX, &source.current_key()),
+            None
         );
     }
 

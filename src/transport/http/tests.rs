@@ -11,14 +11,15 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use super::{AppState, router};
-use tarn_catalog::repository::SourceRepository;
+use tarn_catalog::repository::{MountRepository, SourceRepository};
 use tarn_core::source::SourceSpec;
 use tarn_storage::opendal::ObjectStore;
 
 fn app() -> axum::Router {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     let state = Arc::new(AppState {
-        catalog: SourceRepository::new(store),
+        catalog: SourceRepository::new(store.clone()),
+        mounts: MountRepository::new(store),
     });
     router(state)
 }
@@ -183,4 +184,234 @@ async fn get_connectivity_probe_reports_unreachable_backends() {
     let (status, body) = send(&app, "GET", "/v1/sources/dead-endpoint", None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["error"], "unavailable");
+}
+
+/// Mount request bodies follow design/ch.md §3.2.
+fn mount_body(source: &str) -> Value {
+    json!({
+        "source": source,
+        "subpath": "finance/quarterly_reports",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    })
+}
+
+#[tokio::test]
+async fn list_endpoints_return_active_entities_in_order() {
+    let app = app();
+
+    // Empty catalog: an empty JSON array, not 404.
+    let (status, body) = send(&app, "GET", "/v1/sources", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
+    let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
+
+    for name in ["s3-prod", "another"] {
+        let (status, _) = send(&app, "PUT", &format!("/v1/sources/{name}"), Some(ram_body())).await;
+        assert_eq!(status, StatusCode::CREATED, "{name}");
+    }
+    for path in ["finance/reports", "finance", "algo/recall"] {
+        let (status, _) = send(
+            &app,
+            "PUT",
+            &format!("/v1/mounts/{path}"),
+            Some(mount_body("s3-prod")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{path}");
+    }
+
+    let (status, body) = send(&app, "GET", "/v1/sources", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.as_array().unwrap().iter().map(|s| s["source_name"].clone()).collect::<Vec<_>>(),
+        ["another", "s3-prod"]
+    );
+    assert!(body[0].get("provider_config").is_none());
+
+    let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.as_array().unwrap().iter().map(|m| m["path"].clone()).collect::<Vec<_>>(),
+        ["/algo/recall", "/finance", "/finance/reports"]
+    );
+
+    // Deleted entities disappear from the listings.
+    let (status, _) = send(&app, "DELETE", "/v1/sources/s3-prod", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(&app, "DELETE", "/v1/mounts/finance", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, body) = send(&app, "GET", "/v1/sources", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body.as_array().unwrap().iter().map(|m| m["path"].clone()).collect::<Vec<_>>(),
+        ["/algo/recall", "/finance/reports"]
+    );
+}
+
+#[tokio::test]
+async fn mount_crud_round_trip_over_http() {
+    let app = app();
+
+    // The referenced Source must be registered before mounting.
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/finance/reports",
+        Some(mount_body("missing")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "not_found");
+
+    let (status, _) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/finance/reports",
+        Some(mount_body("s3-prod")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["path"], "/finance/reports");
+    assert_eq!(body["source"], "s3-prod");
+    assert_eq!(body["subpath"], "finance/quarterly_reports");
+    assert_eq!(body["format"], "iceberg");
+    assert_eq!(body["status"], "ready");
+    assert_eq!(body["vector_schema"]["column"], "embedding");
+    assert_eq!(body["vector_schema"]["metric"], "cosine");
+    assert_eq!(body["cache_policy"]["metadata_ttl_seconds"], 300);
+
+    let (status, body) = send(&app, "GET", "/v1/mounts/finance/reports", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], "/finance/reports");
+    assert_eq!(body["source"], "s3-prod");
+
+    // Updating publishes the next version with 200.
+    let update = json!({
+        "source": "s3-prod",
+        "subpath": "finance/other",
+        "vector_schema": { "column": "embedding", "metric": "l2" },
+        "cache_policy": { "metadata_ttl_seconds": -1 }
+    });
+    let (status, body) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(update)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["subpath"], "finance/other");
+    assert_eq!(body["vector_schema"]["metric"], "l2");
+    assert_eq!(body["cache_policy"]["metadata_ttl_seconds"], -1);
+
+    let (status, _) = send(&app, "DELETE", "/v1/mounts/finance/reports", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(&app, "GET", "/v1/mounts/finance/reports", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(&app, "DELETE", "/v1/mounts/finance/reports", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Re-mounting a deleted path recreates it with 201.
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/finance/reports",
+        Some(mount_body("s3-prod")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn mount_paths_route_and_round_trip() {
+    let app = app();
+    let (status, _) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Deep paths and percent-encoded segments resolve to canonical paths.
+    let (status, body) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/finance/reports/2025/%E8%B4%A2%E5%8A%A1",
+        Some(mount_body("s3-prod")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["path"], "/finance/reports/2025/财务");
+
+    let (status, body) = send(
+        &app,
+        "GET",
+        "/v1/mounts/finance/reports/2025/%E8%B4%A2%E5%8A%A1",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["path"], "/finance/reports/2025/财务");
+
+    // Prefixes do not implicitly mount: the parent path stays unmapped.
+    let (status, _) = send(&app, "GET", "/v1/mounts/finance", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn invalid_mount_requests_map_to_400() {
+    let app = app();
+    let (status, _) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Non-canonical logical paths are rejected before any catalog access.
+    for path in [
+        "/v1/mounts/finance/",
+        "/v1/mounts/finance//reports",
+        "/v1/mounts/finance/../secrets",
+        "/v1/mounts/.",
+    ] {
+        let (status, body) = send(&app, "PUT", path, Some(mount_body("s3-prod"))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert_eq!(body["error"], "invalid_input");
+    }
+
+    for body in [
+        // Unknown fields are rejected.
+        json!({
+            "source": "s3-prod", "subpath": "x",
+            "vector_schema": { "column": "v" },
+            "cache_policy": { "metadata_ttl_seconds": 1 },
+            "unknown": true
+        }),
+        // TTL below -1 is out of range.
+        json!({
+            "source": "s3-prod",
+            "vector_schema": { "column": "v" },
+            "cache_policy": { "metadata_ttl_seconds": -2 }
+        }),
+        // Blank vector column.
+        json!({
+            "source": "s3-prod",
+            "vector_schema": { "column": " " },
+            "cache_policy": { "metadata_ttl_seconds": 1 }
+        }),
+        // Absolute subpath.
+        json!({
+            "source": "s3-prod", "subpath": "/abs",
+            "vector_schema": { "column": "v" },
+            "cache_policy": { "metadata_ttl_seconds": 1 }
+        }),
+        // Traversal subpath.
+        json!({
+            "source": "s3-prod", "subpath": "a/../b",
+            "vector_schema": { "column": "v" },
+            "cache_policy": { "metadata_ttl_seconds": 1 }
+        }),
+    ] {
+        let (status, body) = send(&app, "PUT", "/v1/mounts/ok/path", Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_input");
+    }
 }

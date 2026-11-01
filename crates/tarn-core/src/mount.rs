@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::source::{InvalidName, SourceName};
@@ -22,6 +22,61 @@ pub struct MountSpec {
     pub format: TableFormat,
     pub vector_schema: VectorSchema,
     pub cache_policy: CachePolicy,
+}
+
+impl MountSpec {
+    /// Validate semantic requirements that serde cannot express, so invalid
+    /// mounts fail before any catalog write. The subpath follows the strict
+    /// object-key rules of design/arch.md: relative, canonical segments, no
+    /// backslashes or NUL bytes.
+    ///
+    /// # Errors
+    /// Returns `InvalidMountSpec` for a malformed subpath, an empty vector
+    /// column or an out-of-range cache TTL.
+    pub fn validate(&self) -> Result<(), InvalidMountSpec> {
+        validate_subpath(&self.subpath)?;
+        if self.vector_schema.column.trim().is_empty() {
+            return Err(InvalidMountSpec::VectorColumn);
+        }
+        self.cache_policy
+            .validate()
+            .map_err(|_| InvalidMountSpec::CachePolicy)?;
+        Ok(())
+    }
+}
+
+/// Mount subpaths are strict (design/arch.md): absolute paths, empty or
+/// ambiguous segments, backslashes, NUL bytes and `..` traversal are rejected.
+/// The empty subpath addresses the Source root itself.
+fn validate_subpath(subpath: &str) -> Result<(), InvalidMountSpec> {
+    if subpath.is_empty() {
+        return Ok(());
+    }
+    if subpath.len() > 1024
+        || subpath.starts_with('/')
+        || subpath.contains('\\')
+        || subpath.contains('\0')
+        || subpath
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(InvalidMountSpec::Subpath);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, thiserror::Error, PartialEq)]
+pub enum InvalidMountSpec {
+    #[error(
+        "subpath must be a relative path without empty, '.', '..' segments, backslashes or NUL bytes"
+    )]
+    Subpath,
+    #[error("vector_schema.column must be a non-empty field name")]
+    VectorColumn,
+    #[error(
+        "cache_policy.metadata_ttl_seconds must be -1 (pinned) or a non-negative number of seconds"
+    )]
+    CachePolicy,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -116,6 +171,19 @@ impl MountPath {
         utf8_percent_encode(self.as_str(), KEY_COMPONENT).to_string()
     }
 
+    /// Rebuild a canonical path from its percent-encoded key component, the
+    /// inverse of [`MountPath::key_component`].
+    ///
+    /// # Errors
+    /// Returns `InvalidName::Mount` when the component is not valid UTF-8 or
+    /// does not decode to a canonical mount path.
+    pub fn from_key_component(component: &str) -> Result<Self, InvalidName> {
+        let decoded = percent_decode_str(component)
+            .decode_utf8()
+            .map_err(|_| InvalidName::Mount)?;
+        Self::new(decoded.into_owned())
+    }
+
     #[must_use]
     pub fn is_prefix_of(&self, other: &Self) -> bool {
         other
@@ -183,6 +251,26 @@ mod tests {
     }
 
     #[test]
+    fn key_components_round_trip_through_encoding() {
+        for path in ["/finance/reports", "/finance/reports/2025/财务"] {
+            let path = MountPath::new(path).unwrap();
+            assert_eq!(
+                MountPath::from_key_component(&path.key_component()).as_ref(),
+                Ok(&path)
+            );
+        }
+        // A component that decodes to a non-canonical path is rejected.
+        assert_eq!(
+            MountPath::from_key_component("%2Ffinance%2F%2E%2E%2Fsecrets"),
+            Err(InvalidName::Mount)
+        );
+        assert_eq!(
+            MountPath::from_key_component("%2F"),
+            Err(InvalidName::Mount)
+        );
+    }
+
+    #[test]
     fn cache_policy_rejects_negative_ttl_except_pinned() {
         assert!(
             CachePolicy {
@@ -198,5 +286,66 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    fn spec(subpath: &str) -> MountSpec {
+        MountSpec {
+            source: SourceName::new("s3-prod").unwrap(),
+            subpath: subpath.into(),
+            format: TableFormat::Auto,
+            vector_schema: VectorSchema {
+                column: "embedding".into(),
+                metric: DistanceMetric::Cosine,
+            },
+            cache_policy: CachePolicy {
+                metadata_ttl_seconds: 300,
+            },
+        }
+    }
+
+    #[test]
+    fn spec_validation_accepts_canonical_subpaths() {
+        assert_eq!(spec("").validate(), Ok(()));
+        assert_eq!(spec("finance/quarterly_reports").validate(), Ok(()));
+    }
+
+    #[test]
+    fn spec_validation_rejects_non_canonical_subpaths() {
+        for bad in [
+            "/absolute",
+            "trailing/",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            "..",
+            "a\\b",
+            "a\u{0}b",
+        ] {
+            assert_eq!(
+                spec(bad).validate(),
+                Err(InvalidMountSpec::Subpath),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn spec_validation_rejects_blank_vector_columns_and_bad_ttls() {
+        let no_column = MountSpec {
+            vector_schema: VectorSchema {
+                column: "  ".into(),
+                metric: DistanceMetric::Cosine,
+            },
+            ..spec("a")
+        };
+        assert_eq!(no_column.validate(), Err(InvalidMountSpec::VectorColumn));
+
+        let bad_ttl = MountSpec {
+            cache_policy: CachePolicy {
+                metadata_ttl_seconds: -2,
+            },
+            ..spec("a")
+        };
+        assert_eq!(bad_ttl.validate(), Err(InvalidMountSpec::CachePolicy));
     }
 }

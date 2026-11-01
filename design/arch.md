@@ -16,9 +16,9 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 - `tarn-storage` validates and resolves bucket-relative object locations and owns physical object access.
 - Existing startup behavior, including Clap, Tokio, tracing, configuration tests, and the `tarn.toml` contract, is preserved.
 
-**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the Source repository following the catalog commit protocol over it (`tarn-catalog/repository.rs`), and the axum HTTP service exposing the Source API (`src/transport/http/`).
+**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the Source and Mount repositories following the catalog commit protocol over it (`tarn-catalog/repository.rs` and `tarn-catalog/repository/mount.rs`), and the axum HTTP service exposing the Source and Mount APIs (`src/transport/http/`).
 
-**Not yet implemented:** the Mount repository, namespace routing, table-format readers, and search execution. Their planned locations below are extension points, not claims of existing functionality.
+**Not yet implemented:** namespace routing, table-format readers, and search execution. Their planned locations below are extension points, not claims of existing functionality.
 
 ## 2. Current repository layout
 
@@ -39,7 +39,7 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 │   │       ├── lib.rs
 │   │       ├── layout.rs      # Immutable versions scoped by generation, current keys
 │   │       ├── model.rs       # Current envelope and delete/recreate state machine
-│   │       └── repository.rs  # Source reads and protocol-following commits
+│   │       └── repository.rs  # Generic commit protocol, Source and Mount repositories
 │   └── tarn-storage/
 │       └── src/
 │           ├── lib.rs
@@ -89,7 +89,7 @@ _tarn/v1/mounts/<encoded-path>/generations/<generation>/versions/<version>.json
 
 A Source name or Mount path is percent-encoded into one key component; `/finance/reports` becomes `%2Ffinance%2Freports`. Current records active or tombstone state, generation, version location and operation ID. Recreating a name uses a new generation and never overwrites old immutable records.
 
-`layout.rs` implements object-key contracts and `model.rs` implements pure commit-state transitions. `repository.rs` implements Source reads and protocol-following commits (Mount operations follow once Mounts land), committing through the object store provided by `tarn-storage`; the catalog crate itself carries no storage-SDK dependency.
+`layout.rs` implements object-key contracts and `model.rs` implements pure commit-state transitions. `repository.rs` implements the generic entity commit protocol plus the Source repository, and `repository/mount.rs` adds the Mount repository over the same protocol, committing through the object store provided by `tarn-storage`; the catalog crate itself carries no storage-SDK dependency.
 
 `v1` versions the key namespace; each record also carries an explicit schema version. Create and update must write the immutable version first, then publish through a conditional current ETag swap. The state machine alone does not provide cross-node mutual exclusion; plain overwrite is not CAS. The MVP provides single-entity commits, not cross-Source/Mount transactions.
 
