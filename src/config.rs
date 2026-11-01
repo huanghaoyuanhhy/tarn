@@ -3,14 +3,17 @@
 //! The `catalog` section describes the object storage that holds Tarn's own
 //! control-plane metadata. Its shape mirrors the Source API request body
 //! (`PUT /v1/sources/{source_name}`) from the design document, so the same
-//! storage can later be registered as a Source verbatim.
+//! storage can later be registered as a Source verbatim. The `vault` section
+//! uses the same provider-tagged shape and controls how Source credentials
+//! are sealed at rest in the catalog.
 
 use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
 use serde::Deserialize;
-use tarn_core::source::SourceSpec;
+use tarn_core::source::{Credentials, SourceSpec};
+use tarn_core::vault::{StaticKey, Vault};
 
 /// Top-level startup configuration.
 #[derive(Debug, Deserialize)]
@@ -21,6 +24,10 @@ pub struct Config {
     pub server: ServerConfig,
     /// Object storage that holds the catalog metadata.
     pub catalog: SourceSpec,
+    /// Credentials vault sealing Source secrets at rest. Defaults to
+    /// [`VaultConfig::Noop`] — plain JSON — when the section is absent.
+    #[serde(default)]
+    pub vault: VaultConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,6 +48,93 @@ impl Default for ServerConfig {
 
 fn default_bind() -> String {
     "127.0.0.1:8080".into()
+}
+
+/// Credentials vault provider, shaped like the `[catalog]` section:
+/// `provider = "<kind>"` plus a `[vault.provider_config]` table where the
+/// provider needs one.
+#[derive(Debug, Default, Deserialize)]
+#[serde(tag = "provider", content = "provider_config", rename_all = "snake_case")]
+pub enum VaultConfig {
+    /// Store Source credentials as plain JSON in the catalog records. The
+    /// development default; records written this way stay readable when a
+    /// vault is configured later.
+    #[default]
+    Noop,
+    /// Seal static credentials locally with AES-256-GCM under a fixed key.
+    Static(StaticVaultConfig),
+    /// Reserved for a KMS-backed provider; not implemented yet.
+    Kms,
+}
+
+impl VaultConfig {
+    #[must_use]
+    pub fn provider_name(&self) -> &'static str {
+        match self {
+            Self::Noop => "noop",
+            Self::Static(_) => "static",
+            Self::Kms => "kms",
+        }
+    }
+
+    /// Build the runtime vault, validating key material at startup.
+    ///
+    /// # Errors
+    /// Returns `ConfigError::Invalid` for a misconfigured provider.
+    pub fn build(&self) -> Result<Vault, ConfigError> {
+        match self {
+            Self::Noop => Ok(Vault::Noop),
+            Self::Kms => Err(ConfigError::Invalid(
+                "vault provider \"kms\" is reserved but not implemented yet".into(),
+            )),
+            Self::Static(config) => {
+                let material = match (&config.key, &config.key_env) {
+                    (Some(_), Some(_)) => {
+                        return Err(ConfigError::Invalid(
+                            "vault provider \"static\" accepts either `key` or `key_env`, not both"
+                                .into(),
+                        ));
+                    }
+                    (Some(key), None) => key.clone(),
+                    (None, Some(name)) => std::env::var(name).map_err(|_| {
+                        ConfigError::Invalid(format!(
+                            "vault key environment variable {name} is not set"
+                        ))
+                    })?,
+                    (None, None) => {
+                        return Err(ConfigError::Invalid(
+                            "vault provider \"static\" requires `key` (inline base64) or `key_env`"
+                                .into(),
+                        ));
+                    }
+                };
+                StaticKey::from_base64(&config.key_id, &material)
+                    .map(Vault::Static)
+                    .map_err(|err| ConfigError::Invalid(format!("invalid vault key: {err}")))
+            }
+        }
+    }
+}
+
+/// Provider config for the static vault: one 256-bit key, either inline
+/// base64 (`key`) or read from an environment variable (`key_env`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticVaultConfig {
+    /// Identifier embedded in every sealed blob; change it together with the
+    /// material when rotating.
+    #[serde(default = "default_key_id")]
+    pub key_id: String,
+    /// Inline base64 of the 32 key bytes. Convenient for tests; prefer
+    /// `key_env` so the key never sits in a file next to the catalog it
+    /// protects.
+    pub key: Option<String>,
+    /// Name of the environment variable holding the base64 key material.
+    pub key_env: Option<String>,
+}
+
+fn default_key_id() -> String {
+    "default".into()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -90,11 +184,21 @@ impl Config {
         Ok(config)
     }
 
-    /// Fail fast at startup: semantic requirements of the catalog provider.
+    /// Fail fast at startup: semantic requirements of the catalog provider
+    /// and the vault.
     fn validate(&self) -> Result<(), ConfigError> {
         self.catalog
             .validate()
-            .map_err(|err| ConfigError::Invalid(err.to_string()))
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        if let SourceSpec::S3(pc) = &self.catalog
+            && matches!(pc.cred, Credentials::Sealed { .. })
+        {
+            return Err(ConfigError::Invalid(
+                "cred.type = sealed is a catalog-internal storage form and cannot be used in configuration"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -363,6 +467,168 @@ mod tests {
     #[test]
     fn example_template_stays_valid() {
         Config::parse(include_str!("../tarn.example.toml")).unwrap();
+    }
+
+    #[test]
+    fn vault_defaults_to_noop_when_absent() {
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "ram"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.vault.provider_name(), "noop");
+        assert!(!config.vault.build().unwrap().is_encrypting());
+    }
+
+    #[test]
+    fn parses_static_vault_with_inline_key() {
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key_id = "k1"
+            key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+            "#,
+        )
+        .unwrap();
+
+        assert_eq!(config.vault.provider_name(), "static");
+        let vault = config.vault.build().unwrap();
+        assert!(vault.is_encrypting());
+        let sealed = vault.seal(b"secret", "aad").unwrap();
+        assert!(sealed.starts_with("tarnenc:v1:static:k1:"), "{sealed}");
+    }
+
+    #[test]
+    fn parses_static_vault_key_from_environment() {
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key_env = "TARN_TEST_VAULT_KEY_NEVER_SET"
+            "#,
+        )
+        .unwrap();
+        // The variable is read at startup; a missing one fails fast.
+        let err = config.vault.build().unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("TARN_TEST_VAULT_KEY_NEVER_SET is not set"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_broken_vault_configs() {
+        let cases = [
+            // Exactly one key source is required.
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+            key_env = "TARN_TEST_VAULT_KEY"
+            "#,
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            "#,
+            // The environment variable must exist at startup.
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key_env = "TARN_TEST_VAULT_KEY_NEVER_SET"
+            "#,
+            // The material must decode.
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key = "!!!"
+            "#,
+            // The material must be 32 bytes.
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key = "c2hvcnQ"
+            "#,
+        ];
+        for toml_text in cases {
+            let config = Config::parse(toml_text).unwrap();
+            let err = config.vault.build().unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        }
+
+        // The reserved provider name parses but clearly refuses to start.
+        let config = Config::parse(
+            r#"
+            [catalog]
+            provider = "ram"
+
+            [vault]
+            provider = "kms"
+            "#,
+        )
+        .unwrap();
+        let err = config.vault.build().unwrap_err();
+        assert!(
+            err.to_string().contains("not implemented yet"),
+            "kms must fail with a clear message: {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_sealed_catalog_credentials() {
+        let err = Config::parse(
+            r#"
+            [catalog]
+            provider = "s3"
+
+            [catalog.provider_config]
+            bucket = "corp-lakehouse"
+
+            [catalog.provider_config.cred]
+            type = "sealed"
+            blob = "tarnenc:v1:static:k1:AAAA"
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
     }
 
     #[test]

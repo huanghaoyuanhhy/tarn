@@ -6,6 +6,11 @@
 //! change even when the spec does not; a token captured before a
 //! delete/recreate can never match the new incarnation.
 //!
+//! Source static credentials are sealed through the credentials vault
+//! ([`tarn_core::vault`]) in the encode path and unsealed in the decode path,
+//! so the store never holds plaintext secrets while every reader of records
+//! in memory sees them.
+//!
 //! There is no version history, generation or commit pointer in the entity
 //! object. History and audit, if required, belong to separate append-only
 //! systems and never sit on the read path.
@@ -13,7 +18,8 @@
 use std::marker::PhantomData;
 
 use serde::{Serialize, de::DeserializeOwned};
-use tarn_core::source::{SourceName, SourceSpec};
+use tarn_core::source::{Credentials, SourceName, SourceSpec};
+use tarn_core::vault::{Vault, VaultError};
 
 use crate::layout::{CATALOG_DESCRIPTOR_KEY, SOURCES_PREFIX, parse_key, source_key};
 use crate::model::{
@@ -45,6 +51,23 @@ pub(crate) trait EntityKind: 'static {
     /// # Errors
     /// Returns a description of the invalid spec.
     fn validate_spec(spec: &Self::Spec) -> Result<(), String>;
+
+    /// Map a spec into its stored form right before encoding (seal secrets).
+    /// Identity for specs that carry no secrets.
+    ///
+    /// # Errors
+    /// Returns `RepoError` when the spec cannot be sealed.
+    fn seal_spec(spec: Self::Spec, _vault: &Vault, _key: &str) -> Result<Self::Spec, RepoError> {
+        Ok(spec)
+    }
+
+    /// Reverse of [`EntityKind::seal_spec`], applied right after decoding.
+    ///
+    /// # Errors
+    /// Returns `RepoError` when the stored secrets cannot be unsealed.
+    fn unseal_spec(spec: Self::Spec, _vault: &Vault, _key: &str) -> Result<Self::Spec, RepoError> {
+        Ok(spec)
+    }
 }
 
 /// The on-disk record of one Source incarnation.
@@ -90,6 +113,8 @@ pub enum RepoError {
     Corrupt { key: String, detail: String },
     #[error("catalog record could not be encoded: {0}")]
     Encode(String),
+    #[error("credentials vault: {0}")]
+    Vault(#[from] VaultError),
     #[error("entity spec is invalid: {0}")]
     InvalidSpec(String),
     #[error("catalog schema version {0} is not supported")]
@@ -110,11 +135,20 @@ impl EntityKind for SourceKind {
     fn validate_spec(spec: &SourceSpec) -> Result<(), String> {
         spec.validate().map_err(|err| err.to_string())
     }
+
+    fn seal_spec(spec: SourceSpec, vault: &Vault, key: &str) -> Result<SourceSpec, RepoError> {
+        seal_source_credentials(vault, &record_source_name(key)?, spec)
+    }
+
+    fn unseal_spec(spec: SourceSpec, vault: &Vault, key: &str) -> Result<SourceSpec, RepoError> {
+        unseal_source_credentials(vault, &record_source_name(key)?, spec)
+    }
 }
 
 /// Read/commit access to one entity kind's metadata over an [`ObjectStore`].
 pub(crate) struct EntityRepository<K: EntityKind> {
     store: ObjectStore,
+    vault: Vault,
     _kind: PhantomData<K>,
 }
 
@@ -122,9 +156,10 @@ impl<K> EntityRepository<K>
 where
     K: EntityKind,
 {
-    fn new(store: ObjectStore) -> Self {
+    fn new(store: ObjectStore, vault: Vault) -> Self {
         Self {
             store,
+            vault,
             _kind: PhantomData,
         }
     }
@@ -175,7 +210,7 @@ where
         let Some(stored) = self.store.read(key).await? else {
             return Err(RepoError::NotFound);
         };
-        let record = decode_record::<K>(key, &stored.bytes)?;
+        let record = decode_record::<K>(key, &stored.bytes, &self.vault)?;
         if record.is_deleted() {
             return Err(RepoError::NotFound);
         }
@@ -205,7 +240,7 @@ where
             let Some(stored) = self.store.read(&key).await? else {
                 continue;
             };
-            let record = decode_record::<K>(&key, &stored.bytes)?;
+            let record = decode_record::<K>(&key, &stored.bytes, &self.vault)?;
             if record.is_deleted() {
                 continue;
             }
@@ -246,7 +281,7 @@ where
                     );
                     match self
                         .store
-                        .create_new(key, &encode_json(key, &record)?)
+                        .create_new(key, &encode_record::<K>(&self.vault, key, &record)?)
                         .await
                     {
                         Ok(()) => {
@@ -260,7 +295,7 @@ where
                     }
                 }
                 Some(stored) => {
-                    let current = decode_record::<K>(key, &stored.bytes)?;
+                    let current = decode_record::<K>(key, &stored.bytes, &self.vault)?;
                     if !current.is_deleted() && current.spec.as_ref() == Some(&spec) {
                         return Ok(RecordOutcome {
                             record: current,
@@ -279,7 +314,7 @@ where
                     );
                     match self
                         .store
-                        .compare_and_swap(key, &stored.token, &encode_json(key, &record)?)
+                        .compare_and_swap(key, &stored.token, &encode_record::<K>(&self.vault, key, &record)?)
                         .await
                     {
                         Ok(()) => return Ok(RecordOutcome { record, created }),
@@ -309,7 +344,7 @@ where
             let Some(stored) = self.store.read(key).await? else {
                 return Err(RepoError::NotFound);
             };
-            let current = decode_record::<K>(key, &stored.bytes)?;
+            let current = decode_record::<K>(key, &stored.bytes, &self.vault)?;
             if current.is_deleted() {
                 return Err(RepoError::NotFound);
             }
@@ -323,7 +358,7 @@ where
             );
             match self
                 .store
-                .compare_and_swap(key, &stored.token, &encode_json(key, &tombstone)?)
+                .compare_and_swap(key, &stored.token, &encode_record::<K>(&self.vault, key, &tombstone)?)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -353,11 +388,37 @@ fn decode_json<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, RepoEr
     })
 }
 
+/// Encode a record with its spec sealed for storage. The record passed in
+/// keeps its plaintext spec: only the encoded bytes carry sealed secrets, so
+/// every in-memory consumer — including the entity returned from a write —
+/// sees credentials.
+fn encode_record<K: EntityKind>(
+    vault: &Vault,
+    key: &str,
+    record: &EntityRecord<K::Spec>,
+) -> Result<Vec<u8>, RepoError> {
+    let spec = match &record.spec {
+        Some(spec) => Some(K::seal_spec(spec.clone(), vault, key)?),
+        None => None,
+    };
+    let stored = EntityRecord {
+        schema_version: record.schema_version,
+        entity: record.entity.clone(),
+        revision: record.revision.clone(),
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        deleted_at: record.deleted_at,
+        spec,
+    };
+    encode_json(key, &stored)
+}
+
 fn decode_record<K: EntityKind>(
     key: &str,
     bytes: &[u8],
+    vault: &Vault,
 ) -> Result<EntityRecord<K::Spec>, RepoError> {
-    let record: EntityRecord<K::Spec> = decode_json(key, bytes)?;
+    let mut record: EntityRecord<K::Spec> = decode_json(key, bytes)?;
     record
         .validate(K::SCHEMA_VERSION, K::ENTITY)
         .map_err(|detail| RepoError::Corrupt {
@@ -370,7 +431,82 @@ fn decode_record<K: EntityKind>(
             detail: format!("stored spec is invalid: {detail}"),
         })?;
     }
+    if let Some(spec) = record.spec.take() {
+        record.spec = Some(K::unseal_spec(spec, vault, key)?);
+    }
     Ok(record)
+}
+
+/// Rebuild the Source name from a record key. The name — not the layout's key
+/// string — binds sealed blobs as associated data, so a layout migration does
+/// not invalidate existing ciphertext.
+fn record_source_name(key: &str) -> Result<SourceName, RepoError> {
+    let component = key
+        .strip_prefix(SOURCES_PREFIX)
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .ok_or_else(|| RepoError::Corrupt {
+            key: key.to_owned(),
+            detail: "source record key is outside the sources layout".into(),
+        })?;
+    SourceName::from_key_component(component).map_err(|_| RepoError::Corrupt {
+        key: key.to_owned(),
+        detail: "source record key is not a valid source name".into(),
+    })
+}
+
+/// Associated data binding a sealed credential blob to its Source, so a blob
+/// cannot be replayed under another Source's record.
+fn credentials_aad(name: &SourceName) -> String {
+    format!("source/{name}/cred")
+}
+
+/// Replace static credentials with their sealed form before a record is
+/// stored. Specs without static credentials — and every spec when no
+/// encrypting vault is configured — pass through unchanged.
+fn seal_source_credentials(
+    vault: &Vault,
+    name: &SourceName,
+    spec: SourceSpec,
+) -> Result<SourceSpec, RepoError> {
+    let SourceSpec::S3(mut config) = spec else {
+        return Ok(spec);
+    };
+    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
+    config.cred = match cred {
+        cred @ Credentials::Static { .. } if vault.is_encrypting() => {
+            let plaintext =
+                serde_json::to_vec(&cred).map_err(|err| RepoError::Encode(format!("{err}")))?;
+            let blob = vault.seal(&plaintext, &credentials_aad(name))?;
+            Credentials::Sealed { blob }
+        }
+        cred => cred,
+    };
+    Ok(SourceSpec::S3(config))
+}
+
+/// Restore static credentials from their sealed form after a record is read.
+/// Records written without a vault keep their plaintext credentials, so a
+/// vault can be introduced over existing catalogs.
+fn unseal_source_credentials(
+    vault: &Vault,
+    name: &SourceName,
+    spec: SourceSpec,
+) -> Result<SourceSpec, RepoError> {
+    let SourceSpec::S3(mut config) = spec else {
+        return Ok(spec);
+    };
+    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
+    config.cred = match cred {
+        Credentials::Sealed { blob } => {
+            let plaintext = vault.unseal(&blob, &credentials_aad(name))?;
+            serde_json::from_slice(&plaintext).map_err(|err| RepoError::Corrupt {
+                key: source_key(name),
+                detail: format!("sealed credentials do not decode: {err}"),
+            })?
+        }
+        cred => cred,
+    };
+    Ok(SourceSpec::S3(config))
 }
 
 /// Read/commit access to Source metadata over an [`ObjectStore`].
@@ -378,8 +514,8 @@ pub struct SourceRepository(EntityRepository<SourceKind>);
 
 impl SourceRepository {
     #[must_use]
-    pub fn new(store: ObjectStore) -> Self {
-        Self(EntityRepository::new(store))
+    pub fn new(store: ObjectStore, vault: Vault) -> Self {
+        Self(EntityRepository::new(store, vault))
     }
 
     /// Direct store access for tests (raw record inspection, CAS races).
@@ -482,11 +618,13 @@ struct CatalogRepositories {
 }
 
 impl Catalog {
+    /// Build a catalog over one object store. The vault seals Source static
+    /// credentials at rest; [`Vault::Noop`] keeps records plaintext.
     #[must_use]
-    pub fn new(store: ObjectStore) -> Self {
+    pub fn new(store: ObjectStore, vault: Vault) -> Self {
         Self {
             inner: std::sync::Arc::new(CatalogRepositories {
-                sources: SourceRepository::new(store.clone()),
+                sources: SourceRepository::new(store.clone(), vault),
                 mounts: MountRepository::new(store),
             }),
         }

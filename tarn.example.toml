@@ -54,3 +54,28 @@ type = "iam"
 # In-memory catalog (metadata is lost on restart):
 # [catalog]
 # provider = "ram"
+
+# Credentials vault: seals Source static credentials before they are written
+# to the catalog, so the metadata storage alone (a leaked bucket, a backup)
+# never exposes a secret. Provider shapes mirror the [catalog] section.
+# Defaults to "noop" — plain JSON — when the section is absent.
+
+# Fixed-key vault: AES-256-GCM under a 256-bit key. Exactly one of `key`
+# (inline base64, convenient for tests) or `key_env` (name of the environment
+# variable holding the base64 material — preferred, so the key never sits in
+# a file next to the catalog it protects).
+#
+# [vault]
+# provider = "static"
+#
+# [vault.provider_config]
+# # Identifier embedded in every sealed blob; change it together with the
+# # material when rotating.
+# key_id = "k1"
+# # export TARN_VAULT_KEY_K1="$(openssl rand -base64 32)"
+# key_env = "TARN_VAULT_KEY_K1"
+# # key = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY"
+
+# KMS-backed provider is reserved but not implemented yet:
+# [vault]
+# provider = "kms"

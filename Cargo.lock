@@ -3561,6 +3561,8 @@ dependencies = [
 name = "tarn-core"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
+ "base64 0.22.1",
  "percent-encoding",
  "serde",
  "serde_json",

@@ -2,6 +2,7 @@
 //! `_tarn/v1/mounts/<encoded-path>.json`.
 
 use tarn_core::mount::{MountPath, MountSpec};
+use tarn_core::vault::Vault;
 use tarn_storage::opendal::ObjectStore;
 
 use super::{EntityKind, EntityRecord, EntityRepository, PutOutcome, RepoError};
@@ -43,7 +44,8 @@ pub struct MountRepository(EntityRepository<MountKind>);
 impl MountRepository {
     #[must_use]
     pub fn new(store: ObjectStore) -> Self {
-        Self(EntityRepository::new(store))
+        // Mounts carry no secrets; their specs pass the vault unchanged.
+        Self(EntityRepository::new(store, Vault::Noop))
     }
 
     /// Direct store access for tests (raw record inspection, CAS races).

@@ -13,7 +13,7 @@ use clap::Parser;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
-use config::Config;
+use config::{Config, VaultConfig};
 use tarn_catalog::repository::Catalog;
 use tarn_storage::opendal::ObjectStore;
 use transport::http::{AppState, router};
@@ -75,7 +75,17 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let store = ObjectStore::from_source_spec(&config.catalog)?;
-    let catalog = Catalog::new(store);
+    // Fail fast on vault misconfiguration before any catalog write happens.
+    let vault = config.vault.build()?;
+    match &config.vault {
+        VaultConfig::Static(static_config) => info!(
+            vault = "static",
+            key_id = %static_config.key_id,
+            "credential vault configured"
+        ),
+        other => info!(vault = other.provider_name(), "credential vault configured"),
+    }
+    let catalog = Catalog::new(store, vault);
     // The epoch is generated for a fresh catalog and only changes when the
     // whole catalog is deliberately reinitialized. `init` returns the stored
     // descriptor, so an existing catalog reports its actual epoch.

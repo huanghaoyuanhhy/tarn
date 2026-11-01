@@ -182,12 +182,14 @@ mod tests {
     use super::*;
     use tarn_core::mount::{CachePolicy, DistanceMetric, VectorSchema};
     use tarn_core::source::SourceSpec;
+    use tarn_core::vault::Vault;
     use tarn_format_iceberg::fixtures::sample_table;
     use tarn_storage::opendal::ObjectStore;
 
     fn ram_service() -> MountService {
         MountService::new(Catalog::new(
             ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+            Vault::Noop,
         ))
     }
 

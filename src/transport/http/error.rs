@@ -70,6 +70,10 @@ impl From<RepoError> for ApiError {
                 tracing::error!(%detail, "catalog record could not be encoded");
                 Self::Internal(format!("catalog record could not be encoded: {detail}"))
             }
+            RepoError::Vault(err) => {
+                tracing::error!(%err, "credentials vault failure");
+                Self::Internal(format!("credentials vault: {err}"))
+            }
             RepoError::InvalidSpec(detail) => Self::InvalidInput(detail),
             RepoError::UnsupportedSchema(version) => Self::Internal(format!(
                 "catalog schema version {version} is not supported; refusing to serve"

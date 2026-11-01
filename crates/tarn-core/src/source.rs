@@ -44,22 +44,36 @@ impl SourceSpec {
     /// Validate semantic requirements that serde cannot express, so invalid
     /// configurations fail before any storage is touched.
     ///
+    /// Accepts `Credentials::Sealed`: it is the stored form of static
+    /// credentials and records are validated after decoding. Rejecting it at
+    /// the API and configuration boundaries is those boundaries' job (the
+    /// operator builder and config validation).
+    ///
     /// # Errors
-    /// Returns an error for an empty bucket/root or blank static credentials.
+    /// Returns an error for an empty bucket/root, blank static credentials or
+    /// a sealed blob missing its payload.
     pub fn validate(&self) -> Result<(), InvalidSpec> {
         match self {
             Self::S3(config) => {
                 if config.bucket.trim().is_empty() || config.bucket.contains('/') {
                     return Err(InvalidSpec::Bucket);
                 }
-                if let Credentials::Static {
-                    access_key_id,
-                    secret_access_key,
-                    ..
-                } = &config.cred
-                    && (access_key_id.trim().is_empty() || secret_access_key.trim().is_empty())
-                {
-                    return Err(InvalidSpec::StaticCredential);
+                match &config.cred {
+                    Credentials::Static {
+                        access_key_id,
+                        secret_access_key,
+                        ..
+                    } => {
+                        if access_key_id.trim().is_empty() || secret_access_key.trim().is_empty() {
+                            return Err(InvalidSpec::StaticCredential);
+                        }
+                    }
+                    Credentials::Sealed { blob } => {
+                        if blob.trim().is_empty() {
+                            return Err(InvalidSpec::Sealed);
+                        }
+                    }
+                    Credentials::Iam | Credentials::Anonymous => {}
                 }
                 Ok(())
             }
@@ -105,6 +119,10 @@ pub enum Credentials {
         session_token: Option<String>,
     },
     Anonymous,
+    /// Opaque blob produced by the credentials vault
+    /// ([`tarn_core::vault`](crate::vault)): the catalog's storage-internal
+    /// form of static credentials. Never accepted as API or config input.
+    Sealed { blob: String },
 }
 
 impl Credentials {
@@ -114,6 +132,7 @@ impl Credentials {
             Self::Iam => "iam",
             Self::Static { .. } => "static",
             Self::Anonymous => "anonymous",
+            Self::Sealed { .. } => "sealed",
         }
     }
 }
@@ -218,6 +237,8 @@ pub enum InvalidSpec {
     Root,
     #[error("cred.type = static requires non-empty access_key_id and secret_access_key")]
     StaticCredential,
+    #[error("cred.type = sealed must carry a non-empty blob")]
+    Sealed,
 }
 
 #[cfg(test)]
@@ -343,5 +364,41 @@ mod tests {
         assert!(!debug.contains("key-secret"));
         assert!(!debug.contains("token-secret"));
         assert!(debug.contains("static"));
+    }
+
+    #[test]
+    fn sealed_credentials_round_trip_and_stay_opaque() {
+        let blob = "tarnenc:v1:static:k1:AAAA";
+        let cred = Credentials::Sealed { blob: blob.into() };
+        let json = serde_json::to_value(&cred).unwrap();
+        assert_eq!(json["type"], "sealed");
+        assert_eq!(json["blob"], blob);
+        assert_eq!(serde_json::from_value::<Credentials>(json).unwrap(), cred);
+
+        // The Debug impl reports the kind only, never the blob.
+        let spec = SourceSpec::S3(S3ProviderConfig {
+            bucket: "corp-lakehouse".into(),
+            base_path: String::new(),
+            region: None,
+            endpoint: None,
+            force_path_style: false,
+            cred: cred.clone(),
+        });
+        assert!(!format!("{spec:?}").contains(blob));
+
+        // Validation accepts the stored form but not an emptied blob.
+        assert_eq!(spec.validate(), Ok(()));
+        let emptied = SourceSpec::S3(S3ProviderConfig {
+            cred: Credentials::Sealed { blob: "  ".into() },
+            ..S3ProviderConfig {
+                bucket: "corp-lakehouse".into(),
+                base_path: String::new(),
+                region: None,
+                endpoint: None,
+                force_path_style: false,
+                cred,
+            }
+        });
+        assert_eq!(emptied.validate(), Err(InvalidSpec::Sealed));
     }
 }

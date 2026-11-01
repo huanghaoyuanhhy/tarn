@@ -13,11 +13,15 @@ use tower::ServiceExt;
 use super::{AppState, router};
 use tarn_catalog::repository::Catalog;
 use tarn_core::source::SourceSpec;
+use tarn_core::vault::Vault;
 use tarn_format_iceberg::fixtures::sample_table;
 use tarn_storage::opendal::ObjectStore;
 
 fn state() -> Arc<AppState> {
-    let catalog = Catalog::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap());
+    let catalog = Catalog::new(
+        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+        Vault::Noop,
+    );
     Arc::new(AppState {
         service: crate::service::MountService::new(catalog.clone()),
         catalog,
@@ -164,6 +168,28 @@ async fn invalid_requests_map_to_400_and_404() {
     let (status, body) = send(&app, "PUT", "/v1/sources/ok-name", Some(bad_provider)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "invalid_input");
+}
+
+/// Sealed credentials are the catalog's storage-internal form; a client must
+/// not be able to plant one through the API.
+#[tokio::test]
+async fn sealed_credentials_are_rejected_as_input() {
+    let app = app();
+    let mut body = s3_body("bucket-a");
+    body["provider_config"]["cred"] = json!({
+        "type": "sealed",
+        "blob": "tarnenc:v1:static:k1:AAAA",
+    });
+    let (status, body) = send(&app, "PUT", "/v1/sources/s3-prod", Some(body)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("sealed credentials"),
+        "{body}"
+    );
 }
 
 #[tokio::test]

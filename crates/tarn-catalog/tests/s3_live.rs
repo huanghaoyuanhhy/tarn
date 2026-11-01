@@ -24,6 +24,7 @@ use std::sync::Arc;
 use tarn_catalog::layout::source_key;
 use tarn_catalog::repository::{Catalog, RepoError};
 use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
+use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
 fn live_spec() -> Option<SourceSpec> {
@@ -148,7 +149,7 @@ async fn repository_lifecycle_over_s3() {
     let Some(spec) = spec_or_skip() else {
         return;
     };
-    let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap());
+    let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap(), Vault::Noop);
     catalog.init("epoch-live").await.unwrap();
 
     let name = SourceName::new(format!("s3-live-{}", uuid::Uuid::new_v4().simple())).unwrap();
@@ -199,7 +200,7 @@ async fn revision_defeats_aba_over_s3() {
     let Some(spec) = spec_or_skip() else {
         return;
     };
-    let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap());
+    let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap(), Vault::Noop);
     catalog.init("epoch-live").await.unwrap();
 
     let name = SourceName::new(format!("s3-aba-{}", uuid::Uuid::new_v4().simple())).unwrap();

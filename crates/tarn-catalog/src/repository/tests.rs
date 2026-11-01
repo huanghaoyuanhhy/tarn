@@ -9,6 +9,7 @@ use tarn_core::mount::{
     CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
 };
 use tarn_core::source::{Credentials, FsProviderConfig, S3ProviderConfig, SourceName, SourceSpec};
+use tarn_core::vault::{StaticKey, Vault, VaultError};
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
 use super::*;
@@ -42,7 +43,10 @@ fn mount_spec(subpath: &str) -> MountSpec {
 }
 
 fn ram_catalog() -> Catalog {
-    Catalog::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap())
+    Catalog::new(
+        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+        Vault::Noop,
+    )
 }
 
 fn fs_catalog() -> (tempfile::TempDir, Catalog) {
@@ -52,6 +56,7 @@ fn fs_catalog() -> (tempfile::TempDir, Catalog) {
             root: dir.path().to_string_lossy().into_owned(),
         }))
         .unwrap(),
+        Vault::Noop,
     );
     (dir, catalog)
 }
@@ -591,4 +596,137 @@ async fn mount_records_do_not_collide_with_source_names() {
             .spec,
         s3_spec("bucket")
     );
+}
+
+fn static_vault() -> Vault {
+    Vault::Static(StaticKey::new("test-key", &[0x2Au8; 32]).unwrap())
+}
+
+fn s3_static_spec(bucket: &str) -> SourceSpec {
+    SourceSpec::S3(S3ProviderConfig {
+        bucket: bucket.into(),
+        base_path: String::new(),
+        region: Some("us-west-2".into()),
+        endpoint: None,
+        force_path_style: true,
+        cred: Credentials::Static {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("SESSION-TOKEN".into()),
+        },
+    })
+}
+
+#[tokio::test]
+async fn static_vault_seals_credentials_at_rest_and_unseals_on_read() {
+    let catalog = Catalog::new(
+        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+        static_vault(),
+    );
+    catalog.init("epoch-1").await.unwrap();
+    let repo = catalog.sources();
+    let name = SourceName::new("s3-prod").unwrap();
+    let key = source_key(&name);
+
+    let put = repo.put(&name, s3_static_spec("bucket-a"), 100).await.unwrap();
+    let expected = put.entity.spec.clone();
+
+    // The stored bytes carry no credential material, only the sealed blob.
+    let stored = repo.store().read(&key).await.unwrap().unwrap();
+    let text = String::from_utf8(stored.bytes).unwrap();
+    assert!(
+        text.contains("tarnenc:v1:static:test-key:"),
+        "record must carry a sealed blob: {text}"
+    );
+    assert!(!text.contains("wJalrXUtnFEMI"), "{text}");
+    assert!(!text.contains("SESSION-TOKEN"), "{text}");
+    assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"), "{text}");
+
+    // Reads, listings and write results all present unsealed credentials.
+    assert_eq!(repo.get(&name).await.unwrap().spec, expected);
+    assert_eq!(repo.list().await.unwrap()[0].spec, expected);
+
+    // Republishing the identical spec stays a no-op despite fresh ciphertext.
+    let noop = repo.put(&name, s3_static_spec("bucket-a"), 200).await.unwrap();
+    assert!(!noop.created);
+    assert_eq!(noop.entity.revision, put.entity.revision);
+}
+
+#[tokio::test]
+async fn legacy_plaintext_records_stay_readable_with_a_vault() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let vaulted = Catalog::new(store.clone(), static_vault());
+    vaulted.init("epoch-1").await.unwrap();
+
+    // A record written by a build without a vault: plain static credentials.
+    let name = SourceName::new("s3-prod").unwrap();
+    let legacy = SourceRecord::active(
+        ENTITY_RECORD_SCHEMA_VERSION,
+        SOURCE_ENTITY,
+        "rev-1",
+        100,
+        100,
+        s3_static_spec("bucket-a"),
+    );
+    store
+        .create_new(&source_key(&name), &serde_json::to_vec(&legacy).unwrap())
+        .await
+        .unwrap();
+
+    let fetched = vaulted.sources().get(&name).await.unwrap();
+    assert_eq!(fetched.spec, s3_static_spec("bucket-a"));
+}
+
+#[tokio::test]
+async fn sealed_records_fail_without_their_vault() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let sealed_catalog = Catalog::new(store.clone(), static_vault());
+    sealed_catalog.init("epoch-1").await.unwrap();
+    let name = SourceName::new("s3-prod").unwrap();
+    sealed_catalog
+        .sources()
+        .put(&name, s3_static_spec("bucket-a"), 100)
+        .await
+        .unwrap();
+
+    // Reading the same record without the vault fails loudly instead of
+    // degrading to wrong credentials.
+    let unsealed = Catalog::new(store, Vault::Noop);
+    assert!(matches!(
+        unsealed.sources().get(&name).await,
+        Err(RepoError::Vault(VaultError::NotConfigured))
+    ));
+}
+
+#[tokio::test]
+async fn sealed_records_fail_with_a_different_key() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let sealed_catalog = Catalog::new(store.clone(), static_vault());
+    sealed_catalog.init("epoch-1").await.unwrap();
+    let name = SourceName::new("s3-prod").unwrap();
+    sealed_catalog
+        .sources()
+        .put(&name, s3_static_spec("bucket-a"), 100)
+        .await
+        .unwrap();
+
+    // Same key id, different material: authentication failure.
+    let other_material = Catalog::new(
+        store.clone(),
+        Vault::Static(StaticKey::new("test-key", &[1u8; 32]).unwrap()),
+    );
+    assert!(matches!(
+        other_material.sources().get(&name).await,
+        Err(RepoError::Vault(VaultError::Crypto))
+    ));
+
+    // Different key id: the mismatch names both ids.
+    let other_id = Catalog::new(
+        store,
+        Vault::Static(StaticKey::new("other-key", &[0x2Au8; 32]).unwrap()),
+    );
+    assert!(matches!(
+        other_id.sources().get(&name).await,
+        Err(RepoError::Vault(VaultError::KeyMismatch { .. }))
+    ));
 }
