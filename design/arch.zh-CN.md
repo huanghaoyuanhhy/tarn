@@ -16,9 +16,9 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 - `tarn-storage` 校验并解析 bucket 内的对象位置，并负责物理对象访问。
 - 保留现有启动行为，包括 Clap、Tokio、tracing、配置测试和 `tarn.toml` 配置契约。
 
-**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上实现单对象与 tombstone 的 Source/Mount 仓库（`tarn-catalog/repository.rs` 与 `tarn-catalog/repository/mount.rs`）、暴露 Source 与 Mount API 的 axum HTTP 服务（`src/transport/http/`），以及针对 `If-Match` / `If-None-Match` 的真实 S3 兼容测试（RustFS）。
+**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上实现单对象与 tombstone 的 Source/Mount 仓库（`tarn-catalog/repository.rs` 与 `tarn-catalog/repository/mount.rs`）、暴露 Source 与 Mount API 的 axum HTTP 服务（`src/transport/http/`）、针对 `If-Match` / `If-None-Match` 的真实 S3 兼容测试（RustFS），以及 Iceberg 元数据读取器（`tarn-format-iceberg`）：基于 `ram`/S3 对象存储读取表元数据、当前快照、manifest 和归一化的文件级统计信息。
 
-**尚未实现：** 命名空间路由、表格式读取和检索执行。下文的位置是扩展点，不代表现有能力。
+**尚未实现：** 命名空间路由、检索执行和 Parquet 读取器。Iceberg 读取器只读元数据——不应用 delete 文件，只列出数据文件但不打开。下文的位置是扩展点，不代表现有能力。
 
 ## 2. 当前目录结构
 
@@ -40,11 +40,18 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 │   │       ├── layout.rs      # 单对象实体 key 与 listing 解析
 │   │       ├── model.rs       # Catalog 描述符与记录结构（revision、tombstone）
 │   │       └── repository.rs  # 条件写协议、Source 与 Mount 仓库
-│   └── tarn-storage/
+│   ├── tarn-storage/
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── location.rs    # 安全的 base_path + subpath + 对象 key 解析
+│   │       └── opendal.rs     # 带条件写语义的 OpenDAL 存储
+│   └── tarn-format-iceberg/
 │       └── src/
 │           ├── lib.rs
-│           ├── location.rs    # 安全的 base_path + subpath + 对象 key 解析
-│           └── opendal.rs     # 带条件写语义的 OpenDAL 存储
+│           ├── error.rs       # ReaderError：TableNotFound / Corrupt / Unsupported / Store
+│           ├── locator.rs     # 元数据 URI → 对象 key 解析、元数据发现
+│           ├── reader.rs      # 元数据 → manifest list → manifest → 数据文件
+│           └── stats.rs       # Iceberg schema/统计 → 格式无关词汇
 ├── design/
 │   ├── en.md / ch.md          # 产品与 API 设计
 │   ├── arch.md / arch.zh-CN.md
@@ -119,9 +126,10 @@ HTTP 请求/响应类型放在 `src/transport/http/`，在边界转换到领域�
 crates/
 ├── tarn-namespace/           # Mount 服务、LPM 路由、可替换的路由快照
 ├── tarn-query/               # 规划、裁剪、扫描编排、Top-K、投影
-├── tarn-format-parquet/      # Parquet 元数据与向量列读取
-└── tarn-format-iceberg/      # 快照、manifest、Iceberg 统计信息
+└── tarn-format-parquet/      # Parquet 元数据与向量列读取
 ```
+
+`tarn-format-iceberg` 已经实现：它把绝对元数据 URI 解析成 bucket 相对 key，发现当前元数据文档（取最高版本 `v{N}.metadata.json`，回退 `version-hint.text`），通过 `iceberg` crate 的 spec 层遍历快照 manifest（只使用其 Avro 解析——不使用其 scan 流水线和 `FileIO`），并把 schema 与文件级统计归一化成格式无关词汇。不应用 delete 文件，也不打开数据文件：扫描由查询流水线负责。
 
 建议的内部模块：
 
@@ -152,7 +160,7 @@ tarn-query/src/
 根 tarn / bootstrap ─────┼──► tarn-catalog ──► tarn-storage
                          ├──► tarn-namespace ─► tarn-core
                          ├──► tarn-query ─────► tarn-core
-                         └──► tarn-format-* ──► tarn-core
+                         └──► tarn-format-* ──► tarn-core / tarn-storage
 ```
 
 未来的格式适配器可以依赖 `tarn-storage` 访问对象，并向查询层提供规划/扫描接口。具体组装必须遵守一条底线：底层存储与格式代码不得依赖 HTTP 可执行程序或查询编排。

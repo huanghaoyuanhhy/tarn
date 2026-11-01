@@ -16,9 +16,9 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 - `tarn-storage` validates and resolves bucket-relative object locations and owns physical object access.
 - Existing startup behavior, including Clap, Tokio, tracing, configuration tests, and the `tarn.toml` contract, is preserved.
 
-**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the single-object Source and Mount repositories with tombstones over it (`tarn-catalog/repository.rs` and `tarn-catalog/repository/mount.rs`), the axum HTTP service exposing the Source and Mount APIs (`src/transport/http/`), and a live S3-compatible suite (RustFS) for `If-Match` / `If-None-Match` behavior.
+**Implemented since:** the OpenDAL object store with conditional-write semantics (`tarn-storage/opendal.rs`), the single-object Source and Mount repositories with tombstones over it (`tarn-catalog/repository.rs` and `tarn-catalog/repository/mount.rs`), the axum HTTP service exposing the Source and Mount APIs (`src/transport/http/`), a live S3-compatible suite (RustFS) for `If-Match` / `If-None-Match` behavior, and the Iceberg metadata reader (`tarn-format-iceberg`): table metadata, current snapshot, manifests and normalized per-file statistics over the `ram`/S3 object stores.
 
-**Not yet implemented:** namespace routing, table-format readers, and search execution. Their planned locations below are extension points, not claims of existing functionality.
+**Not yet implemented:** namespace routing, search execution, and the Parquet reader. The Iceberg reader is metadata-only — delete files are not applied and data files are listed but never opened. Their planned locations below are extension points, not claims of existing functionality.
 
 ## 2. Current repository layout
 
@@ -40,11 +40,18 @@ Tarn uses a Cargo workspace with a small number of coarse-grained crates. Crates
 │   │       ├── layout.rs      # Single-object entity keys and listing parser
 │   │       ├── model.rs       # Catalog descriptor and record schema (revision, tombstone)
 │   │       └── repository.rs  # Conditional-write protocol, Source and Mount repositories
-│   └── tarn-storage/
+│   ├── tarn-storage/
+│   │   └── src/
+│   │       ├── lib.rs
+│   │       ├── location.rs    # Safe base_path + subpath + object-key resolution
+│   │       └── opendal.rs     # OpenDAL store with conditional-write semantics
+│   └── tarn-format-iceberg/
 │       └── src/
 │           ├── lib.rs
-│           ├── location.rs    # Safe base_path + subpath + object-key resolution
-│           └── opendal.rs     # OpenDAL store with conditional-write semantics
+│           ├── error.rs       # ReaderError: TableNotFound / Corrupt / Unsupported / Store
+│           ├── locator.rs     # Metadata-URI → object-key resolution, metadata discovery
+│           ├── reader.rs      # Metadata → manifest list → manifests → data files
+│           └── stats.rs       # Iceberg schema/statistics → format-neutral vocabulary
 ├── design/
 │   ├── en.md / ch.md          # Product and API design
 │   ├── arch.md / arch.zh-CN.md
@@ -119,9 +126,10 @@ Create these crates together with their first real implementations:
 crates/
 ├── tarn-namespace/           # Mount service, LPM routing, replaceable route snapshots
 ├── tarn-query/               # Planning, pruning, scan orchestration, Top-K, projection
-├── tarn-format-parquet/      # Parquet metadata and vector-column reads
-└── tarn-format-iceberg/      # Snapshots, manifests, Iceberg statistics
+└── tarn-format-parquet/      # Parquet metadata and vector-column reads
 ```
+
+`tarn-format-iceberg` is implemented: it resolves absolute metadata URIs into bucket-relative keys, discovers the current metadata document (highest `v{N}.metadata.json`, with the `version-hint.text` fallback), walks the snapshot's manifests through the `iceberg` crate's spec layer (Avro parsing only — its scan pipeline and `FileIO` are not used), and normalizes schema and per-file statistics into the format-neutral vocabulary. Delete files are not applied and data files are never opened: scanning stays with the query pipeline.
 
 Suggested internal modules:
 
@@ -152,7 +160,7 @@ The dependency graph must remain acyclic:
 root tarn / bootstrap ───┼──► tarn-catalog ──► tarn-storage
                          ├──► tarn-namespace ─► tarn-core
                          ├──► tarn-query ─────► tarn-core
-                         └──► tarn-format-* ──► tarn-core
+                         └──► tarn-format-* ──► tarn-core / tarn-storage
 ```
 
 A future format adapter may depend on `tarn-storage` for object access and expose a query-facing planning/scanning interface. Its exact placement must preserve one rule: lower-level storage and format code must not depend on the HTTP executable or query orchestration.

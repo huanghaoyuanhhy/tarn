@@ -23,5 +23,6 @@ pub enum DataType {
     Float32,
     Float64,
     String,
+    List { element: Box<DataType> },
     FixedSizeList { size: u32, element: Box<DataType> },
 }

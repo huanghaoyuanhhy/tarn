@@ -136,7 +136,14 @@ enum PathKind {
 
 /// The startup base path is authoritative configuration, so tolerate its
 /// leading/trailing separators. Untrusted subpaths and object keys stay strict.
-fn normalize_base_path(path: &str) -> Result<String, InvalidObjectPath> {
+///
+/// Exposed because format adapters resolve absolute URIs from table metadata
+/// against the same base-path semantics.
+///
+/// # Errors
+/// Returns `InvalidObjectPath::InvalidSegment` for `..`, backslash or NUL
+/// segments.
+pub fn normalize_base_path(path: &str) -> Result<String, InvalidObjectPath> {
     let mut segments = Vec::new();
     for segment in path.split('/') {
         match segment {
