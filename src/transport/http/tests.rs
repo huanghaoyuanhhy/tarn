@@ -315,7 +315,7 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["source"], "s3-prod");
     assert_eq!(body["subpath"], "finance/quarterly_reports");
     assert_eq!(body["format"], "parquet");
-    assert_eq!(body["status"], "ready");
+    assert_eq!(body["status"]["phase"], "ready");
     assert!(
         body["revision"]
             .as_str()
@@ -479,19 +479,20 @@ async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
 
     let (status, body) = send(&app, "GET", "/v1/mounts/finance/reports", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["snapshot_id"], 1);
-    let fields = body["schema"].as_array().unwrap();
+    assert_eq!(body["status"]["phase"], "ready");
+    assert_eq!(body["status"]["snapshot_id"], 1);
+    let fields = body["status"]["schema"].as_array().unwrap();
     assert_eq!(fields[0]["name"], "id");
     assert_eq!(fields[0]["type"], "int64");
     assert_eq!(fields[0]["nullable"], false);
     assert_eq!(fields[2]["type"], "list[float32]");
-    assert_eq!(body["stats"]["total_data_files"], 1);
-    assert_eq!(body["stats"]["total_records"], 3);
+    assert_eq!(body["status"]["stats"]["total_data_files"], 1);
+    assert_eq!(body["status"]["stats"]["total_records"], 3);
 
     // Listing stays metadata-only: no per-mount probing.
     let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body[0].get("snapshot_id").is_none());
+    assert!(body[0]["status"].get("snapshot_id").is_none());
 }
 
 #[tokio::test]
@@ -538,5 +539,5 @@ async fn iceberg_mount_get_maps_resolution_failures() {
     assert_eq!(status, StatusCode::CREATED);
     let (status, body) = send(&app, "GET", "/v1/mounts/auto", None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["snapshot_id"], 1);
+    assert_eq!(body["status"]["snapshot_id"], 1);
 }

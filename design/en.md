@@ -176,32 +176,21 @@ Response (`201 Created`):
 {
   "path": "/finance/reports",
   "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
   "format": "iceberg",
-  "status": "ready",
-  "revision": "8f14e45fceea167a5a36dedd4bea2543",
-  "created_at": 1793404800,
-  "updated_at": 1793404900,
-  "snapshot_id": 8392104928193821,
+  "status": { "phase": "ready" },
   "vector_schema": {
     "column": "embedding",
-    "dimension": 1536,
     "metric": "cosine"
   },
-  "schema": {
-    "fields": [
-      { "name": "doc_id", "type": "string", "nullable": false },
-      { "name": "title", "type": "string", "nullable": true },
-      { "name": "year", "type": "int32", "nullable": true },
-      { "name": "department", "type": "string", "nullable": true },
-      { "name": "embedding", "type": "fixed_size_list[1536, float32]", "nullable": false }
-    ]
-  },
-  "stats": {
-    "total_data_files": 16,
-    "total_records": 1200000
-  }
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
+
+Following the Kubernetes resource shape, everything the client declared lives at the top level and everything the server observes lives under `status`. Writing or listing a Mount does not touch the table, so `status` carries only `phase`; `GET /v1/mounts/{*path}` resolves the table and fills the observed state in.
 
 #### Get Mount metadata
 
@@ -209,7 +198,39 @@ Response (`201 Created`):
 GET /v1/mounts/{*path}
 ```
 
-Returns `200 OK` with the schema and status payload shown above.
+Returns `200 OK` with the published mapping plus, under `status`, the observed table state for formats with a reader: `snapshot_id`, `schema`, and `stats` — computed on read from object storage, never persisted. Formats without a reader (`parquet`, `milvus_backup`) and `auto` mounts whose subpath holds no table metadata keep `status` at `phase` only. An `iceberg` mount whose subpath holds no table answers `404 Not Found`; a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`.
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "status": {
+    "phase": "ready",
+    "snapshot_id": 8392104928193821,
+    "schema": [
+      { "name": "doc_id", "type": "string", "nullable": false },
+      { "name": "title", "type": "string", "nullable": true },
+      { "name": "year", "type": "int32", "nullable": true },
+      { "name": "department", "type": "string", "nullable": true },
+      { "name": "embedding", "type": "list[float32]", "nullable": true }
+    ],
+    "stats": {
+      "total_data_files": 16,
+      "total_records": 1200000
+    }
+  },
+  "vector_schema": {
+    "column": "embedding",
+    "metric": "cosine"
+  },
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
+}
+```
 
 #### List Mounts
 
@@ -217,7 +238,7 @@ Returns `200 OK` with the schema and status payload shown above.
 GET /v1/mounts
 ```
 
-Returns `200 OK` with a JSON array of every active mount, ordered by logical path. Each element is the payload of the single-mount GET (currently the published mapping; snapshot, schema and stats fields arrive with the table-format readers):
+Returns `200 OK` with a JSON array of every active mount, ordered by logical path. Listing is metadata-only: no per-mount table probing, so `status` carries only `phase` (the observed fields arrive on the single-mount GET):
 
 ```json
 [
@@ -226,7 +247,7 @@ Returns `200 OK` with a JSON array of every active mount, ordered by logical pat
     "source": "corp-lakehouse",
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
-    "status": "ready",
+    "status": { "phase": "ready" },
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",

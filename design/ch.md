@@ -176,32 +176,21 @@ PUT /v1/mounts/finance/reports
 {
   "path": "/finance/reports",
   "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
   "format": "iceberg",
-  "status": "ready",
-  "revision": "8f14e45fceea167a5a36dedd4bea2543",
-  "created_at": 1793404800,
-  "updated_at": 1793404900,
-  "snapshot_id": 8392104928193821,
+  "status": { "phase": "ready" },
   "vector_schema": {
     "column": "embedding",
-    "dimension": 1536,
     "metric": "cosine"
   },
-  "schema": {
-    "fields": [
-      { "name": "doc_id", "type": "string", "nullable": false },
-      { "name": "title", "type": "string", "nullable": true },
-      { "name": "year", "type": "int32", "nullable": true },
-      { "name": "department", "type": "string", "nullable": true },
-      { "name": "embedding", "type": "fixed_size_list[1536, float32]", "nullable": false }
-    ]
-  },
-  "stats": {
-    "total_data_files": 16,
-    "total_records": 1200000
-  }
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
 }
 ```
+
+沿用 Kubernetes 的资源形状：客户端声明的一切都在顶层，服务端观测到的一切都放在 `status` 里。写入与列出 Mount 不会触碰表，因此 `status` 只带 `phase`；`GET /v1/mounts/{*path}` 解析表并填入观测状态。
 
 #### 获取 Mount 元数据
 
@@ -209,7 +198,39 @@ PUT /v1/mounts/finance/reports
 GET /v1/mounts/{*path}
 ```
 
-响应为 `200 OK`，包含上述 schema 和状态信息。
+响应为 `200 OK`，包含已发布的映射信息，并在 `status` 下附上有读取器格式的观测表状态：`snapshot_id`、`schema` 和 `stats`——读取时从对象存储现算、不落盘。没有读取器的格式（`parquet`、`milvus_backup`）以及 subpath 下没有表元数据的 `auto` mount，`status` 只保留 `phase`。`iceberg` mount 的 subpath 下没有表时返回 `404 Not Found`；向量列不是表 schema 中的 `list<float32>` 字段时返回 `400 Bad Request`。
+
+```json
+{
+  "path": "/finance/reports",
+  "source": "corp-lakehouse",
+  "subpath": "finance/quarterly_reports",
+  "format": "iceberg",
+  "status": {
+    "phase": "ready",
+    "snapshot_id": 8392104928193821,
+    "schema": [
+      { "name": "doc_id", "type": "string", "nullable": false },
+      { "name": "title", "type": "string", "nullable": true },
+      { "name": "year", "type": "int32", "nullable": true },
+      { "name": "department", "type": "string", "nullable": true },
+      { "name": "embedding", "type": "list[float32]", "nullable": true }
+    ],
+    "stats": {
+      "total_data_files": 16,
+      "total_records": 1200000
+    }
+  },
+  "vector_schema": {
+    "column": "embedding",
+    "metric": "cosine"
+  },
+  "cache_policy": { "metadata_ttl_seconds": 300 },
+  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "created_at": 1793404800,
+  "updated_at": 1793404900
+}
+```
 
 #### 列出 Mount
 
@@ -217,7 +238,7 @@ GET /v1/mounts/{*path}
 GET /v1/mounts
 ```
 
-响应为 `200 OK`，返回全部活跃挂载的 JSON 数组，按逻辑路径排序。每个元素与单个 Mount 的 GET 载荷相同（当前只含已发布的映射信息；快照、schema 与统计字段将随表格式读取器一同提供）：
+响应为 `200 OK`，返回全部活跃挂载的 JSON 数组，按逻辑路径排序。列表只含元数据、不逐个探测表，因此 `status` 只带 `phase`（观测字段在单个 Mount 的 GET 中返回）：
 
 ```json
 [
@@ -226,7 +247,7 @@ GET /v1/mounts
     "source": "corp-lakehouse",
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
-    "status": "ready",
+    "status": { "phase": "ready" },
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
