@@ -84,7 +84,7 @@ PUT /v1/sources/{source_name}
 {
   "source_name": "corp-lakehouse",
   "provider": "s3",
-  "status": "ready",
+  "status": { "phase": "ready" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
@@ -112,7 +112,7 @@ GET /v1/sources
   {
     "source_name": "corp-lakehouse",
     "provider": "s3",
-    "status": "ready",
+    "status": { "phase": "ready" },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,
     "updated_at": 1793404900

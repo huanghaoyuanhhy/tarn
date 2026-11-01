@@ -161,14 +161,14 @@ The first registration answers `201 Created`, updates answer `200 OK`, and respo
 {
   "source_name": "s3-prod",
   "provider": "s3",
-  "status": "ready",
+  "status": { "phase": "ready" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
 }
 ```
 
-`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. `DELETE` answers `204 No Content` and replaces the record with a tombstone whose spec (and credentials) are cleared; re-registering the same name later replaces the tombstone with a new revision, so stale writers of the old incarnation cannot revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
+`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. As with Mounts, the server-observed state lives under the `status` object (`phase` only for Sources today). `DELETE` answers `204 No Content` and replaces the record with a tombstone whose spec (and credentials) are cleared; re-registering the same name later replaces the tombstone with a new revision, so stale writers of the old incarnation cannot revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
 
 ### 2. Mount a Source subpath
 

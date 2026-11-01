@@ -84,7 +84,7 @@ Response (`201 Created` / `200 OK`):
 {
   "source_name": "corp-lakehouse",
   "provider": "s3",
-  "status": "ready",
+  "status": { "phase": "ready" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
@@ -112,7 +112,7 @@ Returns `200 OK` with a JSON array of every registered Source, ordered by name:
   {
     "source_name": "corp-lakehouse",
     "provider": "s3",
-    "status": "ready",
+    "status": { "phase": "ready" },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,
     "updated_at": 1793404900

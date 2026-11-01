@@ -160,14 +160,14 @@ curl -X PUT http://localhost:8080/v1/sources/s3-prod \
 {
   "source_name": "s3-prod",
   "provider": "s3",
-  "status": "ready",
+  "status": { "phase": "ready" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
 }
 ```
 
-`GET` 会对配置的后端做连通性探测（对其根前缀执行一次 list），可达时返回 `200 OK` 与相同结构，探测失败返回 `503 Service Unavailable`。`DELETE` 返回 `204 No Content`，并把记录替换为 `spec`（连同凭证）被清空的 tombstone；同名重建会用新 revision 替换 tombstone，旧 incarnation 的写入者无法复活旧实体。错误响应为 `{"error": "<code>", "message": "..."}`，code 取值 `invalid_input`、`not_found`、`conflict`、`unavailable` 和 `internal`。
+`GET` 会对配置的后端做连通性探测（对其根前缀执行一次 list），可达时返回 `200 OK` 与相同结构，探测失败返回 `503 Service Unavailable`。与 Mount 一致，服务端观测的状态放在 `status` 对象里（当前 Source 只有 `phase`）。`DELETE` 返回 `204 No Content`，并把记录替换为 `spec`（连同凭证）被清空的 tombstone；同名重建会用新 revision 替换 tombstone，旧 incarnation 的写入者无法复活旧实体。错误响应为 `{"error": "<code>", "message": "..."}`，code 取值 `invalid_input`、`not_found`、`conflict`、`unavailable` 和 `internal`。
 
 ### 2. 挂载 Source 子路径
 

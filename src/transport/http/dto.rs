@@ -11,14 +11,22 @@ use tarn_core::schema::DataType;
 
 use crate::service::MountView;
 
+/// Source identity and provider kind as published in the catalog; observed
+/// state lives under `status` (the k8s status analogue). The connectivity
+/// probe fills nothing beyond `phase` today.
 #[derive(Debug, Serialize)]
 pub struct SourceResponse {
     pub source_name: String,
     pub provider: &'static str,
-    pub status: &'static str,
+    pub status: SourceStatusResponse,
     pub revision: String,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceStatusResponse {
+    pub phase: &'static str,
 }
 
 impl SourceResponse {
@@ -27,7 +35,7 @@ impl SourceResponse {
         Self {
             source_name: entity.name.as_str().to_owned(),
             provider: entity.spec.provider_name(),
-            status: "ready",
+            status: SourceStatusResponse { phase: "ready" },
             revision: entity.revision.clone(),
             created_at: entity.created_at,
             updated_at: entity.updated_at,

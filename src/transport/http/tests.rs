@@ -81,7 +81,7 @@ async fn source_crud_round_trip_over_http() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["source_name"], "s3-prod");
     assert_eq!(body["provider"], "ram");
-    assert_eq!(body["status"], "ready");
+    assert_eq!(body["status"]["phase"], "ready");
     assert!(
         body["revision"]
             .as_str()
@@ -125,7 +125,7 @@ async fn source_crud_round_trip_over_http() {
     // Re-registering a deleted name recreates it with 201.
     let (status, body) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["status"], "ready");
+    assert_eq!(body["status"]["phase"], "ready");
 }
 
 #[tokio::test]
