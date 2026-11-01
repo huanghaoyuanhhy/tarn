@@ -208,7 +208,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 
 `subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
 
-`GET /v1/mounts/{*path}` returns the same body; `DELETE` answers `204 No Content` and replaces the record with a tombstone. Re-mounting a deleted path replaces the tombstone with a new revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
+`GET /v1/mounts/{*path}` adds the observed table state to the body for formats with a reader: `snapshot_id`, `schema` (rendered field types such as `list[float32]`), and `stats` (`total_data_files`, `total_records`), computed on read from object storage and never persisted; they are omitted for `parquet` and `milvus_backup` mounts. An `iceberg` mount whose subpath holds no table answers `404 Not Found`, and a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`. `DELETE` answers `204 No Content` and replaces the record with a tombstone. Re-mounting a deleted path replaces the tombstone with a new revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
 
 ### 3. Execute a Search (planned)
 

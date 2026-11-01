@@ -61,18 +61,33 @@ impl SampleTable {
     }
 }
 
-const FIXTURE_BUCKET: &str = "fixture-bucket";
-
-/// Generate the sample table.
+/// Generate the sample table under the default `s3://fixture-bucket` base.
 ///
 /// # Panics
 /// Panics on writer failures; fixtures are expected to be infallible.
 pub async fn sample_table() -> SampleTable {
+    sample_table_at("s3://fixture-bucket").await
+}
+
+/// Generate the sample table whose URIs share one location base.
+///
+/// The base is everything before the table path: `s3://bucket` for object
+/// storage, or `file:///some/root` for local-directory testing. With an
+/// empty base the URIs are scheme-less keys.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+pub async fn sample_table_at(location_base: &str) -> SampleTable {
+    let prefix = if location_base.is_empty() {
+        String::new()
+    } else {
+        format!("{location_base}/")
+    };
     let file_io = FileIO::new_with_memory();
     let schema = fixture_schema();
 
-    let manifest_uri = format!("s3://{FIXTURE_BUCKET}/table/metadata/manifest-1.avro");
-    let list_uri = format!("s3://{FIXTURE_BUCKET}/table/metadata/snap-1.avro");
+    let manifest_uri = format!("{prefix}table/metadata/manifest-1.avro");
+    let list_uri = format!("{prefix}table/metadata/snap-1.avro");
 
     let output = file_io.new_output(&manifest_uri).expect("fixture output");
     let mut writer = ManifestWriterBuilder::new(
@@ -87,7 +102,7 @@ pub async fn sample_table() -> SampleTable {
     let nulls = HashMap::from([(2, 1u64)]);
     let data_file = DataFileBuilder::default()
         .content(DataContentType::Data)
-        .file_path(format!("s3://{FIXTURE_BUCKET}/table/data/part-a.parquet"))
+        .file_path(format!("{prefix}table/data/part-a.parquet"))
         .file_format(DataFileFormat::Parquet)
         .record_count(3)
         .file_size_in_bytes(1024)
@@ -119,14 +134,14 @@ pub async fn sample_table() -> SampleTable {
             .await
             .expect("fixture bytes");
         let key = uri
-            .strip_prefix(&format!("s3://{FIXTURE_BUCKET}/"))
+            .strip_prefix(&prefix)
             .expect("fixture URI");
         objects.push((key.to_owned(), bytes.to_vec()));
     }
 
     SampleTable {
         table_root: "table".into(),
-        metadata: metadata_document(FIXTURE_BUCKET),
+        metadata: metadata_document(&prefix),
         objects,
     }
 }
@@ -152,11 +167,11 @@ fn fixture_schema() -> SchemaRef {
 }
 
 /// Hand-written v2 metadata document referencing the fixture manifests.
-fn metadata_document(bucket: &str) -> Value {
+fn metadata_document(prefix: &str) -> Value {
     json!({
         "format-version": 2,
         "table-uuid": "b58eed55-759b-4d1a-9c34-6e165745e2b0",
-        "location": format!("s3://{bucket}/table"),
+        "location": format!("{prefix}table"),
         "last-sequence-number": 0,
         "last-updated-ms": 1_700_000_000_000i64,
         "last-column-id": 4,
@@ -182,7 +197,7 @@ fn metadata_document(bucket: &str) -> Value {
             "snapshot-id": 1,
             "sequence-number": 0,
             "timestamp-ms": 1_700_000_000_000i64,
-            "manifest-list": format!("s3://{bucket}/table/metadata/snap-1.avro"),
+            "manifest-list": format!("{prefix}table/metadata/snap-1.avro"),
             "summary": {"operation": "append"}
         }]
     })

@@ -207,7 +207,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 
 `subpath` 可省略，默认为 Source 根路径；必须是相对路径，且不含空段、`.` 或 `..`。`format` 支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`（默认）；距离度量支持 `cosine`（默认）、`l2` 和 `ip`。`metadata_ttl_seconds` 为 `-1` 表示元数据固定缓存、不过期。逻辑路径必须规范：不含空段、`.` 或 `..`，也不允许尾部斜杠。
 
-`GET /v1/mounts/{*path}` 返回相同内容；`DELETE` 返回 `204 No Content` 并用 tombstone 替换记录。重新挂载已删除的路径会用新 revision 替换 tombstone；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
+`GET /v1/mounts/{*path}` 会在响应中附加有读取器格式的观测表状态：`snapshot_id`、`schema`（渲染后的字段类型，如 `list[float32]`）和 `stats`（`total_data_files`、`total_records`）——这些在读取时从对象存储现算、不落盘；`parquet` 与 `milvus_backup` mount 省略这些字段。`iceberg` mount 的 subpath 下没有表时返回 `404 Not Found`，向量列不是表 schema 中的 `list<float32>` 字段时返回 `400 Bad Request`。`DELETE` 返回 `204 No Content` 并用 tombstone 替换记录。重新挂载已删除的路径会用新 revision 替换 tombstone；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
 
 ### 3. 执行检索（规划中）
 

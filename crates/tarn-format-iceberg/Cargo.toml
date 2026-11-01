@@ -23,5 +23,9 @@ test-fixtures = []
 tarn-format-iceberg = { path = ".", features = ["test-fixtures"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
+[[example]]
+name = "seed_iceberg"
+required-features = ["test-fixtures"]
+
 [lints]
 workspace = true
