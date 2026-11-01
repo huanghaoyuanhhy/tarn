@@ -1,0 +1,361 @@
+# Tarn Search 执行设计
+
+[English](search.md)
+
+状态：草稿。本文设计 search 数据平面 —— `tarn-query` 与 `tarn-format-parquet`
+两个 crate —— 以 DuckDB 的执行模型为参照。API 契约见 [MVP 设计](ch.md)
+§3.3/§4；本文所填充的 crate 草图见[架构文档](arch.zh-CN.md) §4。
+
+## 1. 范围与问题形态
+
+已存在的输入：
+
+- `SearchQuery { vector, top_k, filter, columns }` 与 `Filter` AST
+  （`tarn-core/query.rs`），以及 `SearchHit { id, score, fields }`。
+- `MountSpec.vector_schema`（`VectorSchema { column, metric }`，metric =
+  cosine 默认、l2、ip）与 `CachePolicy`（`tarn-core/mount.rs`）。
+- `IcebergReader::current_snapshot` → `TableSnapshot { schema, data_files }`
+  附带文件级 `FileStatistics`（min/max 边界、null 计数）—— 剪枝的原料。
+
+引擎是**暴力向量扫描**：能用统计剪枝的先剪枝，只取查询需要的列，向量化地算距离，
+维护有界 Top-K，最后只为存活的 k 行取投影列。这是有意把 DuckDB 交给普通 scan
+的角色复刻过来：执行模型（而非 ANN 索引）是正确性与性能的基线。规划中的索引平面
+（不可变 segment、manifest、`current` 指针）以后作为同一接缝之后的另一种扫描源接入
+（§14）。
+
+成本模型让管线的优先级落到实处。一百万条 768 维 f32 向量约 2.9 GB 原始向量数据；
+Parquet 对浮点负载压缩率很差（约 1.2–1.5×），所以对象存储上一次全量无过滤扫描是
+数秒到数十秒的 I/O，kernel 再快也改变不了。本设计的所有内容服务于三个目标，按序：
+取更少的字节（剪枝、列投影、延迟物化），让在途字节重叠起来（有界并行泵），让 CPU
+侧自动向量化且对缓存友好从而永远不成为瓶颈。
+
+## 2. 从 DuckDB 拿什么 —— 不拿什么
+
+| DuckDB 概念 | Tarn 决策 |
+| --- | --- |
+| 向量化引擎：固定尺寸 `Vector` 组成的 `DataChunk`（2048） | `RowBatch`：一个 row group 切片 —— 向量列为扁平 `f32` 值 + 每行偏移，过滤列为类型化数组 |
+| 过滤后的 selection vector | 每批行掩码（`u64` bitset），AND/OR/NOT 按位组合，先于距离 kernel 压缩成 selection |
+| Morsel 驱动并行（管线内数据并行） | 每文件一个 async 任务顺序走 row group；row group 内按固定行数切片（"morsel"）；并发由任务数与在途字节数约束 |
+| 管线与管线中断型 sink | 每个 morsel 一条迷你管线：取数 → 过滤 → 距离 → 沉入本地有界 Top-K 堆；最后全局归并 |
+| Top-N 阈值收紧 | 堆内阈值削减堆操作；跨任务共享原子阈值是后续实测项（它省不掉距离计算，§8） |
+| Zone map（row group min/max） | 两级共用一个求值器：Iceberg manifest 边界（文件级、JSON 类型）与 Parquet footer min/max（row-group 级、类型化）；page index 是未来的第三级 |
+| 延迟物化 | 负载列与命中 id 只为最终 k 行取（§9） |
+| 基线 SIMD、无运行时分派（自动向量化；速度来自执行模型） | 距离 kernel 是多累加器分块循环 —— 无 `unsafe`、无 `target_feature`、无 nightly（§7） |
+
+有意**不**拿：拉取式 volcano 循环（延迟主导的对象存储需要的是带扇出的 async 推泵，
+不是同步拉取链）、通用表达式引擎（`Filter` AST 就是全部语法）、join/聚合/spill
+（Top-K 受 k 约束、极小）、代码生成。一个引擎、一种查询形态 —— 做扎实。
+
+## 3. Crate 划分与依赖规则
+
+```text
+tarn-core        + FileStatistics、DataFileInfo（自 tarn-format-iceberg 迁入）、
+                   MountSpec.id_column（§9）—— 纯词汇，不加依赖
+tarn-query (新)  | plan / prune / filter / batch / source / scan /
+                 | distance / topk / project / search
+                 └─ 依赖：tarn-core
+tarn-format-parquet (新)
+                 | 基于 object store 的 footer + column chunk 读取器，
+                 | 实现 tarn-query 的扫描接缝
+                 └─ 依赖：tarn-query、tarn-storage、tarn-core
+tarn-storage     + ObjectStore::read_range（HTTP 字节区间读）
+tarn-format-iceberg  行为不变；把迁走的类型改为引用 tarn-core
+root crate       + SearchService（与 MountService 并列的组合层）、POST /v1/search
+```
+
+依赖方向遵循架构文档的规则：格式适配器"暴露面向查询的规划/扫描接口"——执行契约
+（`RowBatch`、扫描接缝）归消费者 `tarn-query` 所有，Parquet 适配器去实现它。分派是
+静态的 —— 执行器对接缝泛型 —— 不引入 `dyn`/`async-trait`，遵守架构文档"避免泛滥的
+`Arc<dyn Trait>`"。组合关系（哪种 mount 用哪个扫描器）留在 root crate，直到
+`tarn-namespace` 落地。
+
+两点值得明说的推论：
+
+- `FileStatistics` 与 `DataFileEntry` 是被另一个 crate 的规划层消费的格式中立数据，
+  所以迁入 `tarn-core`（`DataFileEntry` 更名 `DataFileInfo`）。`TableSnapshot` 留在
+  `tarn-format-iceberg` —— 它承载 Iceberg 快照语义 —— 查询层只接收
+  `schema + Vec<DataFileInfo>`。
+- 执行器永远接触不到凭证：view 携带 `DataPlane` 为已解析 Source 构建的
+  `ObjectStore`（§4.1）。
+
+## 4. 请求作用域 view 与两层 reader 接缝
+
+search 落在两层职责清晰的 reader 之上。这就是本设计的"reader 抽象"：元数据 reader
+决定*哪些文件可见*，数据 reader 决定*字节如何变成类型化的行*。两者之间还有一个
+塑造它们形态的契约：请求作用域 view。
+
+### 4.1 请求作用域 view（`ResolvedMount`）
+
+一个请求在入口处对 mount 恰好解析一次：catalog mount 记录 → Source 记录 → 格式
+reader → 快照。产物是一个自包含的 view，拥有执行所需的一切、也只有这些：
+
+```rust
+/// 每请求解析一次；此后不可变；随请求生灭。
+pub struct ResolvedMount {
+    pub spec: MountSpec,           // 解析时克隆：向量列、metric、id 列
+    pub snapshot_id: Option<i64>,
+    pub schema: Schema,
+    pub files: Vec<DataFileInfo>,  // 该快照的存活数据文件 + 统计
+    pub store: ObjectStore,        // 已解析 Source 的数据平面 operator
+}
+```
+
+它的生命周期属于请求，并由此推出两条性质。
+
+**对整个请求不可变。** view 持有的是克隆来的纯数据 —— 一份 spec、一份 schema、
+一份已解析的文件列表。它背后的 Iceberg 快照是不可变的（writer 提交新快照，但从不
+改动已解析快照引用的文件），view 手里的 `ObjectStore` 句柄也保证即便 Source 被重
+注册、`DataPlane` 缓存在请求中途逐出旧条目，operator 依然存活。因此并发的
+unmount、Source 更新、表提交都改变不了在途请求读到的东西 —— 与 Mount DELETE
+文档化的契约一致（"已解析 mount 的查询可以带着内存中的映射跑完"）。唯一残余的
+暴露面在 Tarn 控制之外：外部引擎做过期清理时可能删掉正被读取的数据文件；
+Iceberg 的 min-snapshot-age 是湖侧的守护。
+
+**执行过程绝不二次解析。** 从 view 开始，任何代码路径都不再触碰 catalog、Source
+记录或 `DataPlane`：reader 经 `view.store` 打开文件，规划消费 `view.files` 与
+`view.schema`，Top-K/投影阶段看不到别的。这让执行器在没有 catalog 的情况下可测，
+也是索引平面将来整体替换的接缝（§14）。
+
+所有解析失败 —— 请求级（mount 不存在、catalog 存储故障）与观测态（Source 缺失、
+表缺失、向量列非法、元数据损坏、存储不可达）—— 都在构造时浮出。此后执行只会因
+扫描/存储错误失败（§10）。
+
+view 是元数据量级（上千个文件也只有 KB 级），所以每请求解析、不做缓存是可行的；
+`CachePolicy` TTL 缓存（§15）是与 Mount GET 共享的延迟优化，快照是现读还是缓存
+命中，契约不变。
+
+### 4.2 元数据 reader（已有）
+
+`IcebergReader::current_snapshot` 已经产出 schema、当前快照的存活数据文件及其统计；
+view 构造（§4.1）恰好就是这一次调用加上背后的 Source/store 解析。裸 `parquet`
+Mount 以后通过列 key + 读 footer 产出同样的 `Vec<DataFileInfo>` —— 扫描层永远
+不知道 view 的文件列表是谁产的。
+
+### 4.3 数据 reader（新：`tarn-format-parquet`）
+
+只有一个具体 reader，因为被扫描的文件一律是 Parquet，与表格式无关（Iceberg 的数据
+文件就是 Parquet；`milvus_backup` 也写 Parquet）。reader 经 view 的 `ObjectStore`
+（§4.1）打开，不携带任何其他上下文。契约：
+
+```rust
+/// 元数据趟：footer → row-group 布局、每列 chunk 的
+/// 字节区间（offset/len）与用于 row-group 剪枝的类型化 min/max。
+pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
+
+/// 扫描趟：一个 row-group 切片作为 RowBatch —— 向量列加上计划点名的过滤列。
+/// 字典编码还原为普通值；可空性显式表达。
+pub fn scan_batch(&mut self, row_group: usize, rows: Range<u64>,
+                  columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
+
+/// 投影趟：k 个存活行在 id 与负载列上的值。
+pub fn fetch_rows(&mut self, row_group: usize, rows: &[u64],
+                  columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
+```
+
+（确切的 async trait 形态 —— 泛型执行器上的 AFIT —— 实现时定夺；接缝保持静态分派。）
+
+要紧的实现注记：
+
+- **字节区间读，而非流式。** footer = 对象末尾 1KB；column chunk 用
+  `ObjectStore::read_range` GET 取回，以内存 `Bytes` 交给 `parquet` crate
+  （`ChunkReader` 为 `Bytes` 实现过），由它解码页、字典/RLE 与 levels。MVP 不引入
+  Arrow：管线只需要两种列形态 —— `list<float32>` 与标量过滤/投影类型 —— 且
+  `RowBatch` 是自有词汇。逃生舱：若标量类型或 list 处理复杂度增长，再考虑该 crate
+  的 `arrow` feature 解码。
+- **`list<float32>` 解码**走标准三层 LIST 结构（def/rep levels）：`rep == 0` 划分行
+  边界，definition level 标记 null 向量（该行不参与打分）与 null 元素。旧式两层
+  LIST 以 `Unsupported` 拒绝。
+- **Page index（offset index）存在时提供子 chunk 粒度：**只取覆盖目标行区间的页
+  （§6），过滤后跳过全空的向量页。缺 index 时退化为 chunk 粒度；正确性从不依赖它。
+
+### 4.4 `RowBatch` —— Vector 的对应物
+
+```rust
+pub struct RowBatch {
+    pub rows: Range<u64>,                  // 文件内行号
+    pub vector: VectorColumn,              // values: Vec<f32>（扁平）、每行 offsets、validity
+    pub scalars: BTreeMap<String, ScalarColumn>, // 类型化数组：Bool/I32/I64/F32/F64/Str
+}
+pub struct Selection(pub Vec<u32>);        // 由行掩码压缩而来
+```
+
+过滤求值产出每批的行掩码（bitset）；AND/OR/NOT 是位运算；掩码压缩成 `Selection`，
+驱动 kernel 收集选中行的向量切片。这是 DuckDB 掩码 → selection vector 流程的复刻，
+取的是能参与逻辑组合的最简表示。
+
+## 5. 规划
+
+`plan(&ResolvedMount, query)` 在取任何字节之前完成校验与化简；此处的失败一律是请求级
+（400）：
+
+- **schema 检查：**`filter` 的每个字段与 `columns` 的每项都必须命名快照 schema 中的
+  字段；每个比较的 literal 必须能强转到该字段的 `DataType`（JSON 数值按类型 →
+  i64/f64；`null` literal 拒收 —— AST 没有 "is null" 语义）。向量列在 mount 观测时
+  已验证为 `list<float32>`。
+- **id 列**解析（§9）。
+- **文件剪枝：**边界求值器（§5.1）拿 filter 对每个文件的 `FileStatistics` 求值；
+  certainly-false 的文件在泵启动前丢弃。
+- **row-group 剪枝：**同一求值器在文件任务内对 footer min/max 求值。
+- **维度检查**发生在首个解码批次（Iceberg 的 `list<float32>` 不携带长度）：查询长度
+  ≠ 行维度 → 400。
+
+### 5.1 边界求值器（一个求值器，两种粒度）
+
+每个比较在文件/row-group 的值域上做三值逻辑 —— *certainly true / certainly false /
+unknown* —— 依据 min/max 边界（缺边界或词汇表外的值 → unknown）。组合用 Kleene 逻辑：
+`AND` 任一子项 certainly-false 即 certainly-false；`OR` 全部 certainly-false 才
+certainly-false；`NOT` 翻转 true/false。文件（或 row group）仅在 *certainly false*
+时剪枝，所以不可靠的边界永远不会丢行。Null 计数在整列皆 null 时精化 `eq`。这就是
+DuckDB 的 zone-map 逻辑用到 manifest 统计上，也正是 `FileStatistics` 用 JSON 类型的
+原因：同一个求值器经一个小 trait 即可跑在类型化的 footer min/max 上。
+
+## 6. 执行：morsel 泵
+
+```text
+             ┌─ 每文件任务（有界：min(文件数, max_tasks)）──────────────────┐
+ ScanPlan ──►│ 对每个 row group（footer 剪枝后）：                            │
+             │   取过滤列 chunk（区间读）                                    │
+             │   对每个行区间切片（约 8k 行）作为 morsel：                    │
+             │     求值 filter → 掩码 → selection                            │
+             │     取该切片的向量页（跳过全空页）                            │
+             │     对选中行跑融合距离 kernel                                 │
+             │     本地 Top-K 堆（有界、过阈值检查）                         │
+             └───────────────────────────────────────────────────────────────┘
+ 全局归并各任务堆 → k 个定位器 (file, row_group, row)
+ 延迟投影（§9）→ hits
+```
+
+- **并发模型：**DuckDB 把 morsel 调度给固定线程池；Tarn 的稀缺资源是对象存储延迟，
+  所以泵是 async 的：每文件一个任务（文件内顺序走 row group —— footer 局部性、无
+  seek），文件间并行，受任务数上限与进程级在途字节信号量（默认 64 MiB）约束，N 个
+  并发查询不会耗尽内存。文件倾斜（单个超大文件）MVP 阶段接受；宽 row group 的
+  page-index 子分片是后续项。
+- **先过滤后取数：**过滤列很窄；向量列约 D×4 B/行。先读过滤列、只为掩码非空的切片
+  取向量页，是过滤选择性强时最大的 I/O 杠杆。没有 page index 时向量 chunk 整体取回
+  —— 仍正确，只是粒度粗。
+- **计算位置：**每 morsel 的 kernel 约 1–10 ms；先在 async 任务内联执行。若并发查询
+  下尾延迟显形，再把 kernel+堆一段挪到 `spawn_blocking`（或 rayon），接缝不变 ——
+  morsel 自包含，改动是局部的。
+- **失败语义：**任一文件失败即整查询失败（MVP 不做部分结果）。取消 = 丢弃泵（客户端
+  断连、超时）；在途区间读随任务丢弃。
+
+门面把各阶段串起来，是传输层唯一看到的类型：
+
+```rust
+pub struct SearchExecutor<S: FileScannerFactory> { /* 扫描器工厂、限额 */ }
+impl SearchExecutor<_> {
+    pub async fn search(&self, mount: &ResolvedMount, query: SearchQuery)
+        -> Result<SearchResponse, SearchError>;
+}
+// SearchResponse { took_ms, total_hits, hits: Vec<SearchHit> }
+```
+
+## 7. 距离 kernel
+
+一条内部约定：**堆看到的分数永远高者更优** —— cosine 相似度与内积原样，L2 取负的
+平方距离。响应报告各 metric 的原生气值（L2 = 距离，低者更优）；排序语义属于
+metric，不属于引擎。
+
+- **融合 kernel。**每行一趟同时算 `dot(q,v)` 与 `Σv²`（两组独立累加器）。cosine =
+  `dot / √(Σq²·Σv²)`，`Σq²` 每查询算一次；L2² = `Σq² + Σv² − 2·dot`。零范数行
+  cosine 记 0 分；NaN 处理沿用 manifest 统计的先例（丢弃而非传播）。
+- **无分派的自动向量化。**kernel 采用多累加器分块形态 —— `chunks_exact(8).zip(...)`
+  配内层固定循环更新 `[f32; 8]` 累加数组 —— LLVM 会将其打包为基线 SIMD
+  （SSE2/NEON）。两个实测过的坑决定了这个形状（在本机 Zen 2 上实测，基准在
+  `.zcode/bench/`）：浮点归约永不自动向量化（精确 FP 语义禁止重结合，
+  `iter().zip().map().sum()` 保持标量）；手写 `while i + 8 <= n` 展开同样不向量化
+  （逐元素边界检查会存活并阻断向量化器）—— 只有分块形态能编出向量码。同一组测量
+  也印证了 DuckDB 立场：**形状胜过宽度**。常驻 L1 的 768 维点积：朴素标量 2.7 →
+  向量化 21.6 GFLOP/s（8×）；`target-cpu=native`（Zen 2 的 AVX2，256-bit 指令解码为
+  两个 128-bit µop）只多 ~13%。而暴力扫描真正所处的流式场景则是内存带宽墙
+  （每核 ~20 GB/s），所有向量化构建无一例外。`unsafe`/`target_feature`/nightly
+  不进工作区（`unsafe_code = forbid`）。若日后剖析需要更多，显式 `f32::mul_add`
+  可解锁 FMA（这类 CPU 带 `+fma`），`pulp` 式运行时分派是 kernel 内部的孤立改动。
+- **复杂度：**O(选中行数 × D) 浮点，受内存带宽约束。按 §1 的 I/O 数字，MVP 规模下
+  kernel 永远不是瓶颈；过滤查询按比例更便宜，因为只有选中行到达 kernel。
+
+## 8. Top-K
+
+- 每文件任务持有容量 `top_k` 的有界小顶堆，元素
+  `(internal_score, file_idx, row_idx)`；堆满后最差元素即本地阈值 —— 劣于阈值的
+  候选不入堆。以 `(file_idx, row_idx)` 做确定性 tie-break，同一查询结果稳定。
+- 全局结果归并各任务堆：至多 `文件数 × top_k` 条，微不足道。
+- **共享**的跨任务原子阈值（DuckDB 式 Top-N 收紧）只能减少堆操作 —— 距离计算照跑
+  —— 所以是实测后的后续项，不进 MVP。
+
+## 9. 延迟投影与命中 id
+
+- 堆里只有定位器，没有负载。归并后，投影趟只为恰好 k 行取 id 与请求的 `columns`
+  （`fetch_rows`，重读该 row group 的列 chunk；未来用 page index 精确定位）。同时
+  也是过滤列的投影列选择重读而非保留 —— 保留会把泵的内存与投影宽度耦合，MVP 无益。
+- **命中 id：**`SearchHit.id` 需要来源。提议：`MountSpec` 增加可选 `id_column`
+  （与向量列同规则校验：必须命名一个 String 字段）。默认：schema 首个 non-nullable
+  `String` 字段；不存在则 id 用定位器 `"{file}#{row}"`。§15 列为决策项 —— 备选是
+  把它设为必填。
+
+## 10. HTTP 表面与错误映射
+
+处理器：解析 mount（`MountService::view` 路径），执行，映射。
+
+请求级失败沿用既有类别：
+
+| 失败 | 类别 | HTTP |
+| --- | --- | --- |
+| mount 路径不在 catalog | `NotFound` | 404 |
+| Iceberg mount 下没有表元数据（`auto` 且尚无表） | `NotFound` | 404 |
+| 维度不匹配、未知过滤字段/列、坏 literal、坏 AST | `InvalidInput` | 400 |
+| Source 已删除；对象存储不可达 | `Unavailable` | 503 |
+| 观测时向量列非法、元数据损坏或不支持 | `Internal` | 500 |
+
+一处与 Mount GET 状态语义决策的有意分歧：Mount GET 对观测到的表故障返回 200 +
+`status.phase`，因为检视就是它的目的；**search 则让请求失败**，因为对 search 客户端
+而言，空的 200 与"无命中"无法区分，会污染召回指标。错误体保持 `{"error", "message"}`
+形态。§15 存疑，若可观测性的论点在此也应胜出则可翻转。
+
+## 11. 可观测性
+
+每查询一个 `tracing` span 带计数：`files_total/files_scanned`、
+`row_groups_scanned`、`rows_scanned/rows_selected`、`bytes_read`、阶段耗时
+（plan/scan/merge/project），响应带 `took_ms`。按架构文档，任何每请求缓存状态都
+不是权威态 —— 只做计数。
+
+## 12. 测试
+
+- **kernel oracle：**每个 kernel 对拍朴素标量参考实现（保序求和），容差比较。
+- **管线 oracle：**测试内暴力参考执行器（单线程、无剪枝、无延迟物化）与真实引擎在
+  随机 fixture 上对拍 —— "过滤后 Top-K 等于暴力 Top-K"这一性质就是正确性契约。
+- **fixture：**dev-deps 用 `parquet` crate 的 writer 写 Parquet（字典/RLE 变体、
+  null、page index 开关），经既有 `ram`/fs store fixture 播种。
+- **在线套件：**RustFS/S3 条件写套件获得区间读姊妹篇（字节区间正确性、page index
+  在场），因为 `read_range` 开始承重。
+
+## 13. 实施顺序
+
+1. `tarn-storage`：`read_range`（+ 测试）。
+2. `tarn-core`：迁移 `FileStatistics`/`DataFileInfo`；`MountSpec.id_column`。
+3. `tarn-format-parquet`：footer/`FileLayout`、chunk 读取、`list<f32>` + 标量解码为
+   `RowBatch`（批次类型先落 `tarn-query`）。
+4. `tarn-query`：filter/plan/prune + 单文件单线程扫描 → Top-K，对拍 oracle。
+5. `tarn-query`：泵（多文件、有界）、归并、投影、门面。
+6. Root：`SearchService`、路由、DTO、错误映射、测试。
+7. 性能后续项，逐项实测：page-index 子区间与空页跳过、row-group 分片、共享阈值、
+   kernel 调优。
+
+## 14. 索引平面接入
+
+接缝的选法让未来的索引平面只换源头、不换引擎：不可变 segment（向量 + 预计算范数 +
+每 segment manifest）实现同一个扫描器契约；segment 选择取代文件剪枝；`current`
+指针 CAS 提供新鲜度，正如本设计的快照解析。暴力扫描留作回退引擎与索引服务的正确性
+oracle。细节见未来文档。
+
+## 15. 存疑项
+
+1. **search 的观测失败状态** —— 让请求失败（本文推荐）还是为对齐 Mount GET 返回
+   200 + `status.phase`。
+2. **`id_column`** —— 可选加默认首字符串列（提议）还是 Mount 必填。
+3. **新鲜度/TTL** —— Mount GET 与 search 共享的快照缓存语义
+   （`metadata_ttl_seconds`、`-1` 固定）；牵涉"current"快照可容忍多旧。
+4. **配置面** —— 并发旋钮（最大任务数、在途字节、超时）做成 `[search]` TOML 段还是
+   MVP 用内部常量。
+5. **规模天花板** —— 对象存储上的暴力扫描在多大语料后不可接受，这决定索引平面的
+   优先级。

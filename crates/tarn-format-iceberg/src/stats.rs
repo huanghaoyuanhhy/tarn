@@ -4,23 +4,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use iceberg::spec::{DataFile, Datum, PrimitiveType, Schema as IcebergSchema, Type};
-use serde::{Deserialize, Serialize};
+use tarn_core::data::FileStatistics;
 use tarn_core::schema::{DataType, Field, Schema};
 
 use crate::error::{ReaderError, Result};
-
-/// Per-file field statistics normalized for pruning: lower/upper bounds keyed
-/// by field name with JSON-encoded scalar values, and null counts. Fields
-/// without bounds in the manifest are absent from the maps.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
-pub struct FileStatistics {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub lower_bounds: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub upper_bounds: BTreeMap<String, serde_json::Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub null_counts: BTreeMap<String, u64>,
-}
 
 /// Map an Iceberg schema onto the format-neutral schema vocabulary.
 ///

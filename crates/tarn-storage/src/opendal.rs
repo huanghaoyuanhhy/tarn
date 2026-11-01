@@ -76,6 +76,20 @@ pub enum StoreError {
     Task(String),
 }
 
+impl StoreError {
+    /// Whether the backend rejected the requested byte range because it
+    /// exceeds the object's length. Range readers (the Parquet footer probe)
+    /// use this to classify a declared size that does not match the stored
+    /// object as corrupt data rather than an outage.
+    #[must_use]
+    pub fn is_range_not_satisfiable(&self) -> bool {
+        matches!(
+            self,
+            Self::Backend(err) if err.kind() == ErrorKind::RangeNotSatisfied
+        )
+    }
+}
+
 /// Build the `OpenDAL` operator for any supported provider. Fails fast on
 /// structurally invalid provider configuration; never touches the network.
 ///
@@ -278,6 +292,54 @@ impl ObjectStore {
         }
     }
 
+    /// Read a byte range of an object. The data plane's range-read primitive:
+    /// Parquet footers and column chunks are fetched as `read_range` GETs
+    /// instead of whole-object reads.
+    ///
+    /// `start` is inclusive and `end` exclusive, clamped to the object length;
+    /// a missing object is a backend `NotFound` error, since range reads target
+    /// data files that a resolved snapshot already promises to exist.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures.
+    pub async fn read_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>, StoreError> {
+        let options = ReadOptions {
+            range: (start..end).into(),
+            ..ReadOptions::default()
+        };
+        match &*self.inner {
+            StoreInner::Native(operator) => Ok(operator.read_options(key, options).await?.to_vec()),
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.shared().await?;
+                Ok(operator.read_options(key, options).await?.to_vec())
+            }
+        }
+    }
+
+    /// The stored object's length, or `None` when the object is missing.
+    /// Range readers use it instead of trusting a table format's declared
+    /// file size, which is advisory and can drift from the stored bytes.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures.
+    pub async fn stat_size(&self, key: &str) -> Result<Option<u64>, StoreError> {
+        match &*self.inner {
+            StoreInner::Native(operator) => match operator.stat(key).await {
+                Ok(metadata) => Ok(Some(metadata.content_length())),
+                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err.into()),
+            },
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
+                let _lease = guard.shared().await?;
+                match operator.stat(key).await {
+                    Ok(metadata) => Ok(Some(metadata.content_length())),
+                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(err.into()),
+                }
+            }
+        }
+    }
+
     /// List every object key under `prefix`, recursively. Used by catalog
     /// enumeration; normal entity reads never list.
     ///
@@ -431,6 +493,7 @@ async fn lock_file(lock_path: &Path, shared: bool) -> Result<std::fs::File, Stor
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarn_core::source::FsProviderConfig;
 
     #[test]
     fn conditional_write_failures_map_to_the_retryable_conflict_category() {
@@ -469,5 +532,54 @@ mod tests {
             map_write_result::<()>(Err(denied), false),
             Err(StoreError::Backend(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn read_range_returns_exact_slices() {
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        store
+            .create_new("data/blob", &(0u8..=255).collect::<Vec<u8>>())
+            .await
+            .unwrap();
+
+        assert_eq!(store.read_range("data/blob", 0, 4).await.unwrap(), [0, 1, 2, 3]);
+        assert_eq!(store.read_range("data/blob", 254, 256).await.unwrap(), [254, 255]);
+        // An end beyond the object length is rejected, not clamped; range
+        // callers (the footer probe) stat the object first.
+        assert!(store.read_range("data/blob", 250, 1000).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_range_works_on_fs_backends() {
+        // A unique directory per run: the guarded writer's lock and objects
+        // must not collide with a previous run's leftovers.
+        let root = std::env::temp_dir().join(format!(
+            "tarn-read-range-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let store = ObjectStore::from_source_spec(&SourceSpec::Fs(FsProviderConfig {
+            root: root.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        store
+            .create_new("data/blob", b"hello parquet world")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.read_range("data/blob", 6, 13).await.unwrap(),
+            b"parquet".to_vec()
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn read_range_on_a_missing_object_fails() {
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        let err = store.read_range("nope", 0, 10).await.unwrap_err();
+        assert!(matches!(err, StoreError::Backend(_)), "{err}");
     }
 }

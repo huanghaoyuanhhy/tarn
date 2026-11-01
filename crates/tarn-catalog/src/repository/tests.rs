@@ -36,6 +36,7 @@ fn mount_spec(subpath: &str) -> MountSpec {
             column: "embedding".into(),
             metric: DistanceMetric::Cosine,
         },
+        id_column: None,
         cache_policy: CachePolicy {
             metadata_ttl_seconds: 300,
         },

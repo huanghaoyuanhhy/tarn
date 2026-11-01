@@ -3,6 +3,7 @@
 //! This crate must not depend on object-storage clients, table-format readers,
 //! HTTP frameworks, or async runtimes.
 
+pub mod data;
 pub mod mount;
 pub mod query;
 pub mod schema;

@@ -93,8 +93,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptor = catalog.init(&epoch).await?;
     info!(epoch = %descriptor.epoch, "catalog initialized");
 
+    let mount_service = crate::service::MountService::new(catalog.clone());
     let app = router(Arc::new(AppState {
-        service: crate::service::MountService::new(catalog.clone()),
+        service: mount_service.clone(),
+        search: crate::service::SearchService::new(mount_service),
         catalog,
     }));
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;

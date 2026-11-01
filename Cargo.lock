@@ -3532,6 +3532,8 @@ dependencies = [
  "tarn-catalog",
  "tarn-core",
  "tarn-format-iceberg",
+ "tarn-format-parquet",
+ "tarn-query",
  "tarn-storage",
  "tempfile",
  "thiserror",
@@ -3581,6 +3583,33 @@ dependencies = [
  "tarn-storage",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "tarn-format-parquet"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parquet",
+ "serde_json",
+ "tarn-core",
+ "tarn-format-parquet",
+ "tarn-query",
+ "tarn-storage",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "tarn-query"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tarn-core",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

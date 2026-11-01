@@ -21,6 +21,11 @@ pub struct MountSpec {
     #[serde(default)]
     pub format: TableFormat,
     pub vector_schema: VectorSchema,
+    /// Optional field serving as the search hit id; when absent the query
+    /// layer falls back to the first non-nullable string field, then to the
+    /// row locator itself (search design §9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id_column: Option<String>,
     pub cache_policy: CachePolicy,
 }
 
@@ -32,11 +37,14 @@ impl MountSpec {
     ///
     /// # Errors
     /// Returns `InvalidMountSpec` for a malformed subpath, an empty vector
-    /// column or an out-of-range cache TTL.
+    /// column or id column, or an out-of-range cache TTL.
     pub fn validate(&self) -> Result<(), InvalidMountSpec> {
         validate_subpath(&self.subpath)?;
         if self.vector_schema.column.trim().is_empty() {
             return Err(InvalidMountSpec::VectorColumn);
+        }
+        if self.id_column.as_ref().is_some_and(|column| column.trim().is_empty()) {
+            return Err(InvalidMountSpec::IdColumn);
         }
         self.cache_policy
             .validate()
@@ -73,6 +81,8 @@ pub enum InvalidMountSpec {
     Subpath,
     #[error("vector_schema.column must be a non-empty field name")]
     VectorColumn,
+    #[error("id_column must be a non-empty field name")]
+    IdColumn,
     #[error(
         "cache_policy.metadata_ttl_seconds must be -1 (pinned) or a non-negative number of seconds"
     )]
@@ -297,6 +307,7 @@ mod tests {
                 column: "embedding".into(),
                 metric: DistanceMetric::Cosine,
             },
+            id_column: None,
             cache_policy: CachePolicy {
                 metadata_ttl_seconds: 300,
             },
@@ -347,5 +358,16 @@ mod tests {
             ..spec("a")
         };
         assert_eq!(bad_ttl.validate(), Err(InvalidMountSpec::CachePolicy));
+
+        let blank_id = MountSpec {
+            id_column: Some("  ".into()),
+            ..spec("a")
+        };
+        assert_eq!(blank_id.validate(), Err(InvalidMountSpec::IdColumn));
+        let named_id = MountSpec {
+            id_column: Some("doc_id".into()),
+            ..spec("a")
+        };
+        assert_eq!(named_id.validate(), Ok(()));
     }
 }

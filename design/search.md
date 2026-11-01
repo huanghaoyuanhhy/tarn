@@ -1,0 +1,436 @@
+# Tarn Search Execution Design
+
+[简体中文](search.zh-CN.md)
+
+Status: draft. This document designs the search data plane — the `tarn-query` and
+`tarn-format-parquet` crates — taking DuckDB's execution model as the reference
+point. The API contract is the [MVP design](en.md) §3.3/§4; the crate sketch it
+fills in is the [architecture](arch.md) §4.
+
+## 1. Scope and shape of the problem
+
+Inputs that already exist:
+
+- `SearchQuery { vector, top_k, filter, columns }` and the `Filter` AST
+  (`tarn-core/query.rs`), plus `SearchHit { id, score, fields }`.
+- `MountSpec.vector_schema` (`VectorSchema { column, metric }`, metric = cosine
+  default, l2, ip) and `CachePolicy` (`tarn-core/mount.rs`).
+- `IcebergReader::current_snapshot` → `TableSnapshot { schema, data_files }`
+  with per-file `FileStatistics` (min/max bounds, null counts) — the pruning
+  substrate.
+
+The engine is a **brute-force vector scan**: prune what statistics can prune,
+fetch only the columns a query needs, compute distances vectorized, keep a
+bounded Top-K, and fetch payload columns only for the surviving k rows. This is
+deliberately the same role DuckDB gives a plain scan: the execution model, not
+an ANN index, is the correctness and performance baseline. The planned index
+plane (immutable segments, manifest, `current` pointer) plugs in later as an
+additional scan source behind the same seam (§14).
+
+The cost model makes the pipeline's priorities concrete. One million 768-dim
+f32 vectors are ~2.9 GB of raw vector data; Parquet compresses float payloads
+poorly (~1.2–1.5×), so a full unfiltered scan over object storage is
+seconds-to-tens-of-seconds of I/O regardless of how fast the kernels are.
+Everything in this design serves three goals, in order: fetch fewer bytes
+(pruning, column projection, late materialization), overlap the bytes in
+flight (bounded parallel pump), and make the CPU side auto-vectorized and
+cache-friendly so it never becomes the bottleneck.
+
+## 2. What we take from DuckDB — and what we don't
+
+| DuckDB concept | Tarn decision |
+| --- | --- |
+| Vectorized engine: `DataChunk` of fixed-size `Vector`s (2048) | `RowBatch`: one row-group slice — flat `f32` values + per-row offsets for the vector column, typed arrays for filter columns |
+| Selection vectors after filters | Per-batch row mask (`u64` bitset) composed by AND/OR/NOT, compacted to a selection before the distance kernel runs |
+| Morsel-driven parallelism (data-parallel within a pipeline) | Per-file async task walking row groups; each row group is processed in fixed row-range slices ("morsels"); fan-out bounded by task count and in-flight bytes |
+| Pipelines with pipeline-breaking sinks | Each morsel runs one mini-pipeline: fetch → filter → distance → sink into a local bounded Top-K heap; global merge at the end |
+| Top-N bound tightening | Heap threshold prunes heap churn within a morsel; a shared atomic threshold is a measured follow-up (it cannot skip distance work, §8) |
+| Zone maps (row-group min/max) | Two levels with one evaluator: Iceberg manifest bounds (file level, JSON-typed) and Parquet footer min/max (row-group level, typed); page index is a third level, later |
+| Late materialization | Payload columns and the hit id are fetched only for the final k rows (§9) |
+| Baseline SIMD, no runtime dispatch (auto-vectorization; speed comes from the execution model) | Distance kernels are multi-accumulator chunk loops — no `unsafe`, no `target_feature`, no nightly (§7) |
+
+Deliberately **not** taken: the pull-based volcano loop (latency-dominated
+object storage wants an async push pump with fan-out, not a synchronous pull
+chain), a general expression engine (the `Filter` AST is the whole grammar),
+joins/aggregations/spilling (Top-K is k-bounded and tiny), and code
+generation. One engine, one query shape — done well.
+
+## 3. Crate placement and dependency rules
+
+```text
+tarn-core        + FileStatistics, DataFileInfo (moved from tarn-format-iceberg),
+                   MountSpec.id_column (§9) — pure vocabulary, no new deps
+tarn-query (new) | plan / prune / filter / batch / source / scan /
+                 | distance / topk / project / search
+                 └─ depends on: tarn-core
+tarn-format-parquet (new)
+                 | footer + column-chunk reader over the object store,
+                 | implements tarn-query's scan seam
+                 └─ depends on: tarn-query, tarn-storage, tarn-core
+tarn-storage     + ObjectStore::read_range (HTTP byte-range reads)
+tarn-format-iceberg  unchanged behavior; re-exports core types it moved to core
+root crate       + SearchService (composition beside MountService), POST /v1/search
+```
+
+The dependency direction follows the architecture doc's rule that a format
+adapter "expose[s] a query-facing planning/scanning interface": the execution
+contract (`RowBatch`, the scanner seam) is owned by its consumer `tarn-query`;
+the Parquet adapter implements it. Dispatch is static — the executor is
+generic over the seam — so no `dyn`/`async-trait` and no `Arc<dyn Trait>`
+per the architecture rules. Composition (which scanner for which mount)
+stays in the root crate until `tarn-namespace` lands.
+
+Two consequences worth stating:
+
+- `FileStatistics` and `DataFileEntry` are format-neutral data consumed by
+  planning in another crate, so they move to `tarn-core` (renamed
+  `DataFileInfo`). `TableSnapshot` stays in `tarn-format-iceberg` — it carries
+  Iceberg snapshot semantics — and the query layer receives only
+  `schema + Vec<DataFileInfo>`.
+- The executor never sees credentials: the view carries the `ObjectStore`
+  built by `DataPlane` for the resolved Source (§4.1).
+
+## 4. The request-scoped view and the two reader seams
+
+Search sits on two readers with clean boundaries. This is the "reader
+abstraction" of this design: metadata readers decide *which files are
+visible*, data readers decide *how bytes become typed rows*. Between them
+stands one contract that shapes both: the request-scoped view.
+
+### 4.1 The request-scoped view (`ResolvedMount`)
+
+A request resolves the mount exactly once, at entry: catalog mount record →
+Source record → format reader → snapshot. The result is a self-contained view
+that owns everything execution needs and nothing else:
+
+```rust
+/// Resolved once per request; immutable afterwards; lives and dies with it.
+pub struct ResolvedMount {
+    pub spec: MountSpec,           // cloned at resolve time: vector column, metric, id column
+    pub snapshot_id: Option<i64>,
+    pub schema: Schema,
+    pub files: Vec<DataFileInfo>,  // this snapshot's alive data files + statistics
+    pub store: ObjectStore,        // data-plane operator of the resolved Source
+}
+```
+
+Its lifetime is the request's, and two properties follow.
+
+**Immutable for the duration of the request.** The view holds cloned plain
+data — a spec, a schema, a resolved file list. The Iceberg snapshot behind it
+is immutable (writers commit new snapshots; they never mutate files a
+resolved snapshot references), and the view's `ObjectStore` handle keeps the
+data-plane operator alive even if the Source is re-registered and the
+`DataPlane` cache evicts the old entry mid-flight. Concurrent unmounts,
+Source updates, and table commits therefore cannot change what an in-flight
+request reads — the same contract the Mount DELETE documents ("a query that
+already resolved the mount may finish with its in-memory mapping"). The one
+residual exposure is outside Tarn's control: an external engine expiring old
+snapshots can delete a data file mid-read; Iceberg's min-snapshot-age is the
+lakehouse-side guard.
+
+**Execution never re-resolves.** From the view on, no code path touches the
+catalog, the Source record, or the `DataPlane`: readers open files through
+`view.store`, planning consumes `view.files` and `view.schema`, and the
+Top-K/projection phases see nothing else. This is what makes the executor
+testable without a catalog, and it is the seam the index plane later replaces
+wholesale (§14).
+
+All resolution failures — request-level (missing mount, catalog store down)
+and observed (missing Source, missing table, invalid vector column, corrupt
+metadata, unreachable store) — surface at construction. Afterwards,
+execution can only fail on scan/store errors (§10).
+
+The view is metadata-sized (KBs even for thousands of files), so resolving
+per request without a cache is viable; the `CachePolicy` TTL cache (§15) is
+a latency optimization shared with Mount GET, and the contract is unchanged
+whether the snapshot was freshly read or served from a cache.
+
+### 4.2 Metadata reader (exists)
+
+`IcebergReader::current_snapshot` already produces the schema, the alive
+data files of the current snapshot, and their statistics; view construction
+(§4.1) is exactly this call plus the Source/store resolution behind it. A
+raw-`parquet` Mount later produces the same `Vec<DataFileInfo>` by listing
+keys and reading footers — the scan layer never learns which format produced
+the view's file list.
+
+### 4.3 Data reader (new: `tarn-format-parquet`)
+
+One concrete reader, because every scanned file is Parquet regardless of table
+format (Iceberg data files are Parquet; `milvus_backup` writes Parquet too).
+Readers are opened through the view's `ObjectStore` (§4.1) and take no other
+context. Contract:
+
+```rust
+/// Metadata pass: footer → row-group layout, per-column chunk
+/// byte ranges (offset/len) and typed min/max for row-group pruning.
+pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
+
+/// Scan pass: one row-group slice as a RowBatch — the vector column
+/// plus the filter columns named by the plan. Dictionary encoding is
+/// resolved into plain values; nullability is explicit.
+pub fn scan_batch(&mut self, row_group: usize, rows: Range<u64>,
+                  columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
+
+/// Projection pass: k surviving rows' values for the id and payload columns.
+pub fn fetch_rows(&mut self, row_group: usize, rows: &[u64],
+                  columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
+```
+
+(the exact async-trait shape — AFIT over a generic executor — is settled at
+implementation; the seam stays static-dispatch.)
+
+Implementation notes that matter:
+
+- **Byte ranges, not streaming.** Footer = last KB of the object; column
+  chunks are fetched as `ObjectStore::read_range` GETs and handed to the
+  `parquet` crate as in-memory `Bytes` (`ChunkReader` is implemented for
+  `Bytes`), which decodes pages, dictionary/RLE, and levels. No Arrow in the
+  MVP: the pipeline needs exactly two column shapes — `list<float32>` and the
+  scalar filter/projection types — and `RowBatch` is our own vocabulary.
+  Escape hatch: if scalar variety or list handling grows, reconsider the
+  crate's `arrow` feature for decoding.
+- **`list<float32>` decode** walks the standard 3-level LIST structure from
+  def/rep levels: row boundaries are `rep == 0` marks, definition levels mark
+  null vectors (row excluded from scoring) and null elements. Legacy 2-level
+  lists are rejected as `Unsupported`.
+- **Page index (offset index), when present, gives sub-chunk granularity:**
+  fetch only the pages covering the requested row range (§6), and skip
+  all-empty vector pages after filtering. Absent index → chunk granularity;
+  correctness never depends on it.
+
+### 4.4 `RowBatch` — the Vector analog
+
+```rust
+pub struct RowBatch {
+    pub rows: Range<u64>,                  // file-local row ids
+    pub vector: VectorColumn,              // values: Vec<f32> (flat), offsets per row, validity
+    pub scalars: BTreeMap<String, ScalarColumn>, // typed arrays: Bool/I32/I64/F32/F64/Str
+}
+pub struct Selection(pub Vec<u32>);        // compacted from a row mask
+```
+
+Filter evaluation produces a row mask (bitset) per batch; AND/OR/NOT are bit
+operations; the mask compacts to a `Selection` that drives gathering rows'
+vector slices for the kernel. This mirrors DuckDB's mask → selection-vector
+flow with the simplest representation that composes logically.
+
+## 5. Planning
+
+`plan(&ResolvedMount, query)` validates and reduces before any byte is fetched;
+every failure here is request-level (400):
+
+- **Schema checks:** every `filter` field and `columns` entry must name a
+  field of the snapshot schema; the literal in each comparison must coerce to
+  the field's `DataType` (JSON number → i64/f64 per type; `null` literals are
+  rejected — "is null" semantics are not in the AST). The vector column was
+  already validated as `list<float32>` at mount observation.
+- **Id column** resolution (§9).
+- **File pruning:** the bounds evaluator (§5.1) runs the filter against each
+  file's `FileStatistics`; certainly-false files are dropped before the pump.
+- **Row-group pruning:** the same evaluator over footer min/max inside the
+  per-file task.
+- **Dimension check** happens on the first decoded batch (an Iceberg
+  `list<float32>` carries no length): query length ≠ row dimension → 400.
+
+### 5.1 Bounds evaluator (one evaluator, two granularities)
+
+Each comparison evaluates over a file's/row-group's value domain as
+three-valued logic — *certainly true / certainly false / unknown* — from min/max
+bounds (missing bounds or out-of-vocabulary values → unknown). Composition is
+Kleene: `AND` certainly-false if any child is; `OR` certainly-false only if all
+children are; `NOT` flips true/false. A file (or row group) is pruned only on
+*certainly false*, so unsound bounds can never lose rows. Null counts refine
+`eq` when a column is entirely null. This is DuckDB's zone-map logic applied to
+manifest statistics, and it is exactly why `FileStatistics` is JSON-typed:
+the same evaluator runs over typed footer min/max via one small trait.
+
+## 6. Execution: the morsel pump
+
+```text
+             ┌─ per-file task (bounded: min(files, max_tasks)) ──────────────┐
+ ScanPlan ──►│ for each row group (footer-pruned):                           │
+             │   fetch filter-column chunks (range reads)                    │
+             │   for each row-range slice (~8k rows) as morsel:              │
+             │     evaluate filter → mask → selection                        │
+             │     fetch vector pages for the slice (skip empty pages)       │
+             │     fused distance kernel over selected rows                  │
+             │     local Top-K heap (bounded, threshold-checked)             │
+             └───────────────────────────────────────────────────────────────┘
+ global merge of per-task heaps → k locators (file, row_group, row)
+ late projection (§9) → hits
+```
+
+- **Concurrency model:** DuckDB schedules morsels to a fixed thread pool;
+  Tarn's scarce resource is object-storage latency, so the pump is async:
+  one task per file (sequential row groups within a file — footer locality,
+  no seeks), files in parallel, bounded by a task limit and a process-wide
+  in-flight-bytes semaphore (default 64 MiB) so N concurrent queries cannot
+  exhaust memory. File skew (one huge file) is accepted for the MVP; page-index
+  sub-sharding of wide row groups is the follow-up.
+- **Filter-then-fetch ordering:** filter columns are narrow; the vector
+  column is ~D×4 B/row. Reading filters first and fetching vector pages only
+  for slices whose mask is non-empty is the single biggest I/O lever when
+  filters are selective. Without a page index the vector chunk is fetched
+  whole — still correct, just coarser.
+- **Compute placement:** kernels per morsel are ~1–10 ms; they run inline on
+  the async task first. If tail latency shows under concurrent queries, move
+  the kernel+heap section to `spawn_blocking` (or rayon) behind the same
+  seam — a contained change because morsels are self-contained.
+- **Failure semantics:** any per-file failure fails the whole query (no
+  partial results for the MVP). Cancellation = dropping the pump (client
+  disconnect, deadline); in-flight range reads drop with their tasks.
+
+The facade ties the phases together and is the only type the transport sees:
+
+```rust
+pub struct SearchExecutor<S: FileScannerFactory> { /* scanner factory, limits */ }
+impl SearchExecutor<_> {
+    pub async fn search(&self, mount: &ResolvedMount, query: SearchQuery)
+        -> Result<SearchResponse, SearchError>;
+}
+// SearchResponse { took_ms, total_hits, hits: Vec<SearchHit> }
+```
+
+## 7. Distance kernels
+
+One internal convention: **the score the heap sees is always higher-is-better**
+— cosine similarity and inner product as-is, L2 as negative squared distance.
+The response reports each metric's native value (L2 = distance, lower is
+better); ordering semantics belong to the metric, not to the engine.
+
+- **Fused kernels.** One pass per row computes `dot(q,v)` and `Σv²` together
+  (two independent accumulator groups). Cosine = `dot / √(Σq²·Σv²)` with
+  `Σq²` computed once per query; L2² = `Σq² + Σv² − 2·dot`. Zero-norm rows
+  score 0 for cosine; NaN guards follow the manifest-statistics precedent
+  (drop rather than propagate).
+- **Auto-vectorization without dispatch.** Kernels use the multi-accumulator
+  chunk form — `chunks_exact(8).zip(...)` with a fixed inner loop updating an
+  `[f32; 8]` accumulator array — which LLVM packs into baseline SIMD
+  (SSE2/NEON). Two measured pitfalls dictate this shape (benchmarked on this
+  dev machine's Zen 2, harness in `.zcode/bench/`): floating-point reductions
+  never auto-vectorize (exact FP semantics forbid reassociation, so
+  `iter().zip().map().sum()` stays scalar), and a hand-written
+  `while i + 8 <= n` unrolled loop does not vectorize either (per-element
+  bounds checks survive and block the vectorizer) — only the chunk form
+  compiles to vector code. The same measurements confirm the DuckDB stance:
+  **shape beats width**. On an L1-resident 768-dim pair: naive scalar 2.7 →
+  vectorized 21.6 GFLOP/s (8×); `target-cpu=native` (AVX2 on Zen 2, which
+  decodes 256-bit ops as two 128-bit µops) added only ~13%. The streaming
+  regime a brute-force scan actually runs in was memory-bandwidth-bound
+  (~20 GB/s/core) for every vectorized build alike. No
+  `unsafe`/`target_feature`/nightly enters the workspace
+  (`unsafe_code = forbid`). If profiling ever demands more, explicit
+  `f32::mul_add` unlocks FMA (this CPU class carries `+fma`), and
+  `pulp`-style runtime dispatch is an isolated kernel-internal change.
+- **Complexity:** O(selected_rows × D) flops, memory-bandwidth-bound. With
+  the I/O numbers of §1 the kernel is never the bottleneck for MVP scale;
+  filtered queries get proportionally cheaper because only selected rows
+  reach the kernel.
+
+## 8. Top-K
+
+- Per-file task keeps a bounded min-heap (capacity `top_k`) of
+  `(internal_score, file_idx, row_idx)`; a full heap's worst entry is the
+  local threshold — candidates below it never enter. Deterministic tie-break
+  by `(file_idx, row_idx)` so identical queries return stable results.
+- The global result merges the per-task heaps: at most `files × top_k`
+  entries, trivially small.
+- A **shared** cross-task atomic threshold (DuckDB-style Top-N tightening)
+  only reduces heap churn — distance work still runs — so it is a measured
+  follow-up, not MVP.
+
+## 9. Late projection and the hit id
+
+- The heap stores locators, never payloads. After the merge, the projection
+  pass fetches the id and the requested `columns` for exactly k rows
+  (`fetch_rows`, re-reading the row group's column chunks; page-index
+  targeted reads later). Columns that were also filter columns are re-read
+  rather than retained — retention would couple the pump's memory to the
+  projection width for no MVP benefit.
+- **Hit id:** `SearchHit.id` needs a source. Proposal: `MountSpec` gains an
+  optional `id_column` (validated like the vector column: must name a String
+  field). Default: the first non-nullable `String` field of the schema; if
+  none exists, the id is the locator `"{file}#{row}"`. Flagged as a decision
+  in §15 — the alternative is making it required.
+
+## 10. HTTP surface and error mapping
+
+The handler: resolve the mount (`MountService::view` path), execute, map.
+
+Request-level failures follow the established categories:
+
+| Failure | Category | HTTP |
+| --- | --- | --- |
+| Mount path not in catalog | `NotFound` | 404 |
+| No table metadata under an Iceberg mount (`auto` with no table yet) | `NotFound` | 404 |
+| Dimension mismatch, unknown filter field / column, bad literal, bad AST | `InvalidInput` | 400 |
+| Source deleted; object store unreachable | `Unavailable` | 503 |
+| Vector column invalid at observation, corrupt or unsupported metadata | `Internal` | 500 |
+
+One deliberate divergence from the Mount GET status-semantics decision: Mount
+GET returns 200 + `status.phase` for observed table failures because
+inspection is its purpose; **search fails the request** instead, because an
+empty 200 is indistinguishable from "no matches" to a search client and would
+corrupt recall metrics. The error body keeps the `{"error", "message"}`
+shape. Flagged in §15 in case the monitoring argument should win here too.
+
+## 11. Observability
+
+One `tracing` span per query with counters: `files_total/files_scanned`,
+`row_groups_scanned`, `rows_scanned/rows_selected`, `bytes_read`, phase
+timings (plan/scan/merge/project), plus `took_ms` in the response. No
+per-request cache state is authoritative, per the architecture doc — counters
+only.
+
+## 12. Testing
+
+- **Kernel oracle:** each kernel vs. a naive scalar reference (exact-order
+  summation) with tolerance-based comparison.
+- **Pipeline oracle:** a brute-force reference executor in tests (single
+  thread, no pruning, no late materialization) compared against the real
+  engine on randomized fixtures — the property "filtered Top-K equals
+  brute-force Top-K" is the correctness contract.
+- **Fixtures:** Parquet files written with the `parquet` crate writer in
+  dev-deps (dictionary/RLE variants, nulls, page index on/off), seeded
+  through the existing `ram`/fs store fixtures.
+- **Live suite:** the RustFS/S3 conditional-write suite gets a range-read
+  sibling (byte-range correctness, page-index presence), since
+  `read_range` becomes load-bearing.
+
+## 13. Implementation order
+
+1. `tarn-storage`: `read_range` (+ tests).
+2. `tarn-core`: move `FileStatistics`/`DataFileInfo`; `MountSpec.id_column`.
+3. `tarn-format-parquet`: footer/`FileLayout`, chunk reads, `list<f32>` +
+   scalar decode into `RowBatch` (start: batch types land in `tarn-query`).
+4. `tarn-query`: filter/plan/prune + single-file, single-thread scan → Top-K
+   correctness against the oracle.
+5. `tarn-query`: pump (multi-file, bounded), merge, projection, facade.
+6. Root: `SearchService`, route, DTOs, error mapping, tests.
+7. Perf follow-ups, each measured: page-index sub-ranges and empty-page skip,
+   row-group sharding, shared threshold, kernel tuning.
+
+## 14. Index plane integration
+
+The seam is chosen so the future index plane changes the source, not the
+engine: an immutable segment (vectors + precomputed norms + per-segment
+manifest) implements the same scanner contract; segment selection replaces
+file pruning; the `current` pointer CAS provides freshness the way snapshot
+resolution does here. Brute force remains the fallback engine and the
+correctness oracle for index-backed serving. Detailed in a future document.
+
+## 15. Open questions
+
+1. **Observed-failure status for search** — fail the request (recommended
+   here) vs. 200 + `status.phase` for consistency with Mount GET.
+2. **`id_column`** — optional with default-first-string (proposed) vs.
+   required on the Mount.
+3. **Freshness/TTL** — snapshot cache semantics (`metadata_ttl_seconds`, `-1`
+   pinning) shared by Mount GET and search; interacts with how stale a
+   "current" snapshot may be served.
+4. **Config surface** — concurrency knobs (max tasks, in-flight bytes,
+   deadline) as a `[search]` TOML section vs. internal constants for the MVP.
+5. **Scale ceiling** — at what corpus size brute-force over object storage
+   stops being acceptable, which sets the index plane's priority.

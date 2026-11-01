@@ -222,6 +222,43 @@ pub struct TableStatsResponse {
     pub total_records: u64,
 }
 
+/// The search response (MVP design §3.3): native-metric scores, hits ordered
+/// best first.
+#[derive(Debug, Serialize)]
+pub struct SearchResponse {
+    pub took_ms: u64,
+    pub total_hits: usize,
+    pub hits: Vec<SearchHitResponse>,
+}
+
+/// One hit: the id column's value (or the row locator), the metric's native
+/// score, and the requested payload columns.
+#[derive(Debug, Serialize)]
+pub struct SearchHitResponse {
+    pub id: String,
+    pub score: f32,
+    pub fields: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl SearchResponse {
+    #[must_use]
+    pub fn of(response: tarn_query::SearchResponse) -> Self {
+        Self {
+            took_ms: response.took_ms,
+            total_hits: response.total_hits,
+            hits: response
+                .hits
+                .into_iter()
+                .map(|hit| SearchHitResponse {
+                    id: hit.id,
+                    score: hit.score,
+                    fields: hit.fields,
+                })
+                .collect(),
+        }
+    }
+}
+
 fn render_data_type(data_type: &DataType) -> String {
     match data_type {
         DataType::Boolean => "boolean".into(),

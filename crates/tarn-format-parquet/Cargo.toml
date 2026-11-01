@@ -1,0 +1,30 @@
+[package]
+name = "tarn-format-parquet"
+description = "Parquet data-file adapter: footers, column-chunk range reads and list<f32> decoding for the query layer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes = "1"
+parquet = "58.4"
+serde_json = "1"
+tarn-core = { path = "../tarn-core" }
+tarn-query = { path = "../tarn-query" }
+tarn-storage = { path = "../tarn-storage" }
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "sync"] }
+tracing = "0.1"
+
+[features]
+test-fixtures = []
+
+[dev-dependencies]
+# Self dev-dependency so integration tests see the `test-fixtures` feature
+# without production builds compiling it in.
+tarn-format-parquet = { path = ".", features = ["test-fixtures"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

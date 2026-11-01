@@ -1,0 +1,329 @@
+//! Scanner tests against real Parquet bytes written by the `parquet` crate
+//! (search design §12 fixtures): footer layout, scalar decoding across
+//! dictionary and plain encodings, 3-level list decoding with nulls, and the
+//! footer statistics the pruning evaluator consumes.
+
+
+#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+
+use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
+use tarn_format_parquet::ParquetScannerFactory;
+use tarn_query::batch::ScalarColumn;
+use tarn_query::error::ScanError;
+use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory};
+use tarn_core::source::SourceSpec;
+use tarn_storage::opendal::ObjectStore;
+
+fn ram_store() -> ObjectStore {
+    ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap()
+}
+
+async fn seed_fixture(store: &ObjectStore, key: &str, fixture: &ParquetFixture) -> u64 {
+    let bytes = fixture.write();
+    store.create_new(key, &bytes).await.unwrap();
+    bytes.len() as u64
+}
+
+fn file_info(key: &str, size: u64, records: u64) -> tarn_core::data::DataFileInfo {
+    tarn_core::data::DataFileInfo {
+        path: key.to_owned(),
+        file_size_in_bytes: size,
+        record_count: records,
+        statistics: tarn_core::data::FileStatistics::default(),
+    }
+}
+
+fn id_column() -> FixtureColumn {
+    FixtureColumn {
+        name: "id".into(),
+        values: ScalarValues::Int64(vec![Some(5), Some(6), Some(7), None, Some(9)]),
+        nullable: true,
+    }
+}
+
+fn label_column() -> FixtureColumn {
+    FixtureColumn {
+        name: "label".into(),
+        values: ScalarValues::String(vec![
+            Some("apple".into()),
+            Some("zebra".into()),
+            None,
+            Some("mango".into()),
+            None,
+        ]),
+        nullable: true,
+    }
+}
+
+fn embedding() -> FixtureVector {
+    FixtureVector {
+        name: "embedding".into(),
+        rows: vec![
+            Some(vec![Some(1.0), Some(0.0)]),
+            None,                  // null vector
+            Some(vec![]),          // empty vector
+            Some(vec![Some(0.5), Some(-0.5)]),
+            Some(vec![]),
+        ],
+    }
+}
+
+fn fixture(row_groups: Vec<usize>) -> ParquetFixture {
+    ParquetFixture {
+        columns: vec![id_column(), label_column()],
+        vector: Some(embedding()),
+        row_groups,
+        ..ParquetFixture::default()
+    }
+}
+
+async fn scan_all_batch(
+    scanner: &mut <ParquetScannerFactory as FileScannerFactory>::Scanner,
+    row_group: usize,
+    num_rows: u64,
+) -> tarn_query::batch::RowBatch {
+    scanner
+        .scan_batch(
+            row_group,
+            0..num_rows,
+            &tarn_query::batch::ScanColumns {
+                vector: true,
+                scalars: vec!["id".into(), "label".into()],
+            },
+        )
+        .await
+        .unwrap()
+}
+
+fn int_values(column: &ScalarColumn) -> Vec<Option<i64>> {
+    match column {
+        ScalarColumn::Int64(values) => values.clone(),
+        other => panic!("expected int column, got {other:?}"),
+    }
+}
+
+fn str_values(column: &ScalarColumn) -> Vec<Option<String>> {
+    match column {
+        ScalarColumn::String(values) => values.clone(),
+        other => panic!("expected string column, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn footer_layout_and_statistics_decode() {
+    let store = ram_store();
+    let fixture = fixture(vec![3, 2]);
+    let size = seed_fixture(&store, "table/data/part-a.parquet", &fixture).await;
+
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("table/data/part-a.parquet", size, 5)).unwrap();
+
+    let layout = scanner.metadata().await.unwrap();
+    assert_eq!(layout.row_groups.len(), 2);
+    assert_eq!(layout.row_groups[0].num_rows, 3);
+    assert_eq!(layout.row_groups[1].num_rows, 2);
+
+    // Footer statistics feed the bounds evaluator: id bounds [5, 7] in the
+    // first group (its null sits in the second group), label has one null.
+    let stats = &layout.row_groups[0].statistics;
+    assert_eq!(stats.lower_bounds.get("id"), Some(&serde_json::json!(5)));
+    assert_eq!(stats.upper_bounds.get("id"), Some(&serde_json::json!(7)));
+    assert_eq!(stats.null_counts.get("id"), Some(&0));
+    assert_eq!(stats.null_counts.get("label"), Some(&1));
+    // The second group carries the null id and bounds [9, 9].
+    let second = &layout.row_groups[1].statistics;
+    assert_eq!(second.lower_bounds.get("id"), Some(&serde_json::json!(9)));
+    assert_eq!(second.upper_bounds.get("id"), Some(&serde_json::json!(9)));
+    assert_eq!(second.null_counts.get("id"), Some(&1));
+}
+
+#[tokio::test]
+async fn scan_batch_decodes_scalars_vectors_and_nulls() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "table/data/part-a.parquet", &fixture).await;
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("table/data/part-a.parquet", size, 5)).unwrap();
+
+    let batch = scan_all_batch(&mut scanner, 0, 5).await;
+    assert_eq!(batch.rows, 0..5);
+    assert_eq!(
+        int_values(&batch.scalars["id"]),
+        vec![Some(5), Some(6), Some(7), None, Some(9)]
+    );
+    assert_eq!(
+        str_values(&batch.scalars["label"]),
+        vec![
+            Some("apple".into()),
+            Some("zebra".into()),
+            None,
+            Some("mango".into()),
+            None
+        ]
+    );
+
+    // Vectors: row 0 usable, row 1 null, row 2 empty, row 3 usable.
+    assert_eq!(batch.vector.validity, vec![true, false, false, true, false]);
+    assert_eq!(batch.vector.slice(0), &[1.0, 0.0]);
+    assert_eq!(batch.vector.slice(3), &[0.5, -0.5]);
+}
+
+#[tokio::test]
+async fn plain_and_dictionary_encodings_decode_identically() {
+    for dictionary in [true, false] {
+        let store = ram_store();
+        let mut fixture = fixture(vec![5]);
+        fixture.dictionary = dictionary;
+        let size = seed_fixture(&store, "part.parquet", &fixture).await;
+        let factory = ParquetScannerFactory::new(
+            store,
+            ByteLimiter::new(1024 * 1024),
+            "embedding".into(),
+        );
+        let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+        let batch = scan_all_batch(&mut scanner, 0, 5).await;
+        assert_eq!(
+            int_values(&batch.scalars["id"]),
+            vec![Some(5), Some(6), Some(7), None, Some(9)],
+            "dictionary: {dictionary}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn writer_v2_pages_decode() {
+    let store = ram_store();
+    let mut fixture = fixture(vec![2, 3]);
+    fixture.writer_version = Some(parquet::file::properties::WriterVersion::PARQUET_2_0);
+    let size = seed_fixture(&store, "part.parquet", &fixture).await;
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+
+    let first = scanner
+        .scan_batch(
+            0,
+            0..2,
+            &tarn_query::batch::ScanColumns {
+                vector: true,
+                scalars: vec!["id".into(), "label".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(first.rows, 0..2);
+    assert_eq!(first.vector.validity, vec![true, false]);
+
+    // The second group's rows are file-local ids 2..5.
+    let second = scanner
+        .scan_batch(
+            1,
+            2..5,
+            &tarn_query::batch::ScanColumns {
+                vector: true,
+                scalars: vec![],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(second.rows, 2..5);
+    assert_eq!(second.vector.validity, vec![false, true, false]);
+    assert_eq!(second.vector.slice(1), &[0.5, -0.5]);
+}
+
+#[tokio::test]
+async fn scalar_only_scan_skips_the_vector_column() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "part.parquet", &fixture).await;
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+    let batch = scanner
+        .scan_batch(
+            0,
+            0..5,
+            &tarn_query::batch::ScanColumns {
+                vector: false,
+                scalars: vec!["id".into()],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(batch.vector.validity.is_empty(), "no vector rows decoded");
+    assert_eq!(batch.scalars.len(), 1);
+}
+
+#[tokio::test]
+async fn fetch_rows_projects_requested_columns() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "part.parquet", &fixture).await;
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+    let batch = scanner
+        .fetch_rows(0, &[3, 0, 4], &["label".into(), "id".into()])
+        .await
+        .unwrap();
+    // Rows come back sorted ascending, values aligned with them.
+    assert_eq!(batch.rows, vec![0, 3, 4]);
+    let label = &batch.columns["label"];
+    assert_eq!(label[0], serde_json::json!("apple"));
+    assert_eq!(label[1], serde_json::json!("mango"));
+    assert_eq!(label[2], serde_json::Value::Null);
+    let id = &batch.columns["id"];
+    assert_eq!(id[0], serde_json::json!(5));
+    // Row 3's id is null in the fixture.
+    assert_eq!(id[1], serde_json::Value::Null);
+    assert_eq!(id[2], serde_json::json!(9));
+}
+
+#[tokio::test]
+async fn missing_columns_and_bad_layouts_fail() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "part.parquet", &fixture).await;
+    let factory = ParquetScannerFactory::new(
+        store.clone(),
+        ByteLimiter::new(1024 * 1024),
+        "embedding".into(),
+    );
+    let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+
+    let missing = scanner
+        .scan_batch(
+            0,
+            0..5,
+            &tarn_query::batch::ScanColumns {
+                vector: false,
+                scalars: vec!["absent".into()],
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing, ScanError::Corrupt { .. }), "{missing}");
+
+    // A file whose trailing bytes are not a Parquet footer is corrupt.
+    store.create_new("junk.parquet", b"not a parquet file at all").await.unwrap();
+    let mut junk = factory.open(&file_info("junk.parquet", 26, 1)).unwrap();
+    let err = junk.metadata().await.unwrap_err();
+    assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+}

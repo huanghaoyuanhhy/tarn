@@ -22,8 +22,12 @@ fn state() -> Arc<AppState> {
         ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
         Vault::Noop,
     );
+    // GET and search share one MountService so both resolve through the same
+    // data-plane operators (a `ram` store is per-instance memory).
+    let service = crate::service::MountService::new(catalog.clone());
     Arc::new(AppState {
-        service: crate::service::MountService::new(catalog.clone()),
+        service: service.clone(),
+        search: crate::service::SearchService::new(service),
         catalog,
     })
 }
@@ -605,4 +609,238 @@ async fn iceberg_mount_get_publishes_resolution_failures_under_status() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["status"]["phase"], "unresolvable");
     assert!(body["status"]["reason"].as_str().unwrap().contains("lake"));
+}
+
+// ---- Search (POST /v1/search/{*path}) ----
+
+use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
+
+/// Seed the data file the iceberg fixture's manifest promises:
+/// `table/data/part-a.parquet`, 3 rows (id 5..=9, label apple..zebra, one
+/// null label), with 3-dimensional embeddings.
+async fn seed_searchable_data(store: &ObjectStore) {
+    let fixture = ParquetFixture {
+        columns: vec![
+            FixtureColumn {
+                name: "id".into(),
+                values: ScalarValues::Int64(vec![Some(5), Some(6), Some(9)]),
+                nullable: false,
+            },
+            FixtureColumn {
+                name: "label".into(),
+                values: ScalarValues::String(vec![
+                    Some("apple".into()),
+                    Some("zebra".into()),
+                    None,
+                ]),
+                nullable: true,
+            },
+        ],
+        vector: Some(FixtureVector {
+            name: "embedding".into(),
+            rows: vec![
+                Some(vec![Some(1.0), Some(0.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0), Some(0.0)]),
+                Some(vec![Some(1.0), Some(1.0), Some(0.0)]),
+            ],
+        }),
+        row_groups: vec![3],
+        ..ParquetFixture::default()
+    };
+    store
+        .create_new("table/data/part-a.parquet", &fixture.write())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn search_returns_ranked_hits_with_payload_columns() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
+    sample_table().await.seed(&store).await;
+    seed_searchable_data(&store).await;
+
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    let (status, _) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "columns": ["id", "label"]
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["took_ms"].is_number());
+    assert_eq!(body["total_hits"], 2);
+
+    let hits = body["hits"].as_array().unwrap();
+    // No non-nullable string field exists: the id falls back to the locator.
+    assert_eq!(hits[0]["id"], "table/data/part-a.parquet#0");
+    assert_eq!(hits[1]["id"], "table/data/part-a.parquet#2");
+    assert_eq!(hits[0]["score"], 1.0);
+    let second = hits[1]["score"].as_f64().unwrap();
+    assert!((second - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-6, "{second}");
+    assert_eq!(hits[0]["fields"]["id"], 5);
+    assert_eq!(hits[0]["fields"]["label"], "apple");
+    assert_eq!(hits[1]["fields"]["label"], serde_json::Value::Null);
+}
+
+#[tokio::test]
+async fn search_filters_rows_and_uses_the_id_column() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
+    sample_table().await.seed(&store).await;
+    seed_searchable_data(&store).await;
+
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "id_column": "label",
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 5,
+        "filter": { "field": "label", "op": "eq", "value": "apple" },
+        "columns": ["id"]
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["total_hits"], 1);
+    let hit = &body["hits"][0];
+    // The id column's own value serves as the hit id.
+    assert_eq!(hit["id"], "apple");
+    assert_eq!(hit["score"], 1.0);
+    assert_eq!(hit["fields"]["id"], 5);
+
+    // L2 scores are reported as positive distances, lower is better.
+    let mount_l2 = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "l2" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/l2", Some(mount_l2)).await;
+    let query = json!({ "vector": [1.0, 0.0, 0.0], "top_k": 2, "columns": [] });
+    let (status, body) = send(&app, "POST", "/v1/search/l2", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let scores: Vec<f64> = body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|hit| hit["score"].as_f64().unwrap())
+        .collect();
+    assert_eq!(scores.len(), 2);
+    assert!(scores[0] <= scores[1], "distances ascending: {scores:?}");
+    assert!(scores[0] >= 0.0, "native L2 distances: {scores:?}");
+}
+
+#[tokio::test]
+async fn search_errors_follow_the_design_categories() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
+    sample_table().await.seed(&store).await;
+    seed_searchable_data(&store).await;
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+    // An `auto` mount whose subpath holds no table.
+    let mount = json!({
+        "source": "lake",
+        "subpath": "elsewhere",
+        "format": "auto",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/pending", Some(mount)).await;
+    // An explicit raw-parquet mount: no search reader yet.
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "parquet",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/raw", Some(mount)).await;
+
+    let query = json!({ "vector": [1.0, 0.0, 0.0], "top_k": 1 });
+
+    // Unknown mount → 404.
+    let (status, body) = send(&app, "POST", "/v1/search/nowhere", Some(query.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"], "not_found");
+
+    // `auto` with no table under the subpath → 404 (search design §10).
+    let (status, body) = send(&app, "POST", "/v1/search/pending", Some(query.clone())).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // Raw parquet: search cannot serve the format yet → 500.
+    let (status, body) = send(&app, "POST", "/v1/search/raw", Some(query.clone())).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+
+    // Unknown filter field → 400.
+    let bad_filter = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 1,
+        "filter": { "field": "absent", "op": "eq", "value": 1 }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_filter)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+
+    // Non-coercible literal → 400.
+    let bad_literal = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 1,
+        "filter": { "field": "id", "op": "eq", "value": "five" }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_literal)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Dimension mismatch → 400.
+    let wrong_dim = json!({ "vector": [1.0, 0.0], "top_k": 1 });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(wrong_dim)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("dimensions"),
+        "{body}"
+    );
+
+    // top_k must be positive.
+    let zero_k = json!({ "vector": [1.0, 0.0, 0.0], "top_k": 0 });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(zero_k)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // A deleted Source fails the search with 503.
+    send(&app, "DELETE", "/v1/sources/lake", None).await;
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "unavailable");
 }

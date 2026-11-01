@@ -324,6 +324,8 @@ Response (`200 OK`):
 
 ## 4. Query execution pipeline
 
+The detailed execution design (crates, reader seams, DuckDB-derived execution model, kernels) lives in the [search design](search.md).
+
 ### 4.1 Route resolution
 
 Match the logical path against active Mount entries using an in-memory longest-prefix-match (LPM) radix tree to locate the corresponding `MountHandle`.

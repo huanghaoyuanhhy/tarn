@@ -324,6 +324,8 @@ POST /v1/search/finance/reports
 
 ## 4. 查询执行流水线
 
+详细的执行设计（crate 划分、reader 接缝、源自 DuckDB 的执行模型、kernel）见 [search 设计](search.zh-CN.md)。
+
 ### 4.1 路由解析
 
 在内存中使用最长前缀匹配（LPM）基数树，将逻辑路径与活跃的 Mount 条目进行匹配，定位对应的 `MountHandle`。

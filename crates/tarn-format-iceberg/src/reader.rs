@@ -2,22 +2,13 @@
 //! → alive data files with statistics.
 
 use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestList, TableMetadata};
+use tarn_core::data::DataFileInfo;
 use tarn_storage::location::ObjectLocation;
 use tarn_storage::opendal::ObjectStore;
 
 use crate::error::{ReaderError, Result};
 use crate::locator::{METADATA_DIR, PathResolver, VERSION_HINT_FILE};
-use crate::stats::{FileStatistics, normalize_schema, normalize_statistics};
-
-/// One data file of the current snapshot, ready for the query layer: the
-/// bucket-relative object key plus the manifest statistics pruning needs.
-#[derive(Clone, Debug, PartialEq)]
-pub struct DataFileEntry {
-    pub path: String,
-    pub file_size_in_bytes: u64,
-    pub record_count: u64,
-    pub statistics: FileStatistics,
-}
+use crate::stats::{normalize_schema, normalize_statistics};
 
 /// The normalized current state of an Iceberg table.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,7 +16,7 @@ pub struct TableSnapshot {
     /// `None` for a valid but never-written table.
     pub snapshot_id: Option<i64>,
     pub schema: tarn_core::schema::Schema,
-    pub data_files: Vec<DataFileEntry>,
+    pub data_files: Vec<DataFileInfo>,
 }
 
 impl TableSnapshot {
@@ -159,7 +150,7 @@ impl IcebergReader {
         &self,
         metadata: &TableMetadata,
         snapshot_sequence: i64,
-    ) -> Result<Vec<DataFileEntry>> {
+    ) -> Result<Vec<DataFileInfo>> {
         let Some(snapshot) = metadata.current_snapshot() else {
             return Ok(Vec::new());
         };
@@ -209,7 +200,7 @@ impl IcebergReader {
                     .resolver
                     .resolve_uri(data_file.file_path())
                     .map_err(|err| corrupt_reference("data file", err))?;
-                files.push(DataFileEntry {
+                files.push(DataFileInfo {
                     path: path.as_str().to_owned(),
                     file_size_in_bytes: data_file.file_size_in_bytes(),
                     record_count: data_file.record_count(),

@@ -30,6 +30,8 @@ tarn-core = { path = "crates/tarn-core" }
 tarn-catalog = { path = "crates/tarn-catalog" }
 tarn-storage = { path = "crates/tarn-storage" }
 tarn-format-iceberg = { path = "crates/tarn-format-iceberg" }
+tarn-format-parquet = { path = "crates/tarn-format-parquet" }
+tarn-query = { path = "crates/tarn-query" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -44,6 +46,7 @@ http-body-util = "0.1"
 tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tarn-format-iceberg = { path = "crates/tarn-format-iceberg", features = ["test-fixtures"] }
+tarn-format-parquet = { path = "crates/tarn-format-parquet", features = ["test-fixtures"] }
 
 [lints]
 workspace = true

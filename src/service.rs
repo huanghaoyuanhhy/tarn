@@ -7,12 +7,17 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError};
+use tarn_core::data::DataFileInfo;
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
-use tarn_core::schema::DataType;
+use tarn_core::query::SearchQuery;
+use tarn_core::schema::{DataType, Schema};
 use tarn_core::source::SourceName;
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapshot};
+use tarn_format_parquet::ParquetScannerFactory;
+use tarn_query::scan::{ByteLimiter, SearchLimits};
+use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
 use tarn_storage::data_plane::DataPlane;
-use tarn_storage::opendal::StoreError;
+use tarn_storage::opendal::{ObjectStore, StoreError};
 
 /// A resolved mount: the published record plus the on-read observation of
 /// the table it names.
@@ -143,6 +148,63 @@ impl MountService {
             .await
             .map_err(map_reader_error)
     }
+
+    /// Resolve a mount for search: like [`MountService::view`], but the
+    /// observed table state must exist — observed failures fail the request
+    /// instead of riding inside the view (search design §10).
+    ///
+    /// # Errors
+    /// Request-level failures (`NotFound`, catalog faults) and every observed
+    /// failure: a missing table, a missing Source, an invalid vector column,
+    /// corrupt metadata or an unreachable store.
+    pub async fn resolve_search(&self, path: &MountPath) -> Result<ResolvedMount, MountError> {
+        let view = self.view(path).await?;
+        let entity = &view.entity;
+        let snapshot = match view.observation {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => match entity.spec.format {
+                // `auto` with no table yet: nothing to search under the path.
+                TableFormat::Auto => {
+                    return Err(MountError::TableNotFound(entity.spec.subpath.clone()));
+                }
+                // No reader for the format: search cannot serve it yet.
+                TableFormat::Parquet | TableFormat::MilvusBackup => {
+                    return Err(MountError::Unsupported(format!(
+                        "format {:?} has no search reader yet",
+                        entity.spec.format
+                    )));
+                }
+                TableFormat::Iceberg => unreachable!("iceberg mounts always observe"),
+            },
+            Err(err) => return Err(err),
+        };
+        let source = self
+            .catalog
+            .sources()
+            .get(&entity.spec.source)
+            .await
+            .map_err(|err| match err {
+                RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
+                other => MountError::Repo(other),
+            })?;
+        let store = self.data_plane.store(&source.spec)?;
+        Ok(ResolvedMount {
+            spec: entity.spec.clone(),
+            snapshot_id: snapshot.snapshot_id,
+            schema: snapshot.schema,
+            files: snapshot
+                .data_files
+                .into_iter()
+                .map(|file| DataFileInfo {
+                    path: file.path,
+                    file_size_in_bytes: file.file_size_in_bytes,
+                    record_count: file.record_count,
+                    statistics: file.statistics,
+                })
+                .collect(),
+            store,
+        })
+    }
 }
 
 fn map_reader_error(err: ReaderError) -> MountError {
@@ -154,6 +216,87 @@ fn map_reader_error(err: ReaderError) -> MountError {
         ReaderError::Corrupt(detail) => MountError::Corrupt(detail),
         ReaderError::Unsupported(detail) => MountError::Unsupported(detail),
         ReaderError::Store(store_err) => MountError::Store(store_err),
+    }
+}
+
+/// The request-scoped view of a mounted table for search (search design
+/// §4.1): resolved once at entry, immutable for the rest of the request. It
+/// owns everything execution needs — the cloned spec, the snapshot's schema
+/// and alive data files, and the data-plane operator of the resolved Source,
+/// which keeps the Source's backend alive even if the record is re-registered
+/// and the `DataPlane` cache evicts mid-flight. Execution never re-resolves
+/// and never sees credentials.
+pub struct ResolvedMount {
+    pub spec: MountSpec,
+    pub snapshot_id: Option<i64>,
+    pub schema: Schema,
+    pub files: Vec<DataFileInfo>,
+    pub store: ObjectStore,
+}
+
+impl ResolvedMount {
+    /// The execution view the query engine consumes (the store stays here,
+    /// with the scanner factory).
+    fn scan_source(&self) -> ScanSource {
+        ScanSource {
+            spec: self.spec.clone(),
+            snapshot_id: self.snapshot_id,
+            schema: self.schema.clone(),
+            files: self.files.clone(),
+        }
+    }
+}
+
+/// Search failure categories: mount resolution (mapped per search design §10)
+/// and query execution failures.
+#[derive(Debug, thiserror::Error)]
+pub enum SearchServiceError {
+    #[error(transparent)]
+    Resolve(#[from] MountError),
+    #[error(transparent)]
+    Query(#[from] tarn_query::SearchError),
+}
+
+/// Executes searches against resolved mounts: composition beside
+/// [`MountService`] (search design §3). One process-wide byte limiter bounds
+/// the column-chunk bytes in flight across all concurrent queries.
+#[derive(Clone)]
+pub struct SearchService {
+    mounts: MountService,
+    limiter: ByteLimiter,
+}
+
+impl SearchService {
+    #[must_use]
+    pub fn new(mounts: MountService) -> Self {
+        Self {
+            mounts,
+            limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
+        }
+    }
+
+    /// Resolve the mount and execute the query. Observed failures fail the
+    /// request (search design §10): an empty 200 would be indistinguishable
+    /// from "no matches" and would corrupt recall metrics.
+    ///
+    /// # Errors
+    /// Resolution failures per the design's table; planning failures
+    /// (`InvalidInput`) for bad queries; scan failures for storage faults.
+    pub async fn search(
+        &self,
+        path: &MountPath,
+        query: &SearchQuery,
+    ) -> Result<EngineResponse, SearchServiceError> {
+        let mount = self.mounts.resolve_search(path).await?;
+        let limits = SearchLimits::default();
+        let factory = ParquetScannerFactory::new(
+            mount.store.clone(),
+            self.limiter.clone(),
+            mount.spec.vector_schema.column.clone(),
+        );
+        let executor = SearchExecutor::with_limits(factory, limits);
+        let response = executor.search(&mount.scan_source(), query).await?;
+        Ok(response)
     }
 }
 
@@ -213,6 +356,7 @@ mod tests {
                 column: column.into(),
                 metric: DistanceMetric::Cosine,
             },
+            id_column: None,
             cache_policy: CachePolicy {
                 metadata_ttl_seconds: 300,
             },

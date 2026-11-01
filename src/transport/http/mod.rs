@@ -4,24 +4,26 @@
 pub mod dto;
 pub mod error;
 pub mod mounts;
+pub mod search;
 pub mod sources;
 
 use std::sync::Arc;
 
 use axum::Router;
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use tarn_catalog::repository::Catalog;
 
-use crate::service::MountService;
+use crate::service::{MountService, SearchService};
 
 pub use error::ApiError;
 
 /// Shared service state. The catalog shares one object store between the
 /// Source and Mount repositories, so their guarded writers serialize with each
 /// other; the mount service composes catalog records with the table-format
-/// readers.
+/// readers and the search service executes queries over resolved mounts.
 pub struct AppState {
     pub service: MountService,
+    pub search: SearchService,
     pub catalog: Catalog,
 }
 
@@ -44,6 +46,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 .get(mounts::get_mount)
                 .delete(mounts::delete_mount),
         )
+        .route("/v1/search/{*path}", post(search::post_search))
         .with_state(state)
 }
 

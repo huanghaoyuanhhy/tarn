@@ -24,5 +24,6 @@ pub mod fixtures;
 
 pub use error::ReaderError;
 pub use locator::{METADATA_DIR, PathResolver, VERSION_HINT_FILE};
-pub use reader::{DataFileEntry, IcebergReader, TableSnapshot};
-pub use stats::FileStatistics;
+pub use reader::{IcebergReader, TableSnapshot};
+pub use tarn_core::data::DataFileInfo;
+pub use tarn_core::data::FileStatistics;

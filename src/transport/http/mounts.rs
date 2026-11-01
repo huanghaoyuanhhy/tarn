@@ -134,7 +134,7 @@ fn request_error(err: crate::service::MountError) -> ApiError {
 }
 
 /// The `{*path}` wildcard captures the logical path without its leading slash.
-fn valid_path(raw: &str) -> Result<MountPath, ApiError> {
+pub(crate) fn valid_path(raw: &str) -> Result<MountPath, ApiError> {
     MountPath::new(format!("/{raw}")).map_err(|_| {
         warn!(raw_path = %raw, "rejected non-canonical mount path");
         ApiError::InvalidInput(
