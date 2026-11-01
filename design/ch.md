@@ -84,7 +84,7 @@ PUT /v1/sources/{source_name}
 {
   "source_name": "corp-lakehouse",
   "provider": "s3",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
@@ -97,7 +97,7 @@ PUT /v1/sources/{source_name}
 GET /v1/sources/{source_name}
 ```
 
-检查存储 Source 的连通性。
+检查存储 Source 的连通性。响应为 `200 OK`，含已发布的元数据，并在 `status` 下附上观测到的连通性：后端可达时 `phase` 为 `ready`；探测失败时为 `unreachable`，并附 `reason`。观测状态不改变传输层结果——只有 Source 不存在（`404 Not Found`）或 catalog 存储故障才让请求失败。
 
 #### 列出 Source
 
@@ -112,7 +112,7 @@ GET /v1/sources
   {
     "source_name": "corp-lakehouse",
     "provider": "s3",
-    "status": { "phase": "ready" },
+    "status": { "phase": "published" },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,
     "updated_at": 1793404900
@@ -120,7 +120,7 @@ GET /v1/sources
 ]
 ```
 
-列表接口只读元数据：与单个 Source 的 GET 不同，它不会探测后端连通性。已删除（tombstone）的 Source 不会出现。
+列表接口只读元数据：与单个 Source 的 GET 不同，它不会探测后端连通性，因此 `status` 停留在 `published`。已删除（tombstone）的 Source 不会出现。
 
 #### 删除 Source
 
@@ -178,7 +178,7 @@ PUT /v1/mounts/finance/reports
   "source": "corp-lakehouse",
   "subpath": "finance/quarterly_reports",
   "format": "iceberg",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "vector_schema": {
     "column": "embedding",
     "metric": "cosine"
@@ -190,7 +190,7 @@ PUT /v1/mounts/finance/reports
 }
 ```
 
-沿用 Kubernetes 的资源形状：客户端声明的一切都在顶层，服务端观测到的一切都放在 `status` 里。写入与列出 Mount 不会触碰表，因此 `status` 只带 `phase`；`GET /v1/mounts/{*path}` 解析表并填入观测状态。
+沿用 Kubernetes 的资源形状：客户端声明的一切都在顶层，服务端观测到的一切都放在 `status` 里。写入与列出 Mount 不会触碰表，因此 `status` 停留在 `published`；`GET /v1/mounts/{*path}` 解析表并填入观测状态。
 
 #### 获取 Mount 元数据
 
@@ -198,7 +198,7 @@ PUT /v1/mounts/finance/reports
 GET /v1/mounts/{*path}
 ```
 
-响应为 `200 OK`，包含已发布的映射信息，并在 `status` 下附上有读取器格式的观测表状态：`snapshot_id`、`schema` 和 `stats`——读取时从对象存储现算、不落盘。没有读取器的格式（`parquet`、`milvus_backup`）以及 subpath 下没有表元数据的 `auto` mount，`status` 只保留 `phase`。`iceberg` mount 的 subpath 下没有表时返回 `404 Not Found`；向量列不是表 schema 中的 `list<float32>` 字段时返回 `400 Bad Request`。
+响应为 `200 OK`，包含已发布的映射信息，并在 `status` 下附上有读取器格式的观测表状态：`snapshot_id`、`schema` 和 `stats`——读取时从对象存储现算、不落盘。观测失败以 `status.phase` 表达、伴随 `reason`，而不是传输层错误：Source 已删除或 subpath 下没有表元数据为 `unresolvable`，向量列不是表 schema 中的 `list<float32>` 字段为 `invalid`，元数据不可读或使用了不支持的特性为 `error`，对象存储不可达为 `unreachable`；只有 mount 本身不存在（`404 Not Found`）或 catalog 存储故障才让请求失败。没有读取器的格式（`parquet`、`milvus_backup`）保持 `published`；subpath 下尚无表元数据的 `auto` mount 为 `pending`，直到表出现。
 
 ```json
 {
@@ -238,7 +238,7 @@ GET /v1/mounts/{*path}
 GET /v1/mounts
 ```
 
-响应为 `200 OK`，返回全部活跃挂载的 JSON 数组，按逻辑路径排序。列表只含元数据、不逐个探测表，因此 `status` 只带 `phase`（观测字段在单个 Mount 的 GET 中返回）：
+响应为 `200 OK`，返回全部活跃挂载的 JSON 数组，按逻辑路径排序。列表只含元数据、不逐个探测表，因此 `status` 停留在 `published`（观测字段在单个 Mount 的 GET 中返回）：
 
 ```json
 [
@@ -247,7 +247,7 @@ GET /v1/mounts
     "source": "corp-lakehouse",
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
-    "status": { "phase": "ready" },
+    "status": { "phase": "published" },
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",

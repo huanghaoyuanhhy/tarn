@@ -1,7 +1,9 @@
 //! Mount resolution: the composition shared by the Mount API and, later,
 //! search. Resolving a mount reads its catalog record, the Source record it
 //! names, and — for table formats with a reader — the table's current
-//! snapshot. The transport layer maps `MountError` onto HTTP statuses; this
+//! snapshot. Observed-state failures travel inside `MountView`; the
+//! transport publishes them under `status` and maps only request-level
+//! failures (a missing record, catalog faults) onto HTTP statuses. This
 //! module moves into the planned namespace crate when routing lands.
 
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError};
@@ -12,14 +14,18 @@ use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapsho
 use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::StoreError;
 
-/// A resolved mount: the published record plus, for formats with a reader,
-/// the table's current snapshot.
-#[derive(Clone, Debug)]
+/// A resolved mount: the published record plus the on-read observation of
+/// the table it names.
+#[derive(Debug)]
 pub struct MountView {
     pub entity: MountEntity,
-    /// `None` for formats without a reader (and for `auto` mounts whose
-    /// subpath holds no Iceberg metadata).
-    pub snapshot: Option<TableSnapshot>,
+    /// Observation of the table behind the mount: the current snapshot for
+    /// formats with a reader, `None` when there is nothing to observe (no
+    /// reader for the format, or an `auto` mount whose subpath holds no
+    /// Iceberg metadata), or the failure the transport publishes under
+    /// `status`. Request-level failures never land here: `view` fails the
+    /// request for them instead.
+    pub observation: Result<Option<TableSnapshot>, MountError>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -59,14 +65,15 @@ impl MountService {
         }
     }
 
-    /// Resolve a mount path into its record and current snapshot view.
+    /// Resolve a mount path into its record and the on-read observation of
+    /// its table. Observation failures — an unresolvable source or missing
+    /// table, an invalid vector column, unreadable metadata, an unreachable
+    /// store — ride inside [`MountView::observation`] so the transport can
+    /// publish them under `status` with a 200.
     ///
     /// # Errors
-    /// `NotFound` for missing mounts, `SourceMissing` when the referenced
-    /// Source is gone, `TableNotFound` for an Iceberg mount whose subpath has
-    /// no metadata, `InvalidMount` when the vector column does not match the
-    /// table schema, `Corrupt`/`Unsupported` for unreadable metadata, and
-    /// `Store`/`Repo` for storage failures.
+    /// `NotFound` for missing mounts and `Repo` for catalog failures; these
+    /// are request-level and never carry observed state.
     pub async fn view(&self, path: &MountPath) -> Result<MountView, MountError> {
         let entity = self
             .catalog
@@ -78,21 +85,26 @@ impl MountService {
                 other => MountError::Repo(other),
             })?;
 
-        let snapshot = match entity.spec.format {
-            TableFormat::Iceberg => Some(self.current_snapshot(&entity).await?),
-            TableFormat::Auto => match self.current_snapshot(&entity).await {
-                Ok(snapshot) => Some(snapshot),
+        let observation = match entity.spec.format {
+            TableFormat::Iceberg => self.observe(&entity).await.map(Some),
+            TableFormat::Auto => match self.observe(&entity).await {
                 // `auto` means "detect": a subpath without Iceberg metadata is
                 // simply not an Iceberg table, not a broken mount.
-                Err(MountError::TableNotFound(_)) => None,
-                Err(err) => return Err(err),
+                Err(MountError::TableNotFound(_)) => Ok(None),
+                other => other.map(Some),
             },
-            TableFormat::Parquet | TableFormat::MilvusBackup => None,
+            // No reader for the format: nothing to observe.
+            TableFormat::Parquet | TableFormat::MilvusBackup => Ok(None),
         };
-        if let Some(snapshot) = &snapshot {
-            validate_vector_column(&entity.spec, snapshot)?;
+        match observation {
+            // Catalog faults fail the request even mid-observation: they are
+            // our outage, not the mount's observed state.
+            Err(err @ MountError::Repo(_)) => Err(err),
+            observation => Ok(MountView {
+                entity,
+                observation,
+            }),
         }
-        Ok(MountView { entity, snapshot })
     }
 
     /// The object store backing a Source configuration; exposed for tests to
@@ -103,6 +115,14 @@ impl MountService {
         spec: &tarn_core::source::SourceSpec,
     ) -> Result<tarn_storage::opendal::ObjectStore, MountError> {
         Ok(self.data_plane.store(spec)?)
+    }
+
+    /// Observe the mount's table: resolve the Source record, read the current
+    /// snapshot and check the declared vector column against its schema.
+    async fn observe(&self, entity: &MountEntity) -> Result<TableSnapshot, MountError> {
+        let snapshot = self.current_snapshot(entity).await?;
+        validate_vector_column(&entity.spec, &snapshot)?;
+        Ok(snapshot)
     }
 
     async fn current_snapshot(&self, entity: &MountEntity) -> Result<TableSnapshot, MountError> {
@@ -116,8 +136,7 @@ impl MountService {
                 other => MountError::Repo(other),
             })?;
         let store = self.data_plane.store(&source.spec)?;
-        let resolver =
-            PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
+        let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let reader = IcebergReader::new(store, resolver);
         reader
             .current_snapshot(&entity.spec.subpath)
@@ -199,7 +218,11 @@ mod tests {
         service
             .catalog
             .mounts()
-            .put(&MountPath::new("/finance/reports").unwrap(), spec, unix_now())
+            .put(
+                &MountPath::new("/finance/reports").unwrap(),
+                spec,
+                unix_now(),
+            )
             .await
             .unwrap();
         MountPath::new("/finance/reports").unwrap()
@@ -220,8 +243,9 @@ mod tests {
         let path = register_iceberg_mount(&service, "embedding").await;
 
         let view = service.view(&path).await.unwrap();
-        assert_eq!(view.snapshot.as_ref().unwrap().snapshot_id, Some(1));
-        assert_eq!(view.snapshot.as_ref().unwrap().total_records(), 3);
+        let snapshot = view.observation.unwrap().unwrap();
+        assert_eq!(snapshot.snapshot_id, Some(1));
+        assert_eq!(snapshot.total_records(), 3);
     }
 
     #[tokio::test]
@@ -231,7 +255,7 @@ mod tests {
         sample_table().await.seed(&store).await;
         let path = register_iceberg_mount(&service, "id").await;
 
-        let error = service.view(&path).await.unwrap_err();
+        let error = service.view(&path).await.unwrap().observation.unwrap_err();
         assert!(matches!(error, MountError::InvalidMount(_)), "{error}");
     }
 
@@ -240,7 +264,7 @@ mod tests {
         let service = ram_service();
         // The mount references a table that was never seeded.
         let path = register_iceberg_mount(&service, "embedding").await;
-        let error = service.view(&path).await.unwrap_err();
+        let error = service.view(&path).await.unwrap().observation.unwrap_err();
         assert!(matches!(error, MountError::TableNotFound(_)), "{error}");
 
         // Deleting the Source breaks the mount at resolution time.
@@ -250,7 +274,7 @@ mod tests {
             .delete(&SourceName::new("lake").unwrap(), unix_now())
             .await
             .unwrap();
-        let error = service.view(&path).await.unwrap_err();
+        let error = service.view(&path).await.unwrap().observation.unwrap_err();
         assert!(matches!(error, MountError::SourceMissing(_)), "{error}");
     }
 

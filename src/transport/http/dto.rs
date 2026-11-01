@@ -9,11 +9,13 @@ use tarn_catalog::repository::{MountEntity, SourceEntity};
 use tarn_core::mount::{CachePolicy, TableFormat, VectorSchema};
 use tarn_core::schema::DataType;
 
-use crate::service::MountView;
+use crate::service::{MountError, MountView};
 
 /// Source identity and provider kind as published in the catalog; observed
-/// state lives under `status` (the k8s status analogue). The connectivity
-/// probe fills nothing beyond `phase` today.
+/// state lives under `status` (the k8s status analogue). `phase` is
+/// `published` wherever nothing has been observed yet (PUT, list), `ready`
+/// when the single-GET connectivity probe answered and `unreachable` — with
+/// a `reason` — when it failed.
 #[derive(Debug, Serialize)]
 pub struct SourceResponse {
     pub source_name: String,
@@ -27,26 +29,59 @@ pub struct SourceResponse {
 #[derive(Debug, Serialize)]
 pub struct SourceStatusResponse {
     pub phase: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl SourceResponse {
-    #[must_use]
-    pub fn of(entity: &SourceEntity) -> Self {
+    fn base(entity: &SourceEntity, status: SourceStatusResponse) -> Self {
         Self {
             source_name: entity.name.as_str().to_owned(),
             provider: entity.spec.provider_name(),
-            status: SourceStatusResponse { phase: "ready" },
+            status,
             revision: entity.revision.clone(),
             created_at: entity.created_at,
             updated_at: entity.updated_at,
         }
     }
+
+    /// The catalog-published metadata only, as answered by PUT and list:
+    /// nothing has been observed about the backend yet.
+    #[must_use]
+    pub fn published(entity: &SourceEntity) -> Self {
+        Self::base(
+            entity,
+            SourceStatusResponse {
+                phase: "published",
+                reason: None,
+            },
+        )
+    }
+
+    /// The single-GET response with the connectivity probe outcome.
+    #[must_use]
+    pub fn probed(entity: &SourceEntity, probe: Result<(), String>) -> Self {
+        let status = match probe {
+            Ok(()) => SourceStatusResponse {
+                phase: "ready",
+                reason: None,
+            },
+            Err(reason) => SourceStatusResponse {
+                phase: "unreachable",
+                reason: Some(reason),
+            },
+        };
+        Self::base(entity, status)
+    }
 }
 
 /// Mount metadata as published in the catalog, with the observed table state
 /// under `status` (the k8s status analogue): computed on read for formats
-/// with a reader, never persisted. `phase` is the readiness of the mount
-/// itself; the observed fields are omitted for formats without a reader.
+/// with a reader, never persisted. `phase` is `published` where nothing has
+/// been observed (PUT, list, formats without a reader), `pending` for an
+/// `auto` mount whose subpath holds no table yet, `ready` once the table
+/// resolved, and a failure phase — `unresolvable`, `invalid`, `unreachable`
+/// or `error`, always with a `reason` — otherwise.
 #[derive(Debug, Serialize)]
 pub struct MountResponse {
     pub path: String,
@@ -65,6 +100,8 @@ pub struct MountResponse {
 pub struct MountStatusResponse {
     pub phase: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schema: Option<Vec<FieldResponse>>,
@@ -73,9 +110,10 @@ pub struct MountStatusResponse {
 }
 
 impl MountStatusResponse {
-    fn published() -> Self {
+    fn unobserved() -> Self {
         Self {
-            phase: "ready",
+            phase: "published",
+            reason: None,
             snapshot_id: None,
             schema: None,
             stats: None,
@@ -84,14 +122,15 @@ impl MountStatusResponse {
 }
 
 impl MountResponse {
+    /// The catalog-published metadata only, as answered by PUT and list.
     #[must_use]
-    pub fn of(entity: &MountEntity) -> Self {
+    pub fn published(entity: &MountEntity) -> Self {
         Self {
             path: entity.path.as_str().to_owned(),
             source: entity.spec.source.as_str().to_owned(),
             subpath: entity.spec.subpath.clone(),
             format: entity.spec.format,
-            status: MountStatusResponse::published(),
+            status: MountStatusResponse::unobserved(),
             vector_schema: entity.spec.vector_schema.clone(),
             cache_policy: entity.spec.cache_policy,
             revision: entity.revision.clone(),
@@ -100,25 +139,60 @@ impl MountResponse {
         }
     }
 
+    /// The single-GET response: publishes the on-read observation under
+    /// `status`. Only request-level failures (a missing mount, catalog
+    /// faults) fail the request before this is built.
     #[must_use]
     pub fn of_view(view: &MountView) -> Self {
-        let mut response = Self::of(&view.entity);
-        if let Some(snapshot) = &view.snapshot {
-            response.status.snapshot_id = snapshot.snapshot_id;
-            response.status.schema = Some(
-                snapshot
-                    .schema
-                    .fields
-                    .iter()
-                    .map(FieldResponse::of)
-                    .collect(),
-            );
-            response.status.stats = Some(TableStatsResponse {
-                total_data_files: snapshot.total_data_files(),
-                total_records: snapshot.total_records(),
-            });
+        let mut response = Self::published(&view.entity);
+        match &view.observation {
+            Ok(Some(snapshot)) => {
+                response.status.phase = "ready";
+                response.status.snapshot_id = snapshot.snapshot_id;
+                response.status.schema = Some(
+                    snapshot
+                        .schema
+                        .fields
+                        .iter()
+                        .map(FieldResponse::of)
+                        .collect(),
+                );
+                response.status.stats = Some(TableStatsResponse {
+                    total_data_files: snapshot.total_data_files(),
+                    total_records: snapshot.total_records(),
+                });
+            }
+            // Nothing to observe: an `auto` mount is waiting for its table to
+            // appear, while formats without a reader stay at `published`.
+            Ok(None) => {
+                response.status.phase = if view.entity.spec.format == TableFormat::Auto {
+                    "pending"
+                } else {
+                    "published"
+                };
+            }
+            Err(err) => {
+                response.status.phase = observation_phase(err);
+                response.status.reason = Some(err.to_string());
+            }
         }
         response
+    }
+}
+
+/// The `status.phase` vocabulary for observed mount failures.
+fn observation_phase(err: &MountError) -> &'static str {
+    match err {
+        MountError::SourceMissing(_) | MountError::TableNotFound(_) => "unresolvable",
+        MountError::InvalidMount(_) => "invalid",
+        MountError::Store(_) => "unreachable",
+        // Request-level failures never reach the status channel (`view`
+        // fails the request for a missing record and catalog faults), so
+        // they can only land here as a bug; classify them as `error` too.
+        MountError::Corrupt(_)
+        | MountError::Unsupported(_)
+        | MountError::NotFound
+        | MountError::Repo(_) => "error",
     }
 }
 

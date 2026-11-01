@@ -81,7 +81,8 @@ async fn source_crud_round_trip_over_http() {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body["source_name"], "s3-prod");
     assert_eq!(body["provider"], "ram");
-    assert_eq!(body["status"]["phase"], "ready");
+    // PUT observes nothing about the backend, so the phase is `published`.
+    assert_eq!(body["status"]["phase"], "published");
     assert!(
         body["revision"]
             .as_str()
@@ -94,6 +95,8 @@ async fn source_crud_round_trip_over_http() {
     let (status, body) = send(&app, "GET", "/v1/sources/s3-prod", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["provider"], "ram");
+    // The probe answers: observed state, not a transport error.
+    assert_eq!(body["status"]["phase"], "ready");
 
     // An update publishes the next version with 200.
     let (status, body) = send(
@@ -125,7 +128,7 @@ async fn source_crud_round_trip_over_http() {
     // Re-registering a deleted name recreates it with 201.
     let (status, body) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body["status"]["phase"], "ready");
+    assert_eq!(body["status"]["phase"], "published");
 }
 
 #[tokio::test]
@@ -191,9 +194,12 @@ async fn get_connectivity_probe_reports_unreachable_backends() {
     let (status, _) = send(&app, "PUT", "/v1/sources/dead-endpoint", Some(unreachable)).await;
     assert_eq!(status, StatusCode::OK);
 
+    // The probe failure is observed state under `status`, not a transport
+    // error: the source itself exists and the request succeeded.
     let (status, body) = send(&app, "GET", "/v1/sources/dead-endpoint", None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"], "unavailable");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "unreachable");
+    assert!(body["status"]["reason"].is_string());
 }
 
 /// Mount request bodies follow design/ch.md §3.2. `parquet` keeps these tests
@@ -315,7 +321,8 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["source"], "s3-prod");
     assert_eq!(body["subpath"], "finance/quarterly_reports");
     assert_eq!(body["format"], "parquet");
-    assert_eq!(body["status"]["phase"], "ready");
+    // PUT observes nothing about the table, so the phase is `published`.
+    assert_eq!(body["status"]["phase"], "published");
     assert!(
         body["revision"]
             .as_str()
@@ -329,6 +336,10 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["path"], "/finance/reports");
     assert_eq!(body["source"], "s3-prod");
+    // No reader for `parquet`: nothing observed, so the phase stays
+    // `published` and the observed fields are absent.
+    assert_eq!(body["status"]["phase"], "published");
+    assert!(body["status"].get("snapshot_id").is_none());
 
     // Updating replaces the single record with 200.
     let update = json!({
@@ -461,10 +472,7 @@ async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
     let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
 
-    let store = app_state
-        .service
-        .test_store(&SourceSpec::Ram)
-        .unwrap();
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
     sample_table().await.seed(&store).await;
 
     let mount = json!({
@@ -492,11 +500,12 @@ async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
     // Listing stays metadata-only: no per-mount probing.
     let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body[0]["status"]["phase"], "published");
     assert!(body[0]["status"].get("snapshot_id").is_none());
 }
 
 #[tokio::test]
-async fn iceberg_mount_get_maps_resolution_failures() {
+async fn iceberg_mount_get_publishes_resolution_failures_under_status() {
     let app_state = state();
     let app = router(app_state.clone());
     let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
@@ -512,32 +521,62 @@ async fn iceberg_mount_get_maps_resolution_failures() {
         })
     };
 
-    // No table under the subpath: 404 on the observed state.
-    let (status, _) =
-        send(&app, "PUT", "/v1/mounts/empty", Some(mount("embedding", "iceberg"))).await;
+    // No table under the subpath: observed state under `status` with 200,
+    // not a 404 — the mount itself exists.
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/empty",
+        Some(mount("embedding", "iceberg")),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, body) = send(&app, "GET", "/v1/mounts/empty", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(body["error"], "not_found");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "unresolvable");
+    assert!(body["status"]["reason"].is_string());
+    assert!(body["status"].get("snapshot_id").is_none());
 
-    // A vector column that is not a list<float32> is a broken mount: 400.
-    let store = app_state
-        .service
-        .test_store(&SourceSpec::Ram)
-        .unwrap();
+    // `auto` over the same empty subpath is waiting for its table.
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/waiting",
+        Some(mount("embedding", "auto")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&app, "GET", "/v1/mounts/waiting", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "pending");
+
+    // A vector column that is not a list<float32> is a broken mount.
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
     sample_table().await.seed(&store).await;
-    let (status, _) =
-        send(&app, "PUT", "/v1/mounts/wrong", Some(mount("id", "iceberg"))).await;
+    let (status, _) = send(
+        &app,
+        "PUT",
+        "/v1/mounts/wrong",
+        Some(mount("id", "iceberg")),
+    )
+    .await;
     assert_eq!(status, StatusCode::CREATED);
     let (status, body) = send(&app, "GET", "/v1/mounts/wrong", None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "invalid_input");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "invalid");
+    assert!(body["status"]["reason"].is_string());
 
     // `auto` over an Iceberg table detects the format and resolves it.
-    let (status, _) =
-        send(&app, "PUT", "/v1/mounts/auto", Some(mount("embedding", "auto"))).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, body) = send(&app, "GET", "/v1/mounts/auto", None).await;
+    let (status, body) = send(&app, "GET", "/v1/mounts/waiting", None).await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "ready");
     assert_eq!(body["status"]["snapshot_id"], 1);
+
+    // Deleting the Source unresolves every mount that names it.
+    let (status, _) = send(&app, "DELETE", "/v1/sources/lake", None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, body) = send(&app, "GET", "/v1/mounts/empty", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"]["phase"], "unresolvable");
+    assert!(body["status"]["reason"].as_str().unwrap().contains("lake"));
 }

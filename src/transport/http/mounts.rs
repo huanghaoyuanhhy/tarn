@@ -55,7 +55,7 @@ pub async fn put_mount(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(MountResponse::of(&outcome.entity))).into_response())
+    Ok((status, Json(MountResponse::published(&outcome.entity))).into_response())
 }
 
 /// `GET /v1/mounts` — list all active mounts, ordered by logical path.
@@ -66,21 +66,25 @@ pub async fn list_mounts(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<MountResponse>>, ApiError> {
     let entities = state.catalog.mounts().list().await.map_err(mount_error)?;
-    Ok(Json(entities.iter().map(MountResponse::of).collect()))
+    Ok(Json(
+        entities.iter().map(MountResponse::published).collect(),
+    ))
 }
 
 /// `GET /v1/mounts/{*path}` — the published mount metadata plus the observed
 /// table state (snapshot, schema, stats) for formats with a reader.
+/// Observation failures are published under `status` with 200; only a
+/// missing mount or a catalog fault fails the request.
 ///
 /// # Errors
-/// Returns `ApiError::NotFound` for missing or tombstoned mounts, and the
-/// mount-resolution categories for table-read failures.
+/// Returns `ApiError::NotFound` for missing or tombstoned mounts and the
+/// catalog error categories for repository failures.
 pub async fn get_mount(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
 ) -> Result<Json<MountResponse>, ApiError> {
     let path = valid_path(&raw_path)?;
-    let view = state.service.view(&path).await?;
+    let view = state.service.view(&path).await.map_err(request_error)?;
     Ok(Json(MountResponse::of_view(&view)))
 }
 
@@ -113,33 +117,18 @@ fn mount_error(err: RepoError) -> ApiError {
     }
 }
 
-/// Map mount-resolution failures onto the stable categories: a missing mount
-/// or table is the caller's 404, a broken mount declaration is 400, unreadable
-/// metadata is our 500, and storage faults are 503.
-impl From<crate::service::MountError> for ApiError {
-    fn from(err: crate::service::MountError) -> Self {
-        use crate::service::MountError;
-        match err {
-            MountError::NotFound => Self::NotFound("mount not found".into()),
-            MountError::SourceMissing(name) => Self::NotFound(format!(
-                "source {name} is not registered; the mount cannot be resolved"
-            )),
-            MountError::TableNotFound(root) => {
-                Self::NotFound(format!("no table metadata found under `{root}`"))
-            }
-            MountError::InvalidMount(detail) => Self::InvalidInput(detail),
-            MountError::Corrupt(detail) => {
-                tracing::error!(%detail, "mount table metadata is corrupt");
-                Self::Internal("table metadata is corrupt".into())
-            }
-            MountError::Unsupported(detail) => Self::Internal(format!(
-                "table metadata uses an unsupported feature: {detail}"
-            )),
-            MountError::Store(store_err) => {
-                tracing::error!(%store_err, "table store failure");
-                Self::Unavailable("table storage is temporarily unavailable".into())
-            }
-            MountError::Repo(repo_err) => Self::from(repo_err),
+/// Map the mount-GET lookup onto request-level categories: a missing mount is
+/// the caller's 404 and catalog faults are 5xx. Observed-state failures do
+/// not travel this path — the service carries them inside `MountView` and
+/// the DTO publishes them under `status`.
+fn request_error(err: crate::service::MountError) -> ApiError {
+    use crate::service::MountError;
+    match err {
+        MountError::NotFound => ApiError::NotFound("mount not found".into()),
+        MountError::Repo(repo_err) => repo_err.into(),
+        other => {
+            tracing::error!(error = %other, "observed-state failure escaped the status channel");
+            ApiError::Internal("observed mount state failed; see server logs".into())
         }
     }
 }

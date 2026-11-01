@@ -46,7 +46,7 @@ pub async fn put_source(
     } else {
         StatusCode::OK
     };
-    Ok((status, Json(SourceResponse::of(&outcome.entity))).into_response())
+    Ok((status, Json(SourceResponse::published(&outcome.entity))).into_response())
 }
 
 /// `GET /v1/sources` — list all registered Sources, ordered by name. Metadata
@@ -58,15 +58,18 @@ pub async fn list_sources(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SourceResponse>>, ApiError> {
     let entities = state.catalog.sources().list().await?;
-    Ok(Json(entities.iter().map(SourceResponse::of).collect()))
+    Ok(Json(
+        entities.iter().map(SourceResponse::published).collect(),
+    ))
 }
 
 /// `GET /v1/sources/{source_name}` — return metadata after probing the
-/// configured backend for reachability.
+/// configured backend for reachability. The probe outcome is observed state:
+/// an unreachable backend is published under `status` with 200, never as a
+/// transport error.
 ///
 /// # Errors
-/// Returns `ApiError::NotFound` for missing/deleted Sources and
-/// `ApiError::Unavailable` when the backend does not answer.
+/// Returns `ApiError::NotFound` for missing/deleted Sources.
 pub async fn get_source(
     State(state): State<Arc<AppState>>,
     Path(raw_name): Path<String>,
@@ -74,18 +77,24 @@ pub async fn get_source(
     let name = valid_name(&raw_name)?;
     let entity = state.catalog.sources().get(&name).await?;
 
+    // Fail on an inconsistent record instead: PUT validates the provider
+    // config, so a stored spec that no longer builds is catalog corruption,
+    // not the source's observed state.
     let operator = build_operator(&entity.spec).map_err(|err| {
         ApiError::Internal(format!(
             "provider_config no longer builds: {}",
             err.message()
         ))
     })?;
-    if let Err(err) = operator.list("/").await {
-        warn!(source = %name, error = %err, "source connectivity probe failed");
-        return Err(ApiError::Unavailable(err.to_string()));
-    }
+    let probe = match operator.list("/").await {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            warn!(source = %name, error = %err, "source connectivity probe failed");
+            Err(err.to_string())
+        }
+    };
 
-    Ok(Json(SourceResponse::of(&entity)))
+    Ok(Json(SourceResponse::probed(&entity, probe)))
 }
 
 /// `DELETE /v1/sources/{source_name}` — publish a tombstone; the physical

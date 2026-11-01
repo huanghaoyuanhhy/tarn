@@ -84,7 +84,7 @@ Response (`201 Created` / `200 OK`):
 {
   "source_name": "corp-lakehouse",
   "provider": "s3",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
@@ -97,7 +97,7 @@ Response (`201 Created` / `200 OK`):
 GET /v1/sources/{source_name}
 ```
 
-Inspect storage Source connectivity.
+Probes the configured backend for reachability. Returns `200 OK` with the published metadata plus, under `status`, the observed connectivity: `phase` is `ready` when the backend answers and `unreachable` — with a `reason` — when the probe fails. Observed state never changes the transport outcome: only a missing Source (`404 Not Found`) or a catalog storage fault fails the request.
 
 #### List Sources
 
@@ -112,7 +112,7 @@ Returns `200 OK` with a JSON array of every registered Source, ordered by name:
   {
     "source_name": "corp-lakehouse",
     "provider": "s3",
-    "status": { "phase": "ready" },
+    "status": { "phase": "published" },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,
     "updated_at": 1793404900
@@ -120,7 +120,7 @@ Returns `200 OK` with a JSON array of every registered Source, ordered by name:
 ]
 ```
 
-Listing is metadata-only: unlike the single-Source GET, it does not probe backends for connectivity. Deleted (tombstoned) Sources do not appear.
+Listing is metadata-only: unlike the single-Source GET, it does not probe backends for connectivity, so `status` stays at `published`. Deleted (tombstoned) Sources do not appear.
 
 #### Delete a Source
 
@@ -178,7 +178,7 @@ Response (`201 Created`):
   "source": "corp-lakehouse",
   "subpath": "finance/quarterly_reports",
   "format": "iceberg",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "vector_schema": {
     "column": "embedding",
     "metric": "cosine"
@@ -190,7 +190,7 @@ Response (`201 Created`):
 }
 ```
 
-Following the Kubernetes resource shape, everything the client declared lives at the top level and everything the server observes lives under `status`. Writing or listing a Mount does not touch the table, so `status` carries only `phase`; `GET /v1/mounts/{*path}` resolves the table and fills the observed state in.
+Following the Kubernetes resource shape, everything the client declared lives at the top level and everything the server observes lives under `status`. Writing or listing a Mount does not touch the table, so `status` stays at `published`; `GET /v1/mounts/{*path}` resolves the table and fills the observed state in.
 
 #### Get Mount metadata
 
@@ -198,7 +198,7 @@ Following the Kubernetes resource shape, everything the client declared lives at
 GET /v1/mounts/{*path}
 ```
 
-Returns `200 OK` with the published mapping plus, under `status`, the observed table state for formats with a reader: `snapshot_id`, `schema`, and `stats` — computed on read from object storage, never persisted. Formats without a reader (`parquet`, `milvus_backup`) and `auto` mounts whose subpath holds no table metadata keep `status` at `phase` only. An `iceberg` mount whose subpath holds no table answers `404 Not Found`; a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`.
+Returns `200 OK` with the published mapping plus, under `status`, the observed table state for formats with a reader: `snapshot_id`, `schema`, and `stats` — computed on read from object storage, never persisted. Observed failures are phases under `status` — each with a `reason` — not transport errors: a deleted Source or a subpath without table metadata is `unresolvable`, a vector column that is not a `list<float32>` field of the table schema is `invalid`, unreadable or unsupported metadata is `error`, and an unreachable object store is `unreachable`; only a missing mount (`404 Not Found`) or a catalog storage fault fails the request. Formats without a reader (`parquet`, `milvus_backup`) stay at `published`; an `auto` mount whose subpath holds no table metadata is `pending` until one appears.
 
 ```json
 {
@@ -238,7 +238,7 @@ Returns `200 OK` with the published mapping plus, under `status`, the observed t
 GET /v1/mounts
 ```
 
-Returns `200 OK` with a JSON array of every active mount, ordered by logical path. Listing is metadata-only: no per-mount table probing, so `status` carries only `phase` (the observed fields arrive on the single-mount GET):
+Returns `200 OK` with a JSON array of every active mount, ordered by logical path. Listing is metadata-only: no per-mount table probing, so `status` stays at `published` (the observed fields arrive on the single-mount GET):
 
 ```json
 [
@@ -247,7 +247,7 @@ Returns `200 OK` with a JSON array of every active mount, ordered by logical pat
     "source": "corp-lakehouse",
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
-    "status": { "phase": "ready" },
+    "status": { "phase": "published" },
     "vector_schema": { "column": "embedding", "metric": "cosine" },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
