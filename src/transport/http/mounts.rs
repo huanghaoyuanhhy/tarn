@@ -69,23 +69,19 @@ pub async fn list_mounts(
     Ok(Json(entities.iter().map(MountResponse::of).collect()))
 }
 
-/// `GET /v1/mounts/{*path}` — return the published mount metadata. Snapshot
-/// and schema fields arrive with the table-format readers.
+/// `GET /v1/mounts/{*path}` — the published mount metadata plus the observed
+/// table state (snapshot, schema, stats) for formats with a reader.
 ///
 /// # Errors
-/// Returns `ApiError::NotFound` for missing or tombstoned mounts.
+/// Returns `ApiError::NotFound` for missing or tombstoned mounts, and the
+/// mount-resolution categories for table-read failures.
 pub async fn get_mount(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
 ) -> Result<Json<MountResponse>, ApiError> {
     let path = valid_path(&raw_path)?;
-    let entity = state
-        .catalog
-        .mounts()
-        .get(&path)
-        .await
-        .map_err(mount_error)?;
-    Ok(Json(MountResponse::of(&entity)))
+    let view = state.service.view(&path).await?;
+    Ok(Json(MountResponse::of_view(&view)))
 }
 
 /// `DELETE /v1/mounts/{*path}` — unmount the path by publishing a tombstone.
@@ -114,6 +110,37 @@ fn mount_error(err: RepoError) -> ApiError {
     match err {
         RepoError::NotFound => ApiError::NotFound("mount not found".into()),
         other => other.into(),
+    }
+}
+
+/// Map mount-resolution failures onto the stable categories: a missing mount
+/// or table is the caller's 404, a broken mount declaration is 400, unreadable
+/// metadata is our 500, and storage faults are 503.
+impl From<crate::service::MountError> for ApiError {
+    fn from(err: crate::service::MountError) -> Self {
+        use crate::service::MountError;
+        match err {
+            MountError::NotFound => Self::NotFound("mount not found".into()),
+            MountError::SourceMissing(name) => Self::NotFound(format!(
+                "source {name} is not registered; the mount cannot be resolved"
+            )),
+            MountError::TableNotFound(root) => {
+                Self::NotFound(format!("no table metadata found under `{root}`"))
+            }
+            MountError::InvalidMount(detail) => Self::InvalidInput(detail),
+            MountError::Corrupt(detail) => {
+                tracing::error!(%detail, "mount table metadata is corrupt");
+                Self::Internal("table metadata is corrupt".into())
+            }
+            MountError::Unsupported(detail) => Self::Internal(format!(
+                "table metadata uses an unsupported feature: {detail}"
+            )),
+            MountError::Store(store_err) => {
+                tracing::error!(%store_err, "table store failure");
+                Self::Unavailable("table storage is temporarily unavailable".into())
+            }
+            MountError::Repo(repo_err) => Self::from(repo_err),
+        }
     }
 }
 

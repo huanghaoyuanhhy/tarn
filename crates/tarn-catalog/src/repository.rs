@@ -468,7 +468,15 @@ fn entity_from(name: SourceName, record: SourceRecord) -> Result<SourceEntity, R
 
 /// A catalog over one object store. Both entity repositories share the store,
 /// so guarded backends (`fs`, `ram`) serialize their writers with each other.
+///
+/// Cheaply cloneable: the repositories are immutable facades over one shared
+/// store, so clones publish through the same records.
+#[derive(Clone)]
 pub struct Catalog {
+    inner: std::sync::Arc<CatalogRepositories>,
+}
+
+struct CatalogRepositories {
     sources: SourceRepository,
     mounts: MountRepository,
 }
@@ -477,19 +485,21 @@ impl Catalog {
     #[must_use]
     pub fn new(store: ObjectStore) -> Self {
         Self {
-            sources: SourceRepository::new(store.clone()),
-            mounts: MountRepository::new(store),
+            inner: std::sync::Arc::new(CatalogRepositories {
+                sources: SourceRepository::new(store.clone()),
+                mounts: MountRepository::new(store),
+            }),
         }
     }
 
     #[must_use]
     pub fn sources(&self) -> &SourceRepository {
-        &self.sources
+        &self.inner.sources
     }
 
     #[must_use]
     pub fn mounts(&self) -> &MountRepository {
-        &self.mounts
+        &self.inner.mounts
     }
 
     /// Ensure the catalog descriptor exists and is a supported schema version.
@@ -499,7 +509,7 @@ impl Catalog {
     /// Returns `RepoError` on store failures or an unsupported existing
     /// descriptor; the caller must not write metadata afterwards.
     pub async fn init(&self, epoch: &str) -> Result<CatalogDescriptor, RepoError> {
-        self.sources.0.init_catalog(epoch).await
+        self.inner.sources.0.init_catalog(epoch).await
     }
 }
 

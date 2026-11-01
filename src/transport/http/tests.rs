@@ -13,13 +13,19 @@ use tower::ServiceExt;
 use super::{AppState, router};
 use tarn_catalog::repository::Catalog;
 use tarn_core::source::SourceSpec;
+use tarn_format_iceberg::fixtures::sample_table;
 use tarn_storage::opendal::ObjectStore;
 
+fn state() -> Arc<AppState> {
+    let catalog = Catalog::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap());
+    Arc::new(AppState {
+        service: crate::service::MountService::new(catalog.clone()),
+        catalog,
+    })
+}
+
 fn app() -> axum::Router {
-    let state = Arc::new(AppState {
-        catalog: Catalog::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap()),
-    });
-    router(state)
+    router(state())
 }
 
 async fn send(
@@ -190,12 +196,13 @@ async fn get_connectivity_probe_reports_unreachable_backends() {
     assert_eq!(body["error"], "unavailable");
 }
 
-/// Mount request bodies follow design/ch.md §3.2.
+/// Mount request bodies follow design/ch.md §3.2. `parquet` keeps these tests
+/// hermetic: the GET handler resolves only formats that have a reader.
 fn mount_body(source: &str) -> Value {
     json!({
         "source": source,
         "subpath": "finance/quarterly_reports",
-        "format": "iceberg",
+        "format": "parquet",
         "vector_schema": { "column": "embedding", "metric": "cosine" },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     })
@@ -307,7 +314,7 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["path"], "/finance/reports");
     assert_eq!(body["source"], "s3-prod");
     assert_eq!(body["subpath"], "finance/quarterly_reports");
-    assert_eq!(body["format"], "iceberg");
+    assert_eq!(body["format"], "parquet");
     assert_eq!(body["status"], "ready");
     assert!(
         body["revision"]
@@ -441,4 +448,95 @@ async fn invalid_mount_requests_map_to_400() {
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert_eq!(body["error"], "invalid_input");
     }
+}
+
+/// An Iceberg mount GET resolves the table through the format reader: the
+/// response carries the observed snapshot, schema and stats (the status
+/// analogue), not just the published mapping.
+#[tokio::test]
+async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
+    let app_state = state();
+    let app = router(app_state.clone());
+
+    let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let store = app_state
+        .service
+        .test_store(&SourceSpec::Ram)
+        .unwrap();
+    sample_table().await.seed(&store).await;
+
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    let (status, _) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, body) = send(&app, "GET", "/v1/mounts/finance/reports", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["snapshot_id"], 1);
+    let fields = body["schema"].as_array().unwrap();
+    assert_eq!(fields[0]["name"], "id");
+    assert_eq!(fields[0]["type"], "int64");
+    assert_eq!(fields[0]["nullable"], false);
+    assert_eq!(fields[2]["type"], "list[float32]");
+    assert_eq!(body["stats"]["total_data_files"], 1);
+    assert_eq!(body["stats"]["total_records"], 3);
+
+    // Listing stays metadata-only: no per-mount probing.
+    let (status, body) = send(&app, "GET", "/v1/mounts", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body[0].get("snapshot_id").is_none());
+}
+
+#[tokio::test]
+async fn iceberg_mount_get_maps_resolution_failures() {
+    let app_state = state();
+    let app = router(app_state.clone());
+    let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let mount = |column: &str, format: &str| {
+        json!({
+            "source": "lake",
+            "subpath": "table",
+            "format": format,
+            "vector_schema": { "column": column, "metric": "cosine" },
+            "cache_policy": { "metadata_ttl_seconds": 300 }
+        })
+    };
+
+    // No table under the subpath: 404 on the observed state.
+    let (status, _) =
+        send(&app, "PUT", "/v1/mounts/empty", Some(mount("embedding", "iceberg"))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&app, "GET", "/v1/mounts/empty", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "not_found");
+
+    // A vector column that is not a list<float32> is a broken mount: 400.
+    let store = app_state
+        .service
+        .test_store(&SourceSpec::Ram)
+        .unwrap();
+    sample_table().await.seed(&store).await;
+    let (status, _) =
+        send(&app, "PUT", "/v1/mounts/wrong", Some(mount("id", "iceberg"))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&app, "GET", "/v1/mounts/wrong", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_input");
+
+    // `auto` over an Iceberg table detects the format and resolves it.
+    let (status, _) =
+        send(&app, "PUT", "/v1/mounts/auto", Some(mount("embedding", "auto"))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, body) = send(&app, "GET", "/v1/mounts/auto", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["snapshot_id"], 1);
 }

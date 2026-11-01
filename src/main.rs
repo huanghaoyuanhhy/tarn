@@ -2,6 +2,7 @@
 //! over object storage and serves the HTTP API.
 
 mod config;
+mod service;
 mod transport;
 
 use std::path::PathBuf;
@@ -82,7 +83,10 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptor = catalog.init(&epoch).await?;
     info!(epoch = %descriptor.epoch, "catalog initialized");
 
-    let app = router(Arc::new(AppState { catalog }));
+    let app = router(Arc::new(AppState {
+        service: crate::service::MountService::new(catalog.clone()),
+        catalog,
+    }));
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;
     info!(bind = %config.server.bind, "tarn listening");
     axum::serve(listener, app).await?;

@@ -19,6 +19,9 @@ mod locator;
 mod reader;
 mod stats;
 
+#[cfg(feature = "test-fixtures")]
+pub mod fixtures;
+
 pub use error::ReaderError;
 pub use locator::{PathResolver, METADATA_DIR, VERSION_HINT_FILE};
 pub use reader::{DataFileEntry, IcebergReader, TableSnapshot};

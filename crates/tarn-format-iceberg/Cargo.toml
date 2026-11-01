@@ -14,7 +14,13 @@ tarn-core = { path = "../tarn-core" }
 tarn-storage = { path = "../tarn-storage" }
 thiserror = "2"
 
+[features]
+test-fixtures = []
+
 [dev-dependencies]
+# Self dev-dependency so the integration tests see the `test-fixtures`
+# feature without production builds compiling it in.
+tarn-format-iceberg = { path = ".", features = ["test-fixtures"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 
 [lints]

@@ -6,5 +6,6 @@
 //! not interpret logical mount paths, table formats, or queries, and it never
 //! exposes credentials beyond what a caller's config already contains.
 
+pub mod data_plane;
 pub mod location;
 pub mod opendal;

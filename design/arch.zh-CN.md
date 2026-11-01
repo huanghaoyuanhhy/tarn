@@ -116,6 +116,8 @@ Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/
 
 负责进程相关事项：CLI 参数、TOML 加载、tracing、HTTP 传输和依赖组装。`config.rs` 可以复用 `SourceSpec` 作为 catalog 启动配置，但不得再次成为 Source 领域类型的所有者。
 
+根 crate 同时承载 mount service（`src/service.rs`）：这是 Mount API 与未来 search 共用的组合层——catalog 记录、mount 引用的 Source、其背后的表格式读取器。Mount GET 观测到的表状态（snapshot、schema、stats）在此按需计算、不落盘；数据面 operator 按 Source 配置复用（`tarn-storage/data_plane.rs`）。该模块在路由落地时迁入 `tarn-namespace`。
+
 HTTP 请求/响应类型放在 `src/transport/http/`，在边界转换到领域类型。启动错误、HTTP 状态映射与存储错误不混为一谈：handler 将 `RepoError` 映射到稳定分类（`NotFound`、`Conflict`、`InvalidInput`、`Unavailable`、`Internal`）。
 
 ## 4. 规划中的执行 crate

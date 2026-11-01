@@ -12,12 +12,16 @@ use axum::Router;
 use axum::routing::{get, put};
 use tarn_catalog::repository::Catalog;
 
+use crate::service::MountService;
+
 pub use error::ApiError;
 
 /// Shared service state. The catalog shares one object store between the
 /// Source and Mount repositories, so their guarded writers serialize with each
-/// other.
+/// other; the mount service composes catalog records with the table-format
+/// readers.
 pub struct AppState {
+    pub service: MountService,
     pub catalog: Catalog,
 }
 

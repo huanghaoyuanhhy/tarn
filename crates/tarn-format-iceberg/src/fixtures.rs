@@ -1,0 +1,189 @@
+//! In-process Iceberg test tables, generated with the `iceberg` crate's own
+//! writers so readers are exercised against real Avro bytes.
+//!
+//! Enabled by the `test-fixtures` feature; never compiled into production
+//! builds.
+
+use std::collections::HashMap;
+
+use iceberg::io::FileIO;
+use iceberg::spec::{
+    DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, ManifestListWriter,
+    ManifestWriterBuilder, NestedField, PartitionSpec, PrimitiveType, Schema as IcebergSchema,
+    SchemaRef, Type,
+};
+use serde_json::{Value, json};
+
+/// A generated Iceberg table: one snapshot, one manifest, one data file with
+/// statistics.
+///
+/// The schema is `id` (long, required), `label` (string), `embedding`
+/// (list<float>); the data file has bounds `id` in 5..=9, `label` from
+/// `apple` to `zebra`, and one null `label`.
+pub struct SampleTable {
+    /// Root the table lives under, relative to the Source.
+    pub table_root: String,
+    /// The v2 metadata document; mutate it before seeding to test corruption
+    /// or reference changes.
+    pub metadata: Value,
+    /// Manifest list and manifest bytes at their bucket-relative keys.
+    pub objects: Vec<(String, Vec<u8>)>,
+}
+
+impl SampleTable {
+    /// Every object of the table including the serialized metadata document,
+    /// ready to seed a store.
+    ///
+    /// # Panics
+    /// Panics when the (fixture-controlled) metadata cannot serialize.
+    #[must_use]
+    pub fn objects_with_metadata(&self) -> Vec<(String, Vec<u8>)> {
+        let mut objects = self.objects.clone();
+        let metadata_key = format!("{}/metadata/v1.metadata.json", self.table_root);
+        objects.push((
+            metadata_key,
+            serde_json::to_vec(&self.metadata).expect("fixture metadata serializes"),
+        ));
+        objects
+    }
+
+    /// Seed the table into an object store with atomic creates.
+    ///
+    /// # Panics
+    /// Panics when an object key already exists or the store fails.
+    pub async fn seed(&self, store: &tarn_storage::opendal::ObjectStore) {
+        for (key, bytes) in self.objects_with_metadata() {
+            store
+                .create_new(&key, &bytes)
+                .await
+                .expect("fixture object seeds");
+        }
+    }
+}
+
+const FIXTURE_BUCKET: &str = "fixture-bucket";
+
+/// Generate the sample table.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+pub async fn sample_table() -> SampleTable {
+    let file_io = FileIO::new_with_memory();
+    let schema = fixture_schema();
+
+    let manifest_uri = format!("s3://{FIXTURE_BUCKET}/table/metadata/manifest-1.avro");
+    let list_uri = format!("s3://{FIXTURE_BUCKET}/table/metadata/snap-1.avro");
+
+    let output = file_io.new_output(&manifest_uri).expect("fixture output");
+    let mut writer = ManifestWriterBuilder::new(
+        output,
+        Some(1),
+        schema.clone(),
+        PartitionSpec::unpartition_spec(),
+    )
+    .build_v2_data();
+    let lower = HashMap::from([(1, Datum::long(5)), (2, Datum::string("apple"))]);
+    let upper = HashMap::from([(1, Datum::long(9)), (2, Datum::string("zebra"))]);
+    let nulls = HashMap::from([(2, 1u64)]);
+    let data_file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_path(format!("s3://{FIXTURE_BUCKET}/table/data/part-a.parquet"))
+        .file_format(DataFileFormat::Parquet)
+        .record_count(3)
+        .file_size_in_bytes(1024)
+        .lower_bounds(lower)
+        .upper_bounds(upper)
+        .null_value_counts(nulls)
+        .build()
+        .expect("fixture data file builds");
+    writer.add_file(data_file, 0).expect("fixture entry adds");
+    let manifest = writer
+        .write_manifest_file()
+        .await
+        .expect("fixture manifest writes");
+
+    let list_output = file_io.new_output(&list_uri).expect("fixture list output");
+    let list_writer = list_output.writer().await.expect("fixture list writer");
+    let mut list_writer = ManifestListWriter::v2(list_writer, 1, None, 0);
+    list_writer
+        .add_manifests([manifest].into_iter())
+        .expect("fixture manifest adds");
+    list_writer.close().await.expect("fixture list closes");
+
+    let mut objects = Vec::new();
+    for uri in [manifest_uri, list_uri] {
+        let bytes = file_io
+            .new_input(&uri)
+            .expect("fixture input")
+            .read()
+            .await
+            .expect("fixture bytes");
+        let key = uri
+            .strip_prefix(&format!("s3://{FIXTURE_BUCKET}/"))
+            .expect("fixture URI");
+        objects.push((key.to_owned(), bytes.to_vec()));
+    }
+
+    SampleTable {
+        table_root: "table".into(),
+        metadata: metadata_document(FIXTURE_BUCKET),
+        objects,
+    }
+}
+
+fn fixture_schema() -> SchemaRef {
+    let embedding = Type::List(ListType {
+        element_field: NestedField::list_element(
+            4,
+            Type::Primitive(PrimitiveType::Float),
+            false,
+        )
+        .into(),
+    });
+    let schema = IcebergSchema::builder()
+        .with_fields([
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+            NestedField::optional(2, "label", Type::Primitive(PrimitiveType::String)).into(),
+            NestedField::optional(3, "embedding", embedding).into(),
+        ])
+        .build()
+        .expect("fixture schema builds");
+    schema.into()
+}
+
+/// Hand-written v2 metadata document referencing the fixture manifests.
+fn metadata_document(bucket: &str) -> Value {
+    json!({
+        "format-version": 2,
+        "table-uuid": "b58eed55-759b-4d1a-9c34-6e165745e2b0",
+        "location": format!("s3://{bucket}/table"),
+        "last-sequence-number": 0,
+        "last-updated-ms": 1_700_000_000_000i64,
+        "last-column-id": 4,
+        "current-schema-id": 0,
+        "schemas": [{
+            "type": "struct",
+            "schema-id": 0,
+            "fields": [
+                {"id": 1, "name": "id", "required": true, "type": "long"},
+                {"id": 2, "name": "label", "required": false, "type": "string"},
+                {"id": 3, "name": "embedding", "required": false, "type": {
+                    "type": "list", "element-id": 4, "element": "float", "element-required": false
+                }}
+            ]
+        }],
+        "default-spec-id": 0,
+        "partition-specs": [{"spec-id": 0, "fields": []}],
+        "last-partition-id": 0,
+        "default-sort-order-id": 0,
+        "sort-orders": [{"order-id": 0, "fields": []}],
+        "current-snapshot-id": 1,
+        "snapshots": [{
+            "snapshot-id": 1,
+            "sequence-number": 0,
+            "timestamp-ms": 1_700_000_000_000i64,
+            "manifest-list": format!("s3://{bucket}/table/metadata/snap-1.avro"),
+            "summary": {"operation": "append"}
+        }]
+    })
+}
