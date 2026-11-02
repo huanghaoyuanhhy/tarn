@@ -43,15 +43,18 @@ The MVP **does not** provide:
 
 ```text
 _tarn/v1/
-├── catalog.json                      # format descriptor
-├── sources/
-│   └── <encoded-source-name>.json
-├── mounts/
-│   └── <encoded-mount-path>.json
-└── .writer.lock                      # fs backend only
+└── catalog/                          # catalog plane subtree
+    ├── catalog.json                  # format descriptor
+    ├── sources/
+    │   └── <encoded-source-name>.json
+    ├── mounts/
+    │   └── <encoded-mount-path>.json
+    └── .writer.lock                  # fs backend only
 ```
 
-A Source name or Mount path is percent-encoded into one key component;
+The `catalog/` subtree is the catalog plane's home under tarn's `_tarn/v1`
+namespace; the index plane keeps its objects beside it under its own prefix. A
+Source name or Mount path is percent-encoded into one key component;
 `/finance/reports` becomes `%2Ffinance%2Freports`. The encoding prevents a name
 or path from adding key segments.
 
@@ -63,9 +66,8 @@ Why one object instead of a pointer plus immutable version records:
 - a normal read is one `GET`, not pointer-plus-record;
 - listing reads one object per entity, not a pointer plus a record.
 
-The previous nested layout (`<entity>/current.json` plus
-`generations/<g>/versions/<v>.json`) is not read. There is no production data;
-an old test bucket should be wiped or use a fresh base path.
+There is no production data; an old test bucket should be wiped or use a
+fresh base path.
 
 ## 3. Record schema
 
@@ -131,7 +133,7 @@ Invariants validated on write and on read:
 
 ## 4. The descriptor
 
-`_tarn/v1/catalog.json` describes the control-plane format:
+`_tarn/v1/catalog/catalog.json` describes the control-plane format:
 
 ```json
 {
@@ -260,8 +262,8 @@ as supported.
 `fs`:
 
 - create and conditional replace are emulated under an exclusive `flock` on
-  `_tarn/v1/.writer.lock`; reads take a shared lock, so a reader never observes
-  a torn file;
+  `_tarn/v1/catalog/.writer.lock`; reads take a shared lock, so a reader never
+  observes a torn file;
 - the token is a SHA-256 of the object bytes;
 - `flock` is host-wide, so sharing the catalog root across hosts is not
   supported.
@@ -409,16 +411,3 @@ invariants are: two writers with the same token admit exactly one commit; a
 token captured before a delete/recreate cannot overwrite the new record; a
 tombstone has no spec; and the record returned by `get` is the object on
 storage.
-
-## 14. Compatibility and evolution
-
-The object layout stays under `_tarn/v1`; the old nested keys from the previous
-implementation (`<entity>/current.json`, `generations/`, `versions/`) are not
-parsed and are ignored. There is no production data, so a fresh base path or a
-wipe is the intended migration.
-
-The record carries `schema_version`; unknown versions are refused rather than
-overwritten. The request body and the persisted spec are currently the same
-type (`SourceSpec`/`MountSpec`). Additive changes to that type therefore need a
-schema bump and a compatibility policy; separating the wire DTO from the
-persistence model is the planned follow-up before the catalog is frozen.

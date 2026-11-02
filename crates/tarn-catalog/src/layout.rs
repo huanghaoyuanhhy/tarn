@@ -1,16 +1,18 @@
 //! Control-plane object keys.
 //!
-//! One object per Source or Mount holds both the current state and the
-//! tombstone; there are no version objects, generation directories or a
-//! separate commit pointer.
+//! `_tarn/v1` is tarn's namespace in the shared storage: the catalog plane
+//! keeps its objects in the `_tarn/v1/catalog/` subtree, and the index plane
+//! sits beside it under its own prefix. One object per Source or Mount holds
+//! both the current state and the tombstone; there are no version objects,
+//! generation directories or a separate commit pointer.
 
 use tarn_core::mount::MountPath;
 use tarn_core::source::SourceName;
 
 pub const CATALOG_PREFIX: &str = "_tarn/v1";
-pub const CATALOG_DESCRIPTOR_KEY: &str = "_tarn/v1/catalog.json";
-pub const SOURCES_PREFIX: &str = "_tarn/v1/sources/";
-pub const MOUNTS_PREFIX: &str = "_tarn/v1/mounts/";
+pub const CATALOG_DESCRIPTOR_KEY: &str = "_tarn/v1/catalog/catalog.json";
+pub const SOURCES_PREFIX: &str = "_tarn/v1/catalog/sources/";
+pub const MOUNTS_PREFIX: &str = "_tarn/v1/catalog/mounts/";
 
 /// Object key of a Source record.
 #[must_use]
@@ -45,12 +47,12 @@ mod tests {
     fn entity_keys_are_single_objects() {
         let source = SourceName::new("s3-prod").unwrap();
         let mount = MountPath::new("/finance/reports").unwrap();
-        assert_eq!(source_key(&source), "_tarn/v1/sources/s3-prod.json");
+        assert_eq!(source_key(&source), "_tarn/v1/catalog/sources/s3-prod.json");
         assert_eq!(
             mount_key(&mount),
-            "_tarn/v1/mounts/%2Ffinance%2Freports.json"
+            "_tarn/v1/catalog/mounts/%2Ffinance%2Freports.json"
         );
-        assert_eq!(CATALOG_DESCRIPTOR_KEY, "_tarn/v1/catalog.json");
+        assert_eq!(CATALOG_DESCRIPTOR_KEY, "_tarn/v1/catalog/catalog.json");
     }
 
     #[test]
@@ -73,18 +75,24 @@ mod tests {
         // The previous layout nested a pointer and version objects under the
         // entity directory; those keys are not single-object entities.
         assert_eq!(
-            parse_key(SOURCES_PREFIX, "_tarn/v1/sources/s3-prod/current.json"),
+            parse_key(
+                SOURCES_PREFIX,
+                "_tarn/v1/catalog/sources/s3-prod/current.json"
+            ),
             None
         );
         assert_eq!(parse_key(SOURCES_PREFIX, CATALOG_DESCRIPTOR_KEY), None);
         assert_eq!(
-            parse_key(SOURCES_PREFIX, "_tarn/v1/sources/.writer.lock"),
+            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/.writer.lock"),
             None
         );
         assert_eq!(
-            parse_key(MOUNTS_PREFIX, "_tarn/v1/sources/s3-prod.json"),
+            parse_key(MOUNTS_PREFIX, "_tarn/v1/catalog/sources/s3-prod.json"),
             None
         );
-        assert_eq!(parse_key(SOURCES_PREFIX, "_tarn/v1/sources/.json"), None);
+        assert_eq!(
+            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/.json"),
+            None
+        );
     }
 }

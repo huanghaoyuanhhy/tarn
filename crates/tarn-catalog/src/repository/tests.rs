@@ -141,7 +141,7 @@ async fn mount_lifecycle_follows_single_object_semantics() {
         let (_dir, catalog) = catalog_for(backend);
         catalog.init("epoch-1").await.unwrap();
         let path = MountPath::new("/finance/reports").unwrap();
-        let key = "_tarn/v1/mounts/%2Ffinance%2Freports.json";
+        let key = "_tarn/v1/catalog/mounts/%2Ffinance%2Freports.json";
 
         let created = catalog
             .mounts()

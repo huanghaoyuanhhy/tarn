@@ -25,22 +25,22 @@ Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates p
 ## Architecture
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│ Source: Physical Storage                                    │
-│ S3 endpoint / region / bucket / credentials / connections   │
-└──────────────────────────┬──────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Source: Physical Storage                                      │
+│ S3 endpoint / region / bucket / credentials / connections     │
+└──────────────────────────┬────────────────────────────────────┘
                            │ Source + subpath
                            ▼
-┌─────────────────────────────────────────────────────────────┐
-│ Mount: Logical Namespace (VFS)                              │
-│ Logical path / format / vector column / metric / cache TTL  │
-└──────────────────────────┬──────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Mount: Logical Namespace (VFS)                                │
+│ Logical path / format / vector column / metric / cache TTL    │
+└──────────────────────────┬────────────────────────────────────┘
                            │ Path + vector + filter
                            ▼
-┌─────────────────────────────────────────────────────────────┐
-│ Search: Query Execution                                     │
-│ Routing → metadata pruning → vector scan → Top-K → projection│
-└─────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Search: Query Execution                                       │
+│ Routing → metadata pruning → vector scan → Top-K → projection │
+└───────────────────────────────────────────────────────────────┘
 ```
 
 | Concept | Responsibility |
@@ -89,31 +89,31 @@ The optional `server` section sets the HTTP listener:
 bind = "127.0.0.1:8080"
 ```
 
-The `catalog` section defines the object storage that holds Tarn's own control-plane metadata. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
+The `storage` section defines Tarn's own object storage, shared by both planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`, and the index plane (segments, manifest, `current` pointer) writes here under its own key prefix. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
 
 ```toml
 # S3 and S3-compatible stores (MinIO, OSS, R2, ...)
-[catalog]
+[storage]
 provider = "s3"
 
-[catalog.provider_config]
+[storage.provider_config]
 bucket = "corp-lakehouse"
 base_path = "warehouse"
 region = "us-west-2"
 
-[catalog.provider_config.cred]
+[storage.provider_config.cred]
 type = "iam"
 
 # A local directory (single-host: catalog writers are serialized with a
 # file lock, sharing the root across hosts is not supported)
-[catalog]
+[storage]
 provider = "fs"
 
-[catalog.provider_config]
+[storage.provider_config]
 root = "/tmp/tarn-data"
 
 # Process-local memory for tests and development; metadata is lost on restart
-[catalog]
+[storage]
 provider = "ram"
 ```
 

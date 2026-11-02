@@ -29,7 +29,7 @@ use tokio::sync::Mutex;
 /// Lock file guarding conditional writes on `fs` backends. It lives inside the
 /// catalog namespace and must never be treated as data: it is not a `.json`
 /// version key, and cleanup must not delete it while writers are running.
-pub const WRITER_LOCK_KEY: &str = "_tarn/v1/.writer.lock";
+pub const WRITER_LOCK_KEY: &str = "_tarn/v1/catalog/.writer.lock";
 
 const READ_RACE_ATTEMPTS: usize = 4;
 

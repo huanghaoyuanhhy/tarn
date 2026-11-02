@@ -1,5 +1,5 @@
 //! Mount repository: Mount metadata as one object per entity under
-//! `_tarn/v1/mounts/<encoded-path>.json`.
+//! `_tarn/v1/catalog/mounts/<encoded-path>.json`.
 
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::vault::Vault;

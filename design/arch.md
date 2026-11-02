@@ -87,9 +87,9 @@ Owns Source and Mount metadata persistence. Object storage is authoritative; mem
 Each Source or Mount is one object:
 
 ```text
-_tarn/v1/catalog.json
-_tarn/v1/sources/<encoded-name>.json
-_tarn/v1/mounts/<encoded-path>.json
+_tarn/v1/catalog/catalog.json
+_tarn/v1/catalog/sources/<encoded-name>.json
+_tarn/v1/catalog/mounts/<encoded-path>.json
 ```
 
 A Source name or Mount path is percent-encoded into one key component; `/finance/reports` becomes `%2Ffinance%2Freports`. The old nested pointer/version layout is not read.

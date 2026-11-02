@@ -8,16 +8,21 @@
 # HTTP listener; defaults to "127.0.0.1:8080"
 bind = "127.0.0.1:8080"
 
-[catalog]
-# Object storage that holds the catalog metadata. Fields mirror the Source API
-# request body (PUT /v1/sources/{source_name}). Supported providers:
+[storage]
+# Tarn's own object storage, shared by both planes: the catalog keeps its
+# control-plane records here under `_tarn/v1/`, and the index plane keeps its
+# objects (segments, manifest, `current` pointer) here under its own key
+# prefix. This section is infrastructure owned by tarn — user data is reached
+# through Sources registered via the API, not through this section. Fields
+# mirror the Source API request body (PUT /v1/sources/{source_name}).
+# Supported providers:
 #   - "s3": S3 and S3-compatible stores (MinIO, OSS, R2, ...)
 #   - "fs": a local directory (single host; catalog writers are serialized
 #           with a file lock, sharing the root across hosts is unsupported)
 #   - "ram": process-local memory for tests and development
 provider = "s3"
 
-[catalog.provider_config]
+[storage.provider_config]
 bucket = "corp-lakehouse"
 # Prefix inside the bucket, defaults to ""
 base_path = "warehouse"
@@ -29,35 +34,35 @@ force_path_style = false
 
 # Pick exactly one credential type: iam / static / anonymous
 
-[catalog.provider_config.cred]
+[storage.provider_config.cred]
 # Instance metadata credentials (IRSA, Task Role, or EC2 IMDS)
 type = "iam"
 
 # Static access keys:
-# [catalog.provider_config.cred]
+# [storage.provider_config.cred]
 # type = "static"
 # access_key_id = "AKIAIOSFODNN7EXAMPLE"
 # secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
 # session_token = "..."          # optional
 
 # Public read-only datasets:
-# [catalog.provider_config.cred]
+# [storage.provider_config.cred]
 # type = "anonymous"
 
 # Local filesystem catalog (replace the s3 blocks above with):
-# [catalog]
+# [storage]
 # provider = "fs"
 #
-# [catalog.provider_config]
+# [storage.provider_config]
 # root = "/tmp/tarn-data"
 
 # In-memory catalog (metadata is lost on restart):
-# [catalog]
+# [storage]
 # provider = "ram"
 
 # Credentials vault: seals Source static credentials before they are written
 # to the catalog, so the metadata storage alone (a leaked bucket, a backup)
-# never exposes a secret. Provider shapes mirror the [catalog] section.
+# never exposes a secret. Provider shapes mirror the [storage] section.
 # Defaults to "noop" — plain JSON — when the section is absent.
 
 # Fixed-key vault: AES-256-GCM under a 256-bit key. Exactly one of `key`

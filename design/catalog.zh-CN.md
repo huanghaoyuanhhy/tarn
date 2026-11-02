@@ -29,15 +29,16 @@ MVP **不提供**：
 
 ```text
 _tarn/v1/
-├── catalog.json                      # 格式描述符
-├── sources/
-│   └── <encoded-source-name>.json
-├── mounts/
-│   └── <encoded-mount-path>.json
-└── .writer.lock                      # 仅 fs 后端
+└── catalog/                          # catalog 平面子树
+    ├── catalog.json                  # 格式描述符
+    ├── sources/
+    │   └── <encoded-source-name>.json
+    ├── mounts/
+    │   └── <encoded-mount-path>.json
+    └── .writer.lock                  # 仅 fs 后端
 ```
 
-Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/reports` 变成 `%2Ffinance%2Freports`。编码保证名字或路径不能增加 key 段。
+`catalog/` 子树是 catalog 平面在 Tarn `_tarn/v1` 命名空间下的家；index 平面的对象以自己的前缀放在它旁边。Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/reports` 变成 `%2Ffinance%2Freports`。编码保证名字或路径不能增加 key 段。
 
 为什么用单对象，而不是“指针 + 不可变版本记录”：
 
@@ -46,7 +47,7 @@ Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/
 - 正常读取是一次 `GET`，而不是指针加记录；
 - listing 每个实体读一个对象，而不是指针加记录。
 
-旧的嵌套布局（`<entity>/current.json` 加 `generations/<g>/versions/<v>.json`）不再读取。目前没有生产数据；旧的测试 bucket 应当清空或使用新的 base path。
+目前没有生产数据；旧的测试 bucket 应当清空或使用新的 base path。
 
 ## 3. 记录结构
 
@@ -105,7 +106,7 @@ tombstone：
 
 ## 4. 描述符
 
-`_tarn/v1/catalog.json` 描述控制面格式：
+`_tarn/v1/catalog/catalog.json` 描述控制面格式：
 
 ```json
 {
@@ -193,7 +194,7 @@ S3 路径由 `crates/tarn-catalog/tests/s3_live.rs` 在 RustFS 上验证；MinIO
 
 `fs`：
 
-- 创建和条件替换在 `_tarn/v1/.writer.lock` 的独占 `flock` 下模拟；读取使用共享锁，因此读者不会看到写了一半的文件；
+- 创建和条件替换在 `_tarn/v1/catalog/.writer.lock` 的独占 `flock` 下模拟；读取使用共享锁，因此读者不会看到写了一半的文件；
 - token 是对象字节的 SHA-256；
 - `flock` 只在同一主机有效，因此不支持跨主机共享 catalog root。
 
@@ -280,9 +281,3 @@ cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
 ```
 
 测试已在 RustFS 1.0.4 上通过。串行执行避免独立测试 runtime 与共享 HTTP 客户端之间的干扰。关键不变量是：同一 token 的两个写者恰好一个提交；删除/重建前捕获的 token 不能覆盖新记录；tombstone 没有 spec；`get` 返回的记录就是存储上的对象。
-
-## 14. 兼容与演进
-
-对象布局仍在 `_tarn/v1` 下；上一版实现的嵌套 key（`<entity>/current.json`、`generations/`、`versions/`）不会被解析，会被忽略。没有生产数据，清空或换一个 base path 就是预期的迁移方式。
-
-记录带 `schema_version`；未知版本会被拒绝而不是覆盖。请求体和持久化 spec 目前是同一个类型（`SourceSpec`/`MountSpec`）。因此对该类型的增量修改需要 schema bump 和兼容策略；在 catalog 冻结之前，把 wire DTO 与持久化模型分开是计划中的后续工作。

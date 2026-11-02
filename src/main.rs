@@ -58,9 +58,9 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let path = &args.config;
     let config = Config::load(path).await?;
 
-    let provider = config.catalog.provider_name();
+    let provider = config.storage.provider_name();
     info!(path = %path.display(), provider, "loaded config");
-    match &config.catalog {
+    match &config.storage {
         tarn_core::source::SourceSpec::S3(pc) => info!(
             bucket = %pc.bucket,
             base_path = %pc.base_path,
@@ -68,13 +68,13 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
             endpoint = ?pc.endpoint,
             force_path_style = pc.force_path_style,
             cred = pc.cred.kind(),
-            "catalog configured"
+            "storage configured"
         ),
-        tarn_core::source::SourceSpec::Fs(fs) => info!(root = %fs.root, "catalog configured"),
-        tarn_core::source::SourceSpec::Ram => info!("catalog configured"),
+        tarn_core::source::SourceSpec::Fs(fs) => info!(root = %fs.root, "storage configured"),
+        tarn_core::source::SourceSpec::Ram => info!("storage configured"),
     }
 
-    let store = ObjectStore::from_source_spec(&config.catalog)?;
+    let store = ObjectStore::from_source_spec(&config.storage)?;
     // Fail fast on vault misconfiguration before any catalog write happens.
     let vault = config.vault.build()?;
     match &config.vault {

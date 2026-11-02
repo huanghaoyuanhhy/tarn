@@ -87,9 +87,9 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 每个 Source 或 Mount 是一个对象：
 
 ```text
-_tarn/v1/catalog.json
-_tarn/v1/sources/<encoded-name>.json
-_tarn/v1/mounts/<encoded-path>.json
+_tarn/v1/catalog/catalog.json
+_tarn/v1/catalog/sources/<encoded-name>.json
+_tarn/v1/catalog/mounts/<encoded-path>.json
 ```
 
 Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/reports` 转为 `%2Ffinance%2Freports`。旧的嵌套指针/版本布局不再读取。

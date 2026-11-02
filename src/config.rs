@@ -1,11 +1,13 @@
 //! Startup configuration.
 //!
-//! The `catalog` section describes the object storage that holds Tarn's own
-//! control-plane metadata. Its shape mirrors the Source API request body
-//! (`PUT /v1/sources/{source_name}`) from the design document, so the same
-//! storage can later be registered as a Source verbatim. The `vault` section
-//! uses the same provider-tagged shape and controls how Source credentials
-//! are sealed at rest in the catalog.
+//! The `storage` section describes Tarn's own object storage, shared by both
+//! planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`,
+//! and the index plane keeps its objects (segments, manifest, `current`
+//! pointer) here under its own key prefix. Its shape mirrors the Source API
+//! request body (`PUT /v1/sources/{source_name}`) from the design document, so
+//! the same storage can later be registered as a Source verbatim. The `vault`
+//! section uses the same provider-tagged shape and controls how Source
+//! credentials are sealed at rest in the catalog.
 
 use std::path::{Path, PathBuf};
 
@@ -22,8 +24,9 @@ pub struct Config {
     /// HTTP listener settings.
     #[serde(default)]
     pub server: ServerConfig,
-    /// Object storage that holds the catalog metadata.
-    pub catalog: SourceSpec,
+    /// Tarn's own object storage, shared by both planes: catalog records
+    /// under `_tarn/v1/catalog/`, index-plane objects under their own prefix.
+    pub storage: SourceSpec,
     /// Credentials vault sealing Source secrets at rest. Defaults to
     /// [`VaultConfig::Noop`] — plain JSON — when the section is absent.
     #[serde(default)]
@@ -50,7 +53,7 @@ fn default_bind() -> String {
     "127.0.0.1:8080".into()
 }
 
-/// Credentials vault provider, shaped like the `[catalog]` section:
+/// Credentials vault provider, shaped like the `[storage]` section:
 /// `provider = "<kind>"` plus a `[vault.provider_config]` table where the
 /// provider needs one.
 #[derive(Debug, Default, Deserialize)]
@@ -153,7 +156,7 @@ pub enum ConfigError {
         path: PathBuf,
         source: toml::de::Error,
     },
-    #[error("invalid catalog config: {0}")]
+    #[error("invalid storage config: {0}")]
     Invalid(String),
 }
 
@@ -191,14 +194,14 @@ impl Config {
     /// Fail fast at startup: semantic requirements of the catalog provider
     /// and the vault.
     fn validate(&self) -> Result<(), ConfigError> {
-        self.catalog
+        self.storage
             .validate()
             .map_err(|err| ConfigError::Invalid(err.to_string()))?;
-        if let SourceSpec::S3(pc) = &self.catalog
+        if let SourceSpec::S3(pc) = &self.storage
             && matches!(pc.cred, Credentials::Sealed { .. })
         {
             return Err(ConfigError::Invalid(
-                "cred.type = sealed is a catalog-internal storage form and cannot be used in configuration"
+                "cred.type = sealed is a storage-internal form and cannot be used in configuration"
                     .into(),
             ));
         }
@@ -215,20 +218,20 @@ mod tests {
     fn parses_minimal_iam_config() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
             region = "us-west-2"
 
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "iam"
             "#,
         )
         .unwrap();
 
-        let SourceSpec::S3(pc) = &config.catalog else {
+        let SourceSpec::S3(pc) = &config.storage else {
             panic!("expected s3 provider");
         };
         assert_eq!(pc.bucket, "corp-lakehouse");
@@ -245,14 +248,14 @@ mod tests {
     fn parses_static_credentials() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
             base_path = "warehouse"
 
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "static"
             access_key_id = "AKIAIOSFODNN7EXAMPLE"
             secret_access_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
@@ -261,7 +264,7 @@ mod tests {
         )
         .unwrap();
 
-        let SourceSpec::S3(pc) = &config.catalog else {
+        let SourceSpec::S3(pc) = &config.storage else {
             panic!("expected s3 provider");
         };
         assert_eq!(pc.base_path, "warehouse");
@@ -286,19 +289,19 @@ mod tests {
     fn parses_anonymous_config_without_session_token() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "public-datasets"
 
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "anonymous"
             "#,
         )
         .unwrap();
 
-        let SourceSpec::S3(pc) = &config.catalog else {
+        let SourceSpec::S3(pc) = &config.storage else {
             panic!("expected s3 provider");
         };
         assert!(matches!(pc.cred, Credentials::Anonymous));
@@ -311,15 +314,15 @@ mod tests {
             [server]
             bind = "127.0.0.1:9100"
 
-            [catalog]
+            [storage]
             provider = "s3"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "tarn"
             endpoint = "http://127.0.0.1:9000"
             force_path_style = true
 
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "static"
             access_key_id = "minioadmin"
             secret_access_key = "minioadmin"
@@ -327,7 +330,7 @@ mod tests {
         )
         .unwrap();
 
-        let SourceSpec::S3(pc) = &config.catalog else {
+        let SourceSpec::S3(pc) = &config.storage else {
             panic!("expected s3 provider");
         };
         assert_eq!(pc.endpoint.as_deref(), Some("http://127.0.0.1:9000"));
@@ -341,24 +344,24 @@ mod tests {
     fn parses_ram_and_fs_providers() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
             "#,
         )
         .unwrap();
-        assert_eq!(config.catalog.provider_name(), "ram");
+        assert_eq!(config.storage.provider_name(), "ram");
 
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "fs"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             root = "/tmp/tarn-data"
             "#,
         )
         .unwrap();
-        let SourceSpec::Fs(fs) = &config.catalog else {
+        let SourceSpec::Fs(fs) = &config.storage else {
             panic!("expected fs provider");
         };
         assert_eq!(fs.root, "/tmp/tarn-data");
@@ -371,12 +374,12 @@ mod tests {
         // ignored. All other levels are strictly validated.
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
             typo_field = 1
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "iam"
             "#,
         )
@@ -385,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_missing_catalog_section() {
+    fn rejects_missing_storage_section() {
         let err = Config::parse("").unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
     }
@@ -394,11 +397,11 @@ mod tests {
     fn rejects_unknown_provider() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "gcs"
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "iam"
             "#,
         )
@@ -410,9 +413,9 @@ mod tests {
     fn rejects_missing_credentials() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
             "#,
         )
@@ -424,11 +427,11 @@ mod tests {
     fn rejects_empty_bucket() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = ""
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "iam"
             "#,
         )
@@ -440,9 +443,9 @@ mod tests {
     fn rejects_empty_fs_root() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "fs"
-            [catalog.provider_config]
+            [storage.provider_config]
             root = "  "
             "#,
         )
@@ -454,11 +457,11 @@ mod tests {
     fn rejects_blank_static_credentials() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "static"
             access_key_id = "  "
             secret_access_key = ""
@@ -477,7 +480,7 @@ mod tests {
     fn vault_defaults_to_noop_when_absent() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
             "#,
         )
@@ -490,7 +493,7 @@ mod tests {
     fn parses_static_vault_with_inline_key() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -514,7 +517,7 @@ mod tests {
     fn parses_static_vault_key_from_environment() {
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -539,7 +542,7 @@ mod tests {
         let cases = [
             // Exactly one key source is required.
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -550,7 +553,7 @@ mod tests {
             key_env = "TARN_TEST_VAULT_KEY"
             "#,
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -560,7 +563,7 @@ mod tests {
             "#,
             // The environment variable must exist at startup.
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -571,7 +574,7 @@ mod tests {
             "#,
             // The material must decode.
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -582,7 +585,7 @@ mod tests {
             "#,
             // The material must be 32 bytes.
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -601,7 +604,7 @@ mod tests {
         // The reserved provider name parses but clearly refuses to start.
         let config = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "ram"
 
             [vault]
@@ -617,16 +620,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_sealed_catalog_credentials() {
+    fn rejects_sealed_storage_credentials() {
         let err = Config::parse(
             r#"
-            [catalog]
+            [storage]
             provider = "s3"
 
-            [catalog.provider_config]
+            [storage.provider_config]
             bucket = "corp-lakehouse"
 
-            [catalog.provider_config.cred]
+            [storage.provider_config.cred]
             type = "sealed"
             blob = "tarnenc:v1:static:k1:AAAA"
             "#,

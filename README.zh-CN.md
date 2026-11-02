@@ -25,22 +25,22 @@ Tarn 是一个面向 Lakehouse 的搜索引擎，目标是在 S3 等对象存储
 ## 架构
 
 ```text
-┌─────────────────────────────────────────────────────────────┐
-│ Source：物理存储层                                          │
-│ S3 endpoint / region / bucket / 凭证 / 连接池               │
-└──────────────────────────┬──────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Source: Physical Storage                                      │
+│ S3 endpoint / region / bucket / credentials / connections     │
+└──────────────────────────┬────────────────────────────────────┘
                            │ Source + subpath
                            ▼
-┌─────────────────────────────────────────────────────────────┐
-│ Mount：逻辑命名空间层（VFS）                                │
-│ 逻辑路径 / 表格式 / 向量列 / 距离度量 / 元数据缓存策略      │
-└──────────────────────────┬──────────────────────────────────┘
-                           │ 逻辑路径 + 向量 + 过滤条件
+┌───────────────────────────────────────────────────────────────┐
+│ Mount: Logical Namespace (VFS)                                │
+│ Logical path / format / vector column / metric / cache TTL    │
+└──────────────────────────┬────────────────────────────────────┘
+                           │ Path + vector + filter
                            ▼
-┌─────────────────────────────────────────────────────────────┐
-│ Search：查询执行层                                          │
-│ 路由解析 → 元数据裁剪 → 向量扫描 → Top-K → 延迟投影         │
-└─────────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│ Search: Query Execution                                       │
+│ Routing → metadata pruning → vector scan → Top-K → projection │
+└───────────────────────────────────────────────────────────────┘
 ```
 
 | 概念 | 职责 |
@@ -89,30 +89,30 @@ Tarn 启动时读取一份 TOML 配置文件，路径按以下顺序解析：
 bind = "127.0.0.1:8080"
 ```
 
-`catalog` 段定义 Tarn 自身控制面元数据所在的对象存储，字段结构与 Source API（`PUT /v1/sources/{source_name}`）的请求体一致，之后可将同一份存储原样注册为 Source。支持三种 provider：
+`storage` 段定义 Tarn 自身的对象存储，由两个平面共用：catalog 的控制面记录放在 `_tarn/v1/catalog/` 前缀下，index 平面（segment、manifest、`current` 指针）以自己的 key 前缀写入同一份存储。字段结构与 Source API（`PUT /v1/sources/{source_name}`）的请求体一致，之后可将同一份存储原样注册为 Source。支持三种 provider：
 
 ```toml
 # S3 及 S3 兼容存储（MinIO、OSS、R2 等）
-[catalog]
+[storage]
 provider = "s3"
 
-[catalog.provider_config]
+[storage.provider_config]
 bucket = "corp-lakehouse"
 base_path = "warehouse"
 region = "us-west-2"
 
-[catalog.provider_config.cred]
+[storage.provider_config.cred]
 type = "iam"
 
 # 本地目录（单机场景：catalog 写入通过文件锁串行化，不支持跨主机共享同一 root）
-[catalog]
+[storage]
 provider = "fs"
 
-[catalog.provider_config]
+[storage.provider_config]
 root = "/tmp/tarn-data"
 
 # 进程内存，用于测试和开发；重启后元数据丢失
-[catalog]
+[storage]
 provider = "ram"
 ```
 
