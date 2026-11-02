@@ -7,7 +7,7 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use std::sync::Arc;
-use tarn_catalog::repository::{Catalog, MountEntity, RepoError};
+use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
 use tarn_core::query::SearchQuery;
@@ -106,8 +106,11 @@ impl MountService {
             })?;
 
         let observation = match entity.spec.format {
-            TableFormat::Iceberg => self.observe(&entity, Arc::clone(&meter)).await.map(Some),
-            TableFormat::Auto => match self.observe(&entity, Arc::clone(&meter)).await {
+            TableFormat::Iceberg => self
+                .observe_metered(&entity, Arc::clone(&meter))
+                .await
+                .map(Some),
+            TableFormat::Auto => match self.observe_metered(&entity, Arc::clone(&meter)).await {
                 // `auto` means "detect": a subpath without Iceberg metadata is
                 // simply not an Iceberg table, not a broken mount.
                 Err(MountError::TableNotFound(_)) => Ok(None),
@@ -137,14 +140,44 @@ impl MountService {
         Ok(self.data_plane.store(spec)?)
     }
 
-    /// Observe the mount's table: resolve the Source record, read the current
-    /// snapshot and check the declared vector column against its schema.
-    async fn observe(
+    /// Observe the mount through one request-scoped resolution: the Source
+    /// record is read once, its operator built once and metered, and the
+    /// snapshot read through that handle. `view`'s observation rides on this;
+    /// [`Self::resolve_search`] threads the same pieces itself so nothing is
+    /// resolved twice.
+    async fn observe_metered(
         &self,
         entity: &MountEntity,
         meter: Arc<ReadMeter>,
     ) -> Result<TableSnapshot, MountError> {
-        let snapshot = self.current_snapshot(entity, meter).await?;
+        let source = self.resolve_source(entity).await?;
+        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
+        self.observe(entity, &source, store).await
+    }
+
+    /// The Source record a mount names, or `SourceMissing` when it was
+    /// deleted out from under the mount.
+    async fn resolve_source(&self, entity: &MountEntity) -> Result<SourceEntity, MountError> {
+        self.catalog
+            .sources()
+            .get(&entity.spec.source)
+            .await
+            .map_err(|err| match err {
+                RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
+                other => MountError::Repo(other),
+            })
+    }
+
+    /// Observe the mount's table: read the current snapshot through `store`
+    /// (already metered and resolved from `source`) and check the declared
+    /// vector column against its schema.
+    async fn observe(
+        &self,
+        entity: &MountEntity,
+        source: &SourceEntity,
+        store: ObjectStore,
+    ) -> Result<TableSnapshot, MountError> {
+        let snapshot = self.current_snapshot(entity, source, store).await?;
         validate_vector_column(&entity.spec, &snapshot)?;
         Ok(snapshot)
     }
@@ -152,18 +185,9 @@ impl MountService {
     async fn current_snapshot(
         &self,
         entity: &MountEntity,
-        meter: Arc<ReadMeter>,
+        source: &SourceEntity,
+        store: ObjectStore,
     ) -> Result<TableSnapshot, MountError> {
-        let source = self
-            .catalog
-            .sources()
-            .get(&entity.spec.source)
-            .await
-            .map_err(|err| match err {
-                RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
-                other => MountError::Repo(other),
-            })?;
-        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
         let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let reader = IcebergReader::new(store, resolver);
         reader
@@ -172,10 +196,16 @@ impl MountService {
             .map_err(map_reader_error)
     }
 
-    /// Resolve a mount for search: like [`MountService::view`], but the
-    /// observed table state must exist — observed failures fail the request
-    /// instead of riding inside the view (search design §10). The
-    /// resolution's table-metadata reads count into `meter`.
+    /// Resolve a mount for search (search design §4.1): the chain "mount
+    /// record → Source record → format reader → snapshot" runs exactly once
+    /// per request, and every later stage consumes that one resolution — the
+    /// snapshot observation reads table metadata through the metered operator
+    /// built here, and execution scans data through the same handle, which
+    /// [`ResolvedMount`] carries. Nothing downstream re-resolves the Source,
+    /// so a re-registration mid-request cannot make one request read metadata
+    /// through one Source configuration and data through another. Observed
+    /// failures fail the request instead of riding inside a view (§10). The
+    /// resolution's object reads count into `meter`.
     ///
     /// # Errors
     /// Request-level failures (`NotFound`, catalog faults) and every observed
@@ -186,36 +216,32 @@ impl MountService {
         path: &MountPath,
         meter: Arc<ReadMeter>,
     ) -> Result<ResolvedMount, MountError> {
-        let view = self.view_metered(path, meter).await?;
-        let entity = &view.entity;
-        let snapshot = match view.observation {
-            Ok(Some(snapshot)) => snapshot,
-            Ok(None) => match entity.spec.format {
-                // `auto` with no table yet: nothing to search under the path.
-                TableFormat::Auto => {
-                    return Err(MountError::TableNotFound(entity.spec.subpath.clone()));
-                }
-                // No reader for the format: search cannot serve it yet.
-                TableFormat::Parquet | TableFormat::MilvusBackup => {
-                    return Err(MountError::Unsupported(format!(
-                        "format {:?} has no search reader yet",
-                        entity.spec.format
-                    )));
-                }
-                TableFormat::Iceberg => unreachable!("iceberg mounts always observe"),
-            },
-            Err(err) => return Err(err),
-        };
-        let source = self
+        let entity = self
             .catalog
-            .sources()
-            .get(&entity.spec.source)
+            .mounts()
+            .get(path)
             .await
             .map_err(|err| match err {
-                RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
+                RepoError::NotFound => MountError::NotFound,
                 other => MountError::Repo(other),
             })?;
-        let store = self.data_plane.store(&source.spec)?;
+        // Formats with no reader are refused before the Source is touched,
+        // matching `view`, which has nothing to observe for them.
+        if matches!(
+            entity.spec.format,
+            TableFormat::Parquet | TableFormat::MilvusBackup
+        ) {
+            return Err(MountError::Unsupported(format!(
+                "format {:?} has no search reader yet",
+                entity.spec.format
+            )));
+        }
+        let source = self.resolve_source(&entity).await?;
+        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
+        // `auto` mounts whose subpath holds no Iceberg metadata surface the
+        // reader's `TableNotFound` here like plain `iceberg` ones: there is
+        // nothing to search under the path either way.
+        let snapshot = self.observe(&entity, &source, store.clone()).await?;
         Ok(ResolvedMount {
             spec: entity.spec.clone(),
             snapshot_id: snapshot.snapshot_id,
@@ -242,16 +268,18 @@ fn map_reader_error(err: ReaderError) -> MountError {
 /// The request-scoped view of a mounted table for search (search design
 /// §4.1): resolved once at entry, immutable for the rest of the request. It
 /// owns everything execution needs — the cloned spec, the snapshot's schema
-/// and alive data files, and the data-plane operator of the resolved Source,
-/// which keeps the Source's backend alive even if the record is re-registered
-/// and the `DataPlane` cache evicts mid-flight. Execution never re-resolves
-/// and never sees credentials.
+/// and alive data files, and the request's metered data-plane operator of the
+/// resolved Source, which keeps the Source's backend alive even if the record
+/// is re-registered and the `DataPlane` cache evicts mid-flight. Execution
+/// never re-resolves and never sees credentials.
 pub struct ResolvedMount {
     pub spec: MountSpec,
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,
     pub position_deletes: Vec<DeleteFileInfo>,
+    /// Counts into the resolving request's meter: data reads through this
+    /// handle land in the same totals as the resolution's metadata reads.
     pub store: ObjectStore,
 }
 
@@ -329,11 +357,9 @@ impl SearchService {
             })?
             .clone();
         let scan_source = mount.scan_source();
-        let factory = ParquetScannerFactory::new(
-            mount.store.with_meter(Arc::clone(&meter)),
-            self.limiter.clone(),
-            vector_field,
-        );
+        // Resolution already metered its metadata reads through the same
+        // handle; execution's data reads land in the same totals.
+        let factory = ParquetScannerFactory::new(mount.store, self.limiter.clone(), vector_field);
         let executor = SearchExecutor::with_limits(factory, limits);
         let mut response = executor.search(&scan_source, query).await?;
         response.io = meter.snapshot();
