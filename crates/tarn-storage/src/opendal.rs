@@ -542,8 +542,14 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(store.read_range("data/blob", 0, 4).await.unwrap(), [0, 1, 2, 3]);
-        assert_eq!(store.read_range("data/blob", 254, 256).await.unwrap(), [254, 255]);
+        assert_eq!(
+            store.read_range("data/blob", 0, 4).await.unwrap(),
+            [0, 1, 2, 3]
+        );
+        assert_eq!(
+            store.read_range("data/blob", 254, 256).await.unwrap(),
+            [254, 255]
+        );
         // An end beyond the object length is rejected, not clamped; range
         // callers (the footer probe) stat the object first.
         assert!(store.read_range("data/blob", 250, 1000).await.is_err());

@@ -301,7 +301,13 @@ POST /v1/search/finance/reports
 - 比较谓词：
   - `op`：`eq`、`neq`、`gt`、`gte`、`lt`、`lte` 或 `in`。
   - `field`：字符串，表示目标字段。
-  - `value`：标量；使用 `in` 时为数组。
+  - `value`：标量；使用 `in` 时为数组。拒绝 null 字面量。
+- null 谓词：
+  - `op`：`is_null` 或 `is_not_null`。
+  - `field`：字符串，表示目标字段；不接受 `value` 字段。
+
+普通比较遵循 SQL 三值逻辑：与 null 比较得到 `UNKNOWN`，经 `not` 后仍是 `UNKNOWN`，
+不会通过过滤。如需按缺失值筛选行，必须显式使用 `is_null` 或 `is_not_null`。
 
 响应（`200 OK`）：
 

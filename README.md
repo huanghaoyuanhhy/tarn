@@ -228,7 +228,7 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
   }'
 ```
 
-Filters use a JSON AST with `and`, `or`, and `not` logical branches, together with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, and `in` comparison operators.
+Filters use a JSON AST with `and`, `or`, and `not` logical branches, together with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, and `in` comparison operators. `is_null` and `is_not_null` test missing values without a `value` field. Ordinary comparisons follow SQL three-valued logic: null comparisons are `UNKNOWN`, remain `UNKNOWN` under `not`, and do not pass the filter; use `is_null` to select them explicitly.
 
 ## Project Structure
 

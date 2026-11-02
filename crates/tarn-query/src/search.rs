@@ -3,15 +3,12 @@
 //! the late projection together, and carries the per-query observability
 //! counters.
 
-// Durations truncate to u64 ms (far beyond any request timeout) and file
-// indices to u32 locators; both bounds exceed what a query can produce.
-#![allow(clippy::cast_possible_truncation)]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
+use tarn_core::data::DataFileInfo;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{SearchHit, SearchQuery};
 use tokio::task::JoinSet;
@@ -19,7 +16,7 @@ use tracing::info_span;
 
 use crate::error::SearchError;
 use crate::plan::{self, IdColumn};
-use crate::prune::{self, TriBool};
+use crate::prune::{self, PruneDecision};
 use crate::scan::{
     self, Counters, FileScanner, FileScannerFactory, FileTask, QueryCore, SearchLimits,
 };
@@ -93,27 +90,31 @@ where
             metric: source.spec.vector_schema.metric,
             top_k: plan.top_k,
         });
-        tracing::debug!(parent: &span, plan_ms = started_plan.elapsed().as_millis() as u64, "planned");
+        tracing::debug!(parent: &span, plan_ms = elapsed_ms(started_plan), "planned");
 
         // File pruning: drop files whose statistics certainly exclude them.
         let mut counters = Counters {
             files_total: source.files.len(),
             ..Counters::default()
         };
-        let survivors: Vec<(u32, &tarn_core::data::DataFileInfo)> = source
+        let survivors: Vec<(usize, &tarn_core::data::DataFileInfo)> = source
             .files
             .iter()
             .enumerate()
             .filter(|(_, file)| match &plan.filter {
                 Some(filter) => {
                     prune::evaluate_bounds(filter, &file.statistics, file.record_count)
-                        != TriBool::False
+                        == PruneDecision::Scan
                 }
                 None => true,
             })
-            .map(|(idx, file)| (idx as u32, file))
             .collect();
         counters.files_scanned = survivors.len();
+
+        // Position deletes are read sequentially before the pump; delete
+        // files are small and few, and folding them into the pump's task
+        // budget is a measured follow-up.
+        let mut deleted_by_uri = self.read_deletes(source).await?;
 
         // The morsel pump: one task per file, bounded by the task limit.
         let filter = plan.filter.clone().map(Arc::new);
@@ -125,6 +126,7 @@ where
                 break;
             };
             let scanner = self.factory.open(file).map_err(SearchError::from)?;
+            let deleted_rows = deleted_rows_for(&mut deleted_by_uri, file);
             let mut task = FileTask {
                 file: file.clone(),
                 file_idx,
@@ -133,6 +135,7 @@ where
                 filter_columns: filter_columns.clone(),
                 query: Arc::clone(&core),
                 limits: self.limits,
+                deleted_rows,
             };
             tasks.spawn(async move {
                 let mut counters = Counters::default();
@@ -153,7 +156,7 @@ where
         }
 
         let hits = self.project(source, &plan, top).await?;
-        let took_ms = started.elapsed().as_millis() as u64;
+        let took_ms = elapsed_ms(started);
         span.record("took_ms", took_ms);
         span.record("files_total", counters.files_total);
         span.record("files_scanned", counters.files_scanned);
@@ -177,6 +180,35 @@ where
             returned_hits: hits.len(),
             hits,
         })
+    }
+
+    /// Read every position-delete file once and group its rows by the target
+    /// data file's metadata URI (delete files reference data files by that
+    /// exact string, so no URI re-resolution happens). The sequence numbers
+    /// ride along: a delete file applies only to data files written at a
+    /// lower one (Iceberg v2 spec).
+    ///
+    /// # Errors
+    /// Scan failures of the delete files fail the whole query.
+    async fn read_deletes(
+        &self,
+        source: &ScanSource,
+    ) -> Result<BTreeMap<String, Vec<(i64, usize)>>, SearchError> {
+        let mut deleted_by_uri: BTreeMap<String, Vec<(i64, usize)>> = BTreeMap::new();
+        for delete_file in &source.position_deletes {
+            for entry in self
+                .factory
+                .read_position_deletes(delete_file)
+                .await
+                .map_err(SearchError::from)?
+            {
+                deleted_by_uri
+                    .entry(entry.target_uri)
+                    .or_default()
+                    .push((delete_file.sequence_number, entry.pos));
+            }
+        }
+        Ok(deleted_by_uri)
     }
 
     /// Late projection (search design §9): fetch id and payload columns for
@@ -204,7 +236,7 @@ where
             wanted.push(name.clone());
         }
 
-        let mut by_file: BTreeMap<u32, BTreeMap<u32, Vec<u64>>> = BTreeMap::new();
+        let mut by_file: BTreeMap<usize, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
         for candidate in &candidates {
             by_file
                 .entry(candidate.file_idx)
@@ -214,9 +246,9 @@ where
                 .push(candidate.row);
         }
 
-        let mut fetched: BTreeMap<(u32, u32), crate::batch::ProjectionBatch> = BTreeMap::new();
+        let mut fetched: BTreeMap<(usize, usize), crate::batch::ProjectionBatch> = BTreeMap::new();
         for (file_idx, row_groups) in &by_file {
-            let file = source.files.get(*file_idx as usize).ok_or_else(|| {
+            let file = source.files.get(*file_idx).ok_or_else(|| {
                 SearchError::Internal(format!("hit locator names unknown file {file_idx}"))
             })?;
             let mut scanner = self.factory.open(file).map_err(SearchError::from)?;
@@ -228,7 +260,7 @@ where
                     continue;
                 }
                 let batch = scanner
-                    .fetch_rows(*row_group as usize, &rows, &wanted)
+                    .fetch_rows(*row_group, &rows, &wanted)
                     .await
                     .map_err(SearchError::from)?;
                 fetched.insert((*file_idx, *row_group), batch);
@@ -254,16 +286,12 @@ where
                             value = %other,
                             "id column value unusable; using locator"
                         );
-                        locator_id(
-                            &source.files[candidate.file_idx as usize].path,
-                            candidate.row,
-                        )
+                        locator_id(&source.files[candidate.file_idx].path, candidate.row)
                     }
                 },
-                IdColumn::Locator => locator_id(
-                    &source.files[candidate.file_idx as usize].path,
-                    candidate.row,
-                ),
+                IdColumn::Locator => {
+                    locator_id(&source.files[candidate.file_idx].path, candidate.row)
+                }
             };
             let mut fields = BTreeMap::new();
             for column in &plan.projection_columns {
@@ -280,6 +308,34 @@ where
     }
 }
 
-fn locator_id(path: &str, row: u64) -> String {
+fn locator_id(path: &str, row: usize) -> String {
     format!("{path}#{row}")
+}
+
+/// One data file's position-deleted rows, ascending and deduped: the entries
+/// recorded for its metadata URI, gated to delete files written at a higher
+/// sequence number than the file's own (Iceberg v2 spec).
+fn deleted_rows_for(
+    deleted_by_uri: &mut BTreeMap<String, Vec<(i64, usize)>>,
+    file: &DataFileInfo,
+) -> Vec<usize> {
+    deleted_by_uri
+        .remove(file.uri.as_str())
+        .map(|deletes| {
+            let mut rows: Vec<usize> = deletes
+                .into_iter()
+                .filter(|(sequence, _)| *sequence > file.sequence_number)
+                .map(|(_, pos)| pos)
+                .collect();
+            rows.sort_unstable();
+            rows.dedup();
+            rows
+        })
+        .unwrap_or_default()
+}
+
+/// Milliseconds since `started`, saturating at `u64::MAX` (centuries of wall
+/// clock) instead of truncating the `u128` millisecond count.
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }

@@ -2,14 +2,8 @@
 //!
 //! The `Filter` AST is the whole grammar, so "compilation" is validation plus
 //! literal coercion into the field's type — no expression engine. Evaluation
-//! over a [`RowBatch`] is two-valued: a comparison on a null value excludes
-//! the row (SQL WHERE semantics), never propagates nulls. The three-valued
-//! logic lives in [`crate::prune`], over file and row-group bounds.
-
-// Integer literals widen to f64 by design (the bounds evaluator's decision
-// intervals); the precision loss beyond 2^53 is exactly what the widening
-// interval in `prune` compensates for.
-#![allow(clippy::cast_precision_loss)]
+//! uses SQL three-valued logic: null comparisons are UNKNOWN, NOT preserves
+//! UNKNOWN, and the final mask retains only TRUE rows.
 
 use crate::batch::{LiteralRef, RowBatch, RowMask, ScalarColumn};
 use tarn_core::query::CompareOp;
@@ -30,7 +24,13 @@ impl LiteralValue {
     /// Widen a numeric literal to `f64` for bound comparisons; `f32` widens
     /// exactly, integers beyond 2^53 are compared with a widened interval by
     /// the bounds evaluator.
+    ///
+    /// `i64 -> f64` rounds: that rounding is the reason `prune` widens
+    /// inexact integers — literals and bounds alike — into a one-ulp interval,
+    /// so the widened comparison can only under-prune. Row-level comparisons
+    /// never take this path.
     #[must_use]
+    #[allow(clippy::cast_precision_loss)]
     pub fn as_f64(&self) -> Option<f64> {
         match self {
             Self::Float32(value) => Some(f64::from(*value)),
@@ -64,6 +64,10 @@ pub enum CompiledFilter {
         op: CompareOp,
         literal: LiteralValue,
     },
+    NullCheck {
+        field: String,
+        is_null: bool,
+    },
     /// `in` over coerced elements; an empty list matches nothing.
     InList {
         field: String,
@@ -71,80 +75,172 @@ pub enum CompiledFilter {
     },
 }
 
-/// Evaluate a compiled filter over a batch: rows whose comparison sees a null
-/// value or a null vector do not pass; `not` flips the mask exactly.
+/// Evaluate a compiled filter: only TRUE rows survive. UNKNOWN and FALSE both
+/// fail the predicate, but remain distinct while composing NOT/AND/OR.
 #[must_use]
 pub fn evaluate(filter: &CompiledFilter, batch: &RowBatch) -> RowMask {
-    let row_count = usize::try_from(batch.rows.end - batch.rows.start).unwrap_or(0);
-    match filter {
-        CompiledFilter::And(children) => {
-            let mut mask = evaluate(&children[0], batch);
-            for child in &children[1..] {
-                mask = mask.and(&evaluate(child, batch));
-            }
-            mask
+    evaluate_truth(filter, batch).true_rows
+}
+
+struct TruthMask {
+    true_rows: RowMask,
+    unknown_rows: RowMask,
+}
+
+impl TruthMask {
+    fn constant(row_count: usize, value: bool) -> Self {
+        Self {
+            true_rows: if value {
+                RowMask::full(row_count)
+            } else {
+                RowMask::unset(row_count)
+            },
+            unknown_rows: RowMask::unset(row_count),
         }
-        CompiledFilter::Or(children) => {
-            let mut mask = evaluate(&children[0], batch);
-            for child in &children[1..] {
-                mask = mask.or(&evaluate(child, batch));
-            }
-            mask
+    }
+
+    fn and(self, right: &Self) -> Self {
+        let false_rows = self
+            .true_rows
+            .not()
+            .and(&self.unknown_rows.not())
+            .or(&right.true_rows.not().and(&right.unknown_rows.not()));
+        let true_rows = self.true_rows.and(&right.true_rows);
+        let unknown_rows = false_rows.not().and(&true_rows.not());
+        Self {
+            true_rows,
+            unknown_rows,
         }
-        CompiledFilter::Not(child) => evaluate(child, batch).not(),
-        CompiledFilter::Comparison { field, op, literal } => {
-            let mut mask = RowMask::unset(row_count);
-            if let Some(column) = batch.scalars.get(field) {
-                for row in 0..row_count {
-                    if compare(column, row, *op, literal) {
-                        mask.set(row);
-                    }
-                }
-            }
-            mask
+    }
+
+    fn or(self, right: &Self) -> Self {
+        let false_rows = self
+            .true_rows
+            .not()
+            .and(&self.unknown_rows.not())
+            .and(&right.true_rows.not().and(&right.unknown_rows.not()));
+        let true_rows = self.true_rows.or(&right.true_rows);
+        let unknown_rows = false_rows.not().and(&true_rows.not());
+        Self {
+            true_rows,
+            unknown_rows,
         }
-        CompiledFilter::InList { field, literals } => {
-            let mut mask = RowMask::unset(row_count);
-            if let Some(column) = batch.scalars.get(field) {
-                for row in 0..row_count {
-                    if literals
-                        .iter()
-                        .any(|literal| compare(column, row, CompareOp::Eq, literal))
-                    {
-                        mask.set(row);
-                    }
-                }
-            }
-            mask
+    }
+
+    fn not(self) -> Self {
+        Self {
+            true_rows: self.true_rows.not().and(&self.unknown_rows.not()),
+            unknown_rows: self.unknown_rows,
         }
     }
 }
 
-/// One comparison for one row: false for null values, ordered per op.
-fn compare(column: &ScalarColumn, row: usize, op: CompareOp, literal: &LiteralValue) -> bool {
-    let Some(value) = column.value(row) else {
-        return false;
-    };
-    let ordering = compare_values(value, literal);
+fn evaluate_truth(filter: &CompiledFilter, batch: &RowBatch) -> TruthMask {
+    let row_count = batch.rows.end.saturating_sub(batch.rows.start);
+    let false_rows = || TruthMask::constant(row_count, false);
+    let true_rows = || TruthMask::constant(row_count, true);
+    match filter {
+        CompiledFilter::And(children) => {
+            let mut result = true_rows();
+            for child in children {
+                let right = evaluate_truth(child, batch);
+                result = result.and(&right);
+            }
+            result
+        }
+        CompiledFilter::Or(children) => {
+            let mut result = false_rows();
+            for child in children {
+                let right = evaluate_truth(child, batch);
+                result = result.or(&right);
+            }
+            result
+        }
+        CompiledFilter::Not(child) => evaluate_truth(child, batch).not(),
+        CompiledFilter::Comparison { field, op, literal } => {
+            let mut result = false_rows();
+            if let Some(column) = batch.scalars.get(field) {
+                for row in 0..row_count {
+                    match compare(column, row, *op, literal) {
+                        Some(true) => result.true_rows.set(row),
+                        None => result.unknown_rows.set(row),
+                        Some(false) => {}
+                    }
+                }
+            } else {
+                result.unknown_rows = RowMask::full(row_count);
+            }
+            result
+        }
+        CompiledFilter::NullCheck { field, is_null } => {
+            let mut result = false_rows();
+            if let Some(column) = batch.scalars.get(field) {
+                for row in 0..row_count {
+                    if column.value(row).is_none() == *is_null {
+                        result.true_rows.set(row);
+                    }
+                }
+            } else {
+                result.unknown_rows = RowMask::full(row_count);
+            }
+            result
+        }
+        CompiledFilter::InList { field, literals } => {
+            let mut result = false_rows();
+            if let Some(column) = batch.scalars.get(field) {
+                for row in 0..row_count {
+                    let mut unknown = false;
+                    let mut matched = false;
+                    for literal in literals {
+                        match compare(column, row, CompareOp::Eq, literal) {
+                            Some(true) => {
+                                matched = true;
+                                break;
+                            }
+                            None => unknown = true,
+                            Some(false) => {}
+                        }
+                    }
+                    if matched {
+                        result.true_rows.set(row);
+                    } else if unknown {
+                        result.unknown_rows.set(row);
+                    }
+                }
+            } else {
+                result.unknown_rows = RowMask::full(row_count);
+            }
+            result
+        }
+    }
+}
+
+/// One comparison for one row: null or incomparable values are UNKNOWN.
+fn compare(
+    column: &ScalarColumn,
+    row: usize,
+    op: CompareOp,
+    literal: &LiteralValue,
+) -> Option<bool> {
+    let value = column.value(row)?;
+    let ordering = compare_values(value, literal)?;
     match op {
-        CompareOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
-        // Incomparable values (a type mismatch the plan should have ruled
-        // out) never pass, for `neq` just like for every other operator.
-        CompareOp::Neq => matches!(
-            ordering,
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Greater)
-        ),
-        CompareOp::Gt => ordering == Some(std::cmp::Ordering::Greater),
-        CompareOp::Gte => ordering.is_some_and(|o| o != std::cmp::Ordering::Less),
-        CompareOp::Lt => ordering == Some(std::cmp::Ordering::Less),
-        CompareOp::Lte => ordering.is_some_and(|o| o != std::cmp::Ordering::Greater),
-        CompareOp::In => false,
+        CompareOp::Eq => Some(ordering == std::cmp::Ordering::Equal),
+        CompareOp::Neq => Some(ordering != std::cmp::Ordering::Equal),
+        CompareOp::Gt => Some(ordering == std::cmp::Ordering::Greater),
+        CompareOp::Gte => Some(ordering != std::cmp::Ordering::Less),
+        CompareOp::Lt => Some(ordering == std::cmp::Ordering::Less),
+        CompareOp::Lte => Some(ordering != std::cmp::Ordering::Greater),
+        CompareOp::In | CompareOp::IsNull | CompareOp::IsNotNull => None,
     }
 }
 
 /// Order a row value against a coerced literal; `None` when the types are not
 /// comparable (a plan-validated filter cannot produce this, so it evaluates
-/// to false rather than failing the request).
+/// to false rather than failing the request). Numeric comparisons stay within
+/// one family: an integer row against a float literal (or vice versa) means
+/// the physical column and the schema drifted apart, not that the values
+/// should be widened into each other.
 fn compare_values(value: LiteralRef<'_>, literal: &LiteralValue) -> Option<std::cmp::Ordering> {
     match (value, literal) {
         (LiteralRef::Bool(a), LiteralValue::Bool(b)) => Some(a.cmp(b)),
@@ -153,11 +249,8 @@ fn compare_values(value: LiteralRef<'_>, literal: &LiteralValue) -> Option<std::
             let b = literal.as_i64()?;
             Some(a.cmp(&b))
         }
-        (LiteralRef::Float(a), literal) => {
-            let b = literal.as_f64()?;
-            a.partial_cmp(&b)
-        }
-        // Integer row value against a float literal: widen exactly.
+        (LiteralRef::Float(a), LiteralValue::Float32(b)) => a.partial_cmp(&f64::from(*b)),
+        (LiteralRef::Float(a), LiteralValue::Float64(b)) => a.partial_cmp(b),
         _ => None,
     }
 }
@@ -168,9 +261,20 @@ mod tests {
     use std::collections::BTreeMap;
 
     fn int_batch(values: Vec<Option<i64>>) -> RowBatch {
-        let rows = values.len() as u64;
+        let rows = values.len();
         let mut scalars = BTreeMap::new();
         scalars.insert("n".into(), ScalarColumn::Int64(values));
+        RowBatch {
+            rows: 0..rows,
+            vector: crate::batch::VectorColumn::default(),
+            scalars,
+        }
+    }
+
+    fn float_batch(values: Vec<Option<f64>>) -> RowBatch {
+        let rows = values.len();
+        let mut scalars = BTreeMap::new();
+        scalars.insert("n".into(), ScalarColumn::Float64(values));
         RowBatch {
             rows: 0..rows,
             vector: crate::batch::VectorColumn::default(),
@@ -210,9 +314,9 @@ mod tests {
         assert_eq!(evaluate(&either, &batch).selection().0, vec![0, 1, 2]);
 
         let not = CompiledFilter::Not(Box::new(cmp("n", CompareOp::Eq, LiteralValue::Int64(1))));
-        // Null rows: `not (n == 1)` is `not false` = true for null too, since
-        // the inner comparison is false on nulls and `not` flips the mask.
-        assert_eq!(evaluate(&not, &batch).selection().0, vec![1, 2, 3]);
+        // Null comparisons are UNKNOWN; NOT preserves UNKNOWN, and WHERE
+        // accepts only TRUE rows.
+        assert_eq!(evaluate(&not, &batch).selection().0, vec![1, 2]);
     }
 
     #[test]
@@ -232,6 +336,41 @@ mod tests {
     }
 
     #[test]
+    fn sql_unknown_composes_correctly_and_null_checks_are_explicit() {
+        let batch = int_batch(vec![Some(1), Some(3), None]);
+        let unknown = cmp("n", CompareOp::Eq, LiteralValue::Int64(1));
+        let false_filter = cmp("n", CompareOp::Eq, LiteralValue::Int64(9));
+        let true_filter = cmp("n", CompareOp::Eq, LiteralValue::Int64(3));
+        assert_eq!(
+            evaluate(
+                &CompiledFilter::And(vec![unknown.clone(), false_filter]),
+                &batch
+            )
+            .selection()
+            .0,
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            evaluate(&CompiledFilter::Or(vec![unknown, true_filter]), &batch)
+                .selection()
+                .0,
+            vec![0, 1]
+        );
+
+        let null = CompiledFilter::NullCheck {
+            field: "n".into(),
+            is_null: true,
+        };
+        assert_eq!(evaluate(&null, &batch).selection().0, vec![2]);
+        assert_eq!(
+            evaluate(&CompiledFilter::Not(Box::new(null)), &batch)
+                .selection()
+                .0,
+            vec![0, 1]
+        );
+    }
+
+    #[test]
     fn missing_columns_and_short_columns_are_safe() {
         let batch = int_batch(vec![Some(1)]);
         let filter = cmp("absent", CompareOp::Eq, LiteralValue::Int64(1));
@@ -244,6 +383,11 @@ mod tests {
         // dtype drifted apart): every operator, `neq` included, is false.
         let batch = int_batch(vec![Some(1), None]);
         let filter = cmp("n", CompareOp::Neq, LiteralValue::Float64(1.0));
+        assert!(!evaluate(&filter, &batch).any());
+
+        // The mirror image: a Float64 row value against an integer literal.
+        let batch = float_batch(vec![Some(1.0), None]);
+        let filter = cmp("n", CompareOp::Neq, LiteralValue::Int64(1));
         assert!(!evaluate(&filter, &batch).any());
     }
 }

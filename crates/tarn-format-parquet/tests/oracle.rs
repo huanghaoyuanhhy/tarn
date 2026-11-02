@@ -3,16 +3,19 @@
 //! compared against the real engine on randomized fixtures. The property
 //! "filtered Top-K equals brute-force Top-K" is the correctness contract.
 
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, clippy::cast_possible_wrap)]
+#![allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_wrap
+)]
 
-use tarn_format_parquet::fixtures::{
-    FixtureColumn, FixtureVector, ParquetFixture, ScalarValues,
-};
-use tarn_format_parquet::ParquetScannerFactory;
 use tarn_core::data::DataFileInfo;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchHit, SearchQuery};
 use tarn_core::source::SourceSpec;
+use tarn_format_parquet::ParquetScannerFactory;
+use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
 use tarn_query::error::SearchError;
 use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor};
@@ -77,7 +80,13 @@ fn build_world(rng: &mut Rng, file_count: usize, dim: usize) -> World {
         }
 
         let ids: Vec<Option<i64>> = (0..total)
-            .map(|_| if rng.below(8) == 0 { None } else { Some(rng.below(50) as i64) })
+            .map(|_| {
+                if rng.below(8) == 0 {
+                    None
+                } else {
+                    Some(rng.below(50) as i64)
+                }
+            })
             .collect();
         let labels: Vec<Option<String>> = (0..total)
             .map(|_| {
@@ -90,8 +99,8 @@ fn build_world(rng: &mut Rng, file_count: usize, dim: usize) -> World {
             .collect();
         let vectors: Vec<Option<Vec<Option<f32>>>> = (0..total)
             .map(|_| match rng.below(6) {
-                0 => None,                    // null vector
-                1 => Some(Vec::new()),        // empty vector
+                0 => None,             // null vector
+                1 => Some(Vec::new()), // empty vector
                 _ => Some(random_vector(rng, dim).into_iter().map(Some).collect()),
             })
             .collect();
@@ -117,22 +126,20 @@ fn build_world(rng: &mut Rng, file_count: usize, dim: usize) -> World {
             ..ParquetFixture::default()
         };
         let bytes = fixture.write();
-        rows.extend(
-            ids.into_iter()
-                .zip(labels)
-                .zip(vectors)
-                .enumerate()
-                .map(|(row, ((int, label), vector))| Row {
-                    file,
-                    index: row as u64,
-                    vector: vector.map(|elements| elements
-                                .into_iter()
-                                .collect::<Option<Vec<f32>>>()
-                                .unwrap_or_default()),
-                    int,
-                    label,
+        rows.extend(ids.into_iter().zip(labels).zip(vectors).enumerate().map(
+            |(row, ((int, label), vector))| Row {
+                file,
+                index: row as u64,
+                vector: vector.map(|elements| {
+                    elements
+                        .into_iter()
+                        .collect::<Option<Vec<f32>>>()
+                        .unwrap_or_default()
                 }),
-        );
+                int,
+                label,
+            },
+        ));
         files.push((
             format!("table/data/part-{file}.parquet"),
             bytes.clone(),
@@ -205,26 +212,110 @@ fn brute_force(world: &World, query: &SearchQuery, metric: DistanceMetric) -> Ve
         .collect()
 }
 
-/// The reference filter semantics, evaluated directly on fixture rows:
-/// nulls never pass, comparisons are SQL-style.
+/// The reference filter semantics, evaluated directly on fixture rows using
+/// SQL three-valued logic. Only TRUE rows pass the final WHERE predicate.
+#[derive(Clone, Copy)]
+enum Truth {
+    True,
+    False,
+    Unknown,
+}
+
 fn passes(filter: &Filter, row: &Row) -> bool {
+    matches!(truth(filter, row), Truth::True)
+}
+
+fn sql_bool(value: bool) -> Truth {
+    if value { Truth::True } else { Truth::False }
+}
+
+fn truth(filter: &Filter, row: &Row) -> Truth {
     match filter {
-        Filter::And { and } => and.iter().all(|child| passes(child, row)),
-        Filter::Or { or } => or.iter().any(|child| passes(child, row)),
-        Filter::Not { not } => !passes(not, row),
-        Filter::Comparison(comparison) => match comparison.field.as_str() {
-            "n" => {
-                let Some(actual) = row.int else { return false };
-                let Some(expected) = comparison.value.as_i64() else { return false };
-                int_compare(actual, comparison.op, expected)
+        Filter::And { and } => {
+            let mut result = Truth::True;
+            for child in and {
+                result = match (result, truth(child, row)) {
+                    (Truth::False, _) | (_, Truth::False) => Truth::False,
+                    (Truth::True, other) | (other, Truth::True) => other,
+                    _ => Truth::Unknown,
+                };
             }
-            "label" => {
-                let Some(actual) = row.label.as_deref() else { return false };
-                let Some(expected) = comparison.value.as_str() else { return false };
-                str_compare(actual, comparison.op, expected)
+            result
+        }
+        Filter::Or { or } => {
+            let mut result = Truth::False;
+            for child in or {
+                result = match (result, truth(child, row)) {
+                    (Truth::True, _) | (_, Truth::True) => Truth::True,
+                    (Truth::False, other) | (other, Truth::False) => other,
+                    _ => Truth::Unknown,
+                };
             }
-            _ => false,
+            result
+        }
+        Filter::Not { not } => match truth(not, row) {
+            Truth::True => Truth::False,
+            Truth::False => Truth::True,
+            Truth::Unknown => Truth::Unknown,
         },
+        Filter::Comparison(comparison) => {
+            let value = match comparison.field.as_str() {
+                "n" => row.int.is_none(),
+                "label" => row.label.is_none(),
+                _ => return Truth::Unknown,
+            };
+            match comparison.op {
+                CompareOp::IsNull => return sql_bool(value),
+                CompareOp::IsNotNull => return sql_bool(!value),
+                _ => {}
+            }
+            let Some(value) = comparison.value.as_ref() else {
+                return Truth::Unknown;
+            };
+            match comparison.field.as_str() {
+                "n" => {
+                    let Some(actual) = row.int else {
+                        return Truth::Unknown;
+                    };
+                    if comparison.op == CompareOp::In {
+                        let Some(values) = value.as_array() else {
+                            return Truth::Unknown;
+                        };
+                        return sql_bool(
+                            values
+                                .iter()
+                                .filter_map(serde_json::Value::as_i64)
+                                .any(|expected| actual == expected),
+                        );
+                    }
+                    match value.as_i64() {
+                        Some(expected) => sql_bool(int_compare(actual, comparison.op, expected)),
+                        None => Truth::Unknown,
+                    }
+                }
+                "label" => {
+                    let Some(actual) = row.label.as_deref() else {
+                        return Truth::Unknown;
+                    };
+                    if comparison.op == CompareOp::In {
+                        let Some(values) = value.as_array() else {
+                            return Truth::Unknown;
+                        };
+                        return sql_bool(
+                            values
+                                .iter()
+                                .filter_map(serde_json::Value::as_str)
+                                .any(|expected| actual == expected),
+                        );
+                    }
+                    match value.as_str() {
+                        Some(expected) => sql_bool(str_compare(actual, comparison.op, expected)),
+                        None => Truth::Unknown,
+                    }
+                }
+                _ => Truth::Unknown,
+            }
+        }
     }
 }
 
@@ -236,7 +327,7 @@ fn str_compare(actual: &str, op: CompareOp, expected: &str) -> bool {
         CompareOp::Gte => actual >= expected,
         CompareOp::Lt => actual < expected,
         CompareOp::Lte => actual <= expected,
-        CompareOp::In => false,
+        CompareOp::In | CompareOp::IsNull | CompareOp::IsNotNull => false,
     }
 }
 
@@ -248,7 +339,7 @@ fn int_compare(actual: i64, op: CompareOp, expected: i64) -> bool {
         CompareOp::Gte => actual >= expected,
         CompareOp::Lt => actual < expected,
         CompareOp::Lte => actual <= expected,
-        CompareOp::In => false,
+        CompareOp::In | CompareOp::IsNull | CompareOp::IsNotNull => false,
     }
 }
 
@@ -264,8 +355,10 @@ async fn engine_top_k(
         .iter()
         .map(|(path, _bytes, size)| DataFileInfo {
             path: path.clone(),
+            uri: path.clone(),
             file_size_in_bytes: *size,
             record_count: u64::MAX, // no file-level pruning in the oracle
+            sequence_number: 0,
             statistics: tarn_core::data::FileStatistics::default(),
         })
         .collect();
@@ -274,6 +367,7 @@ async fn engine_top_k(
         snapshot_id: Some(1),
         schema: schema(),
         files,
+        position_deletes: Vec::new(),
     };
     let factory = ParquetScannerFactory::new(
         store.clone(),
@@ -371,13 +465,15 @@ async fn filtered_top_k_equals_brute_force_top_k() {
             0 => Some(Filter::Comparison(Comparison {
                 field: "n".into(),
                 op: CompareOp::Gte,
-                value: serde_json::json!(rng.below(30) as i64),
+                value: Some(serde_json::json!(rng.below(30) as i64)),
             })),
-            1 => Some(serde_json::from_str::<Filter>(
-                r#"{"or": [{"field": "label", "op": "eq", "value": "apple"},
+            1 => Some(
+                serde_json::from_str::<Filter>(
+                    r#"{"or": [{"field": "label", "op": "eq", "value": "apple"},
                                  {"field": "n", "op": "lt", "value": 10}]}"#,
-            )
-            .unwrap()),
+                )
+                .unwrap(),
+            ),
             _ => None,
         };
         let query = SearchQuery {
@@ -435,8 +531,9 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
     // Two row groups with known bounds; the scanner's layout must carry them.
     let ids: Vec<Option<i64>> = (0..8).map(|i| Some(i64::from(i))).collect();
     let labels: Vec<Option<String>> = (0..8).map(|_| Some("apple".to_owned())).collect();
-    let vectors: Vec<Option<Vec<Option<f32>>>> =
-        (0..8).map(|i| Some(vec![Some(i as f32), Some(1.0)])).collect();
+    let vectors: Vec<Option<Vec<Option<f32>>>> = (0..8)
+        .map(|i| Some(vec![Some(i as f32), Some(1.0)]))
+        .collect();
     let fixture = ParquetFixture {
         columns: vec![
             FixtureColumn {
@@ -461,16 +558,15 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     store.create_new("part.parquet", &bytes).await.unwrap();
 
-    let factory = ParquetScannerFactory::new(
-        store,
-        ByteLimiter::new(1024 * 1024),
-        "embedding".into(),
-    );
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), "embedding".into());
     let mut scanner = factory
         .open(&DataFileInfo {
             path: "part.parquet".into(),
+            uri: "part.parquet".into(),
             file_size_in_bytes: bytes.len() as u64,
             record_count: 8,
+            sequence_number: 0,
             statistics: tarn_core::data::FileStatistics::default(),
         })
         .unwrap();

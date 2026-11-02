@@ -111,17 +111,22 @@ impl StaticKey {
         let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
         let ciphertext = self
             .cipher()
-            .encrypt(&nonce, Payload {
-                msg: plaintext,
-                aad: aad.as_bytes(),
-            })
+            .encrypt(
+                &nonce,
+                Payload {
+                    msg: plaintext,
+                    aad: aad.as_bytes(),
+                },
+            )
             .map_err(|_| VaultError::Crypto)?;
         let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
         blob.extend_from_slice(nonce.as_slice());
         blob.extend_from_slice(&ciphertext);
         let key_id = &self.key_id;
         let encoded = URL_SAFE_NO_PAD.encode(blob);
-        Ok(format!("{SEALED_PREFIX}{FORMAT_VERSION}:{PROVIDER_STATIC}:{key_id}:{encoded}"))
+        Ok(format!(
+            "{SEALED_PREFIX}{FORMAT_VERSION}:{PROVIDER_STATIC}:{key_id}:{encoded}"
+        ))
     }
 
     fn unseal(&self, sealed: &str, aad: &str) -> Result<Vec<u8>, VaultError> {
@@ -159,10 +164,13 @@ impl StaticKey {
         }
         let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
         self.cipher()
-            .decrypt(Nonce::from_slice(nonce), Payload {
-                msg: ciphertext,
-                aad: aad.as_bytes(),
-            })
+            .decrypt(
+                Nonce::from_slice(nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: aad.as_bytes(),
+                },
+            )
             .map_err(|_| VaultError::Crypto)
     }
 }
@@ -326,9 +334,7 @@ mod tests {
             StaticKey::new("k1", &[0u8; 31]),
             Err(VaultError::KeyLength(31))
         );
-        assert!(
-            StaticKey::from_base64("k1", &BASE64_STANDARD.encode([9u8; KEY_LEN])).is_ok()
-        );
+        assert!(StaticKey::from_base64("k1", &BASE64_STANDARD.encode([9u8; KEY_LEN])).is_ok());
         assert!(matches!(
             StaticKey::from_base64("k1", "!!!"),
             Err(VaultError::Malformed(_))

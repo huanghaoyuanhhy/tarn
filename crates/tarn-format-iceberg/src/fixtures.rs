@@ -8,9 +8,9 @@ use std::collections::HashMap;
 
 use iceberg::io::FileIO;
 use iceberg::spec::{
-    DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, ManifestListWriter,
-    ManifestWriterBuilder, NestedField, PartitionSpec, PrimitiveType, Schema as IcebergSchema,
-    SchemaRef, Type,
+    DataContentType, DataFileBuilder, DataFileFormat, Datum, ListType, ManifestFile,
+    ManifestListWriter, ManifestWriterBuilder, NestedField, PartitionSpec, PrimitiveType,
+    Schema as IcebergSchema, SchemaRef, Type,
 };
 use serde_json::{Value, json};
 
@@ -61,12 +61,34 @@ impl SampleTable {
     }
 }
 
+/// Which delete-file layout a fixture table carries alongside its data.
+#[derive(Clone, Copy)]
+pub enum DeleteShape {
+    /// No delete manifests: the plain sample table.
+    None,
+    /// One alive position-delete entry at the snapshot's sequence number.
+    AlivePositionDeletes,
+    /// One alive equality-delete entry at the snapshot's sequence number.
+    AliveEqualityDeletes,
+    /// A position-delete manifest whose only entry is a tombstone, the shape
+    /// overwrite operations leave behind: it must not change visibility.
+    TombstonedPositionDeletes,
+}
+
 /// Generate the sample table under the default `s3://fixture-bucket` base.
 ///
 /// # Panics
 /// Panics on writer failures; fixtures are expected to be infallible.
 pub async fn sample_table() -> SampleTable {
-    sample_table_at("s3://fixture-bucket").await
+    sample_table_with_deletes_at("s3://fixture-bucket", DeleteShape::None).await
+}
+
+/// Generate the sample table carrying the given delete-file layout.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+pub async fn sample_table_with_deletes(shape: DeleteShape) -> SampleTable {
+    sample_table_with_deletes_at("s3://fixture-bucket", shape).await
 }
 
 /// Generate the sample table whose URIs share one location base.
@@ -77,7 +99,7 @@ pub async fn sample_table() -> SampleTable {
 ///
 /// # Panics
 /// Panics on writer failures; fixtures are expected to be infallible.
-pub async fn sample_table_at(location_base: &str) -> SampleTable {
+pub async fn sample_table_with_deletes_at(location_base: &str, shape: DeleteShape) -> SampleTable {
     let prefix = if location_base.is_empty() {
         String::new()
     } else {
@@ -87,6 +109,7 @@ pub async fn sample_table_at(location_base: &str) -> SampleTable {
     let schema = fixture_schema();
 
     let manifest_uri = format!("{prefix}table/metadata/manifest-1.avro");
+    let deletes_uri = format!("{prefix}table/metadata/manifest-1-deletes.avro");
     let list_uri = format!("{prefix}table/metadata/snap-1.avro");
 
     let output = file_io.new_output(&manifest_uri).expect("fixture output");
@@ -112,23 +135,38 @@ pub async fn sample_table_at(location_base: &str) -> SampleTable {
         .build()
         .expect("fixture data file builds");
     writer.add_file(data_file, 0).expect("fixture entry adds");
-    let manifest = writer
+    let data_manifest = writer
         .write_manifest_file()
         .await
         .expect("fixture manifest writes");
+
+    // Delete manifests are written next to the data manifest; the delete
+    // parquet file itself is never created because the metadata reader never
+    // opens data or delete files.
+    let mut manifests = vec![data_manifest];
+    if !matches!(shape, DeleteShape::None) {
+        manifests
+            .push(write_delete_manifest(&file_io, &schema, &prefix, &deletes_uri, shape).await);
+    }
 
     let list_output = file_io.new_output(&list_uri).expect("fixture list output");
     let list_writer = list_output.writer().await.expect("fixture list writer");
     let mut list_writer = ManifestListWriter::v2(list_writer, 1, None, 0);
     list_writer
-        .add_manifests([manifest].into_iter())
+        .add_manifests(manifests.into_iter())
         .expect("fixture manifest adds");
     list_writer.close().await.expect("fixture list closes");
 
+    let mut object_uris = vec![manifest_uri.clone()];
+    if !matches!(shape, DeleteShape::None) {
+        object_uris.push(deletes_uri.clone());
+    }
+    object_uris.push(list_uri.clone());
+
     let mut objects = Vec::new();
-    for uri in [manifest_uri, list_uri] {
+    for uri in &object_uris {
         let bytes = file_io
-            .new_input(&uri)
+            .new_input(uri)
             .expect("fixture input")
             .read()
             .await
@@ -142,6 +180,51 @@ pub async fn sample_table_at(location_base: &str) -> SampleTable {
         metadata: metadata_document(&prefix),
         objects,
     }
+}
+
+/// Write the fixture's delete manifest at `uri` and return it as a
+/// manifest-list entry.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+async fn write_delete_manifest(
+    file_io: &FileIO,
+    schema: &SchemaRef,
+    prefix: &str,
+    uri: &str,
+    shape: DeleteShape,
+) -> ManifestFile {
+    let content = match shape {
+        DeleteShape::AliveEqualityDeletes => DataContentType::EqualityDeletes,
+        _ => DataContentType::PositionDeletes,
+    };
+    let output = file_io.new_output(uri).expect("fixture deletes output");
+    let mut writer = ManifestWriterBuilder::new(
+        output,
+        Some(1),
+        schema.clone(),
+        PartitionSpec::unpartition_spec(),
+    )
+    .build_v2_deletes();
+    let delete_file = DataFileBuilder::default()
+        .content(content)
+        .file_path(format!("{prefix}table/data/deletes-1.parquet"))
+        .file_format(DataFileFormat::Parquet)
+        .record_count(1)
+        .file_size_in_bytes(512)
+        .build()
+        .expect("fixture delete file builds");
+    if matches!(shape, DeleteShape::TombstonedPositionDeletes) {
+        writer
+            .add_delete_file(delete_file, 0, Some(0))
+            .expect("fixture tombstone adds");
+    } else {
+        writer.add_file(delete_file, 0).expect("fixture entry adds");
+    }
+    writer
+        .write_manifest_file()
+        .await
+        .expect("fixture deletes manifest writes")
 }
 
 fn fixture_schema() -> SchemaRef {

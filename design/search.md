@@ -170,11 +170,11 @@ pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
 /// Scan pass: one row-group slice as a RowBatch — the vector column
 /// plus the filter columns named by the plan. Dictionary encoding is
 /// resolved into plain values; nullability is explicit.
-pub fn scan_batch(&mut self, row_group: usize, rows: Range<u64>,
+pub fn scan_batch(&mut self, row_group: usize, rows: Range<usize>,
                   columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
 
 /// Projection pass: k surviving rows' values for the id and payload columns.
-pub fn fetch_rows(&mut self, row_group: usize, rows: &[u64],
+pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
                   columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
 ```
 
@@ -204,17 +204,23 @@ Implementation notes that matter:
 
 ```rust
 pub struct RowBatch {
-    pub rows: Range<u64>,                  // file-local row ids
+    pub rows: Range<usize>,                // file-local row ids (memory indices)
     pub vector: VectorColumn,              // values: Vec<f32> (flat), offsets per row, validity
     pub scalars: BTreeMap<String, ScalarColumn>, // typed arrays: Bool/I32/I64/F32/F64/Str
 }
-pub struct Selection(pub Vec<u32>);        // compacted from a row mask
+pub struct Selection(pub Vec<usize>);      // compacted from a row mask
 ```
 
+Row ids, element offsets and selections are `usize`: a batch is
+memory-bounded, so the scan vocabulary uses the memory index type; only
+object-store offsets and byte sizes stay `u64`. Parquet's `i64` metadata
+counts convert once at the scanner boundary, where a negative count is
+corrupt metadata.
+
 Filter evaluation produces a row mask (bitset) per batch; AND/OR/NOT are bit
-operations; the mask compacts to a `Selection` that drives gathering rows'
-vector slices for the kernel. This mirrors DuckDB's mask → selection-vector
-flow with the simplest representation that composes logically.
+operations over SQL TRUE/UNKNOWN state, and the final mask retains only TRUE
+rows. It compacts to a `Selection` that drives gathering rows' vector slices
+for the kernel. Nulls require explicit `is_null` / `is_not_null` predicates.
 
 ## 5. Planning
 
@@ -224,7 +230,8 @@ every failure here is request-level (400):
 - **Schema checks:** every `filter` field and `columns` entry must name a
   field of the snapshot schema; the literal in each comparison must coerce to
   the field's `DataType` (JSON number → i64/f64 per type; `null` literals are
-  rejected — "is null" semantics are not in the AST). The vector column was
+  rejected). `is_null` / `is_not_null` take no value and also work on list
+  fields. The vector column was
   already validated as `list<float32>` at mount observation.
 - **Id column** resolution (§9).
 - **File pruning:** the bounds evaluator (§5.1) runs the filter against each
@@ -236,15 +243,17 @@ every failure here is request-level (400):
 
 ### 5.1 Bounds evaluator (one evaluator, two granularities)
 
-Each comparison evaluates over a file's/row-group's value domain as
-three-valued logic — *certainly true / certainly false / unknown* — from min/max
-bounds (missing bounds or out-of-vocabulary values → unknown). Composition is
-Kleene: `AND` certainly-false if any child is; `OR` certainly-false only if all
-children are; `NOT` flips true/false. A file (or row group) is pruned only on
-*certainly false*, so unsound bounds can never lose rows. Null counts refine
-`eq` when a column is entirely null. This is DuckDB's zone-map logic applied to
-manifest statistics, and it is exactly why `FileStatistics` is JSON-typed:
-the same evaluator runs over typed footer min/max via one small trait.
+Each predicate conservatively derives whether it may be TRUE, FALSE, or UNKNOWN
+over a file's/row-group's value domain, using min/max bounds and null counts.
+`AND`/`OR` combine those possibilities; `NOT` exchanges TRUE/FALSE and preserves
+UNKNOWN. Missing or out-of-vocabulary statistics preserve all possibilities. A block is pruned
+only when it cannot contain a TRUE row; the public result is just `Prune` or
+`Scan`, never a SQL truth value for the caller to negate. Null counts give
+`is_null` / `is_not_null` precise pruning, and all-null blocks cannot satisfy
+ordinary comparisons even beneath `NOT`, because SQL UNKNOWN never becomes
+TRUE. This is DuckDB's zone-map logic applied to manifest statistics, and it is
+exactly why `FileStatistics` is JSON-typed: the same evaluator runs over typed
+footer min/max via one small trait.
 
 ## 6. Execution: the morsel pump
 

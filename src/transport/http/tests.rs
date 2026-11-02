@@ -697,6 +697,57 @@ async fn search_returns_ranked_hits_with_payload_columns() {
     assert_eq!(hits[0]["fields"]["id"], 5);
     assert_eq!(hits[0]["fields"]["label"], "apple");
     assert_eq!(hits[1]["fields"]["label"], serde_json::Value::Null);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 3,
+        "filter": { "field": "id", "op": "in", "value": [5, 9] },
+        "columns": ["id"]
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["returned_hits"], 2);
+    assert_eq!(body["hits"][0]["fields"]["id"], 5);
+    assert_eq!(body["hits"][1]["fields"]["id"], 9);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 3,
+        "filter": { "field": "id", "op": "in", "value": [] }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["returned_hits"], 0);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 3,
+        "filter": { "field": "label", "op": "is_null" },
+        "columns": ["id"]
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["returned_hits"], 1);
+    assert_eq!(body["hits"][0]["fields"]["id"], 9);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 3,
+        "filter": { "field": "label", "op": "is_not_null" }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["returned_hits"], 2);
+
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 3,
+        "filter": { "not": { "field": "label", "op": "eq", "value": "apple" } }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["returned_hits"], 1);
+    assert_eq!(body["hits"][0]["id"], "table/data/part-a.parquet#1");
 }
 
 #[tokio::test]
@@ -831,6 +882,27 @@ async fn search_errors_follow_the_design_categories() {
         Some(bad_literal),
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // `in` requires an array whose elements coerce to the field type.
+    for value in [json!(5), json!([5, "bad"])] {
+        let bad_in = json!({
+            "vector": [1.0, 0.0, 0.0],
+            "top_k": 1,
+            "filter": { "field": "id", "op": "in", "value": value }
+        });
+        let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_in)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "invalid_input");
+    }
+
+    // Null checks take no value; `value: null` is not an alias for them.
+    let bad_null = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 1,
+        "filter": { "field": "label", "op": "is_null", "value": null }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_null)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
     // Dimension mismatch → 400.

@@ -1,25 +1,13 @@
-//! The bounds evaluator: one Kleene-logic evaluator over two granularities of
-//! statistics (search design §5.1) — Iceberg manifest bounds at file level and
-//! Parquet footer min/max at row-group level. Both arrive as the same JSON-
-//! typed `FileStatistics` vocabulary, so the same evaluator serves both.
+//! One conservative bounds evaluator over Iceberg manifest statistics (file
+//! level) and Parquet footer statistics (row-group level). A block is pruned
+//! only when its statistics prove no row can satisfy the filter. The public
+//! result is a physical scan decision, not a SQL truth value: callers never
+//! interpret UNKNOWN or negate a pruning verdict.
 //!
-//! A file (or row group) is pruned only on *certainly false*: bounds say which
-//! value domain a file holds, and a comparison that cannot hold for any value
-//! in that domain means no row passes. Unsound bounds can therefore never lose
-//! rows; missing bounds degrade to "unknown" and prune nothing.
-//!
-//! Numeric decisions widen integral literals beyond f64's exact range into a
-//! one-ulp interval, so a rounded widening can only under-prune, never
-//! over-prune. String bounds compare as UTF-8 byte order (the order Rust
-//! `str` and the JSON vocabulary share).
-
-// Numeric decisions widen integer literals to f64 with a one-ulp interval;
-// the widened comparison is the point of the interval construction.
-#![allow(clippy::cast_precision_loss)]
-// Point-domain checks (lower == upper) and the integer-widening test
-// `int as f64 == exact` are exact-equality semantics on f64s that hold
-// bit patterns derived from the same value, not near-equality.
-#![allow(clippy::float_cmp)]
+//! Numeric decisions treat integers whose `f64` view rounds as a one-ulp
+//! interval — for literals and for bounds alike — so a rounded conversion can
+//! only under-prune, never over-prune. String bounds compare as UTF-8 byte
+//! order (the order Rust `str` and the JSON vocabulary share).
 
 use crate::filter::{CompiledFilter, LiteralValue};
 use tarn_core::data::FileStatistics;
@@ -54,64 +42,143 @@ impl BoundSource for FileStatistics {
     }
 }
 
-/// Kleene three-valued verdict of a filter over a value domain.
+/// Whether execution must scan a file or row group.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TriBool {
-    True,
-    False,
-    Unknown,
+pub enum PruneDecision {
+    Prune,
+    Scan,
 }
 
-/// Evaluate whether a filter can possibly pass in a file/row group.
-/// `False` prunes; `True` and `Unknown` both mean "scan it".
 #[must_use]
 pub fn evaluate_bounds(
     filter: &CompiledFilter,
     stats: &impl BoundSource,
     total: u64,
-) -> TriBool {
+) -> PruneDecision {
+    if total == 0 {
+        return PruneDecision::Prune;
+    }
+    if evaluate_possibility(filter, stats, total).may_be_true {
+        PruneDecision::Scan
+    } else {
+        PruneDecision::Prune
+    }
+}
+
+/// Conservative possible SQL truth values over a value domain. NOT exchanges
+/// true/false and preserves unknown. Only `may_be_true` controls scanning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Possibility {
+    may_be_true: bool,
+    may_be_false: bool,
+    may_be_unknown: bool,
+}
+
+impl Possibility {
+    const UNKNOWN: Self = Self {
+        may_be_true: true,
+        may_be_false: true,
+        may_be_unknown: true,
+    };
+    const TRUE: Self = Self {
+        may_be_true: true,
+        may_be_false: false,
+        may_be_unknown: false,
+    };
+    const FALSE: Self = Self {
+        may_be_true: false,
+        may_be_false: true,
+        may_be_unknown: false,
+    };
+    const ONLY_UNKNOWN: Self = Self {
+        may_be_true: false,
+        may_be_false: false,
+        may_be_unknown: true,
+    };
+    const NOT_TRUE: Self = Self {
+        may_be_true: false,
+        may_be_false: true,
+        may_be_unknown: true,
+    };
+
+    fn not(self) -> Self {
+        Self {
+            may_be_true: self.may_be_false,
+            may_be_false: self.may_be_true,
+            may_be_unknown: self.may_be_unknown,
+        }
+    }
+}
+
+fn evaluate_possibility(
+    filter: &CompiledFilter,
+    stats: &impl BoundSource,
+    total: u64,
+) -> Possibility {
     match filter {
         CompiledFilter::And(children) => {
-            let mut verdict = TriBool::True;
+            let mut result = Possibility::TRUE;
             for child in children {
-                match evaluate_bounds(child, stats, total) {
-                    TriBool::False => return TriBool::False,
-                    TriBool::Unknown => verdict = TriBool::Unknown,
-                    TriBool::True => {}
-                }
+                let child = evaluate_possibility(child, stats, total);
+                result = Possibility {
+                    may_be_true: result.may_be_true && child.may_be_true,
+                    may_be_false: result.may_be_false || child.may_be_false,
+                    may_be_unknown: (result.may_be_true && child.may_be_unknown)
+                        || (result.may_be_unknown && child.may_be_true)
+                        || (result.may_be_unknown && child.may_be_unknown),
+                };
             }
-            verdict
+            result
         }
         CompiledFilter::Or(children) => {
-            let mut verdict = TriBool::False;
+            let mut result = Possibility::FALSE;
             for child in children {
-                match evaluate_bounds(child, stats, total) {
-                    TriBool::True => return TriBool::True,
-                    TriBool::Unknown => verdict = TriBool::Unknown,
-                    TriBool::False => {}
-                }
+                let child = evaluate_possibility(child, stats, total);
+                result = Possibility {
+                    may_be_true: result.may_be_true || child.may_be_true,
+                    may_be_false: result.may_be_false && child.may_be_false,
+                    may_be_unknown: (result.may_be_false && child.may_be_unknown)
+                        || (result.may_be_unknown && child.may_be_false)
+                        || (result.may_be_unknown && child.may_be_unknown),
+                };
             }
-            verdict
+            result
         }
-        CompiledFilter::Not(child) => match evaluate_bounds(child, stats, total) {
-            TriBool::True => TriBool::False,
-            TriBool::False => TriBool::True,
-            TriBool::Unknown => TriBool::Unknown,
-        },
+        CompiledFilter::Not(child) => evaluate_possibility(child, stats, total).not(),
         CompiledFilter::Comparison { field, op, literal } => {
             evaluate_comparison(stats, field, *op, literal, total)
         }
+        CompiledFilter::NullCheck { field, is_null } => match stats.null_count(field) {
+            Some(nulls) if nulls == total => {
+                if *is_null {
+                    Possibility::TRUE
+                } else {
+                    Possibility::FALSE
+                }
+            }
+            Some(0) => {
+                if *is_null {
+                    Possibility::FALSE
+                } else {
+                    Possibility::TRUE
+                }
+            }
+            _ => Possibility::UNKNOWN,
+        },
         CompiledFilter::InList { field, literals } => {
             if literals.is_empty() {
-                return TriBool::False;
+                return Possibility::FALSE;
             }
-            let all_outside = literals.iter().all(|literal| {
-                evaluate_comparison(stats, field, CompareOp::Eq, literal, total) == TriBool::False
-            });
-            if all_outside {
-                TriBool::False
+            if stats.null_count(field).is_some_and(|nulls| nulls == total) {
+                return Possibility::ONLY_UNKNOWN;
+            }
+            if literals.iter().all(|literal| {
+                evaluate_comparison(stats, field, CompareOp::Eq, literal, total)
+                    == Possibility::NOT_TRUE
+            }) {
+                Possibility::FALSE
             } else {
-                TriBool::Unknown
+                Possibility::UNKNOWN
             }
         }
     }
@@ -123,106 +190,149 @@ fn evaluate_comparison(
     op: CompareOp,
     literal: &LiteralValue,
     total: u64,
-) -> TriBool {
-    // A column that is entirely null passes no comparison; neither does an
-    // empty file or row group.
-    if total == 0 || stats.null_count(field).is_some_and(|nulls| nulls >= total) {
-        return TriBool::False;
+) -> Possibility {
+    if stats.null_count(field).is_some_and(|nulls| nulls == total) {
+        return Possibility::ONLY_UNKNOWN;
     }
-
     let bounds = stats.bounds(field);
+    let has_no_nulls = stats.null_count(field) == Some(0);
     match literal {
-        LiteralValue::Str(literal) => evaluate_string(bounds, op, literal),
-        LiteralValue::Bool(literal) => evaluate_bool(bounds, op, *literal),
-        _ => evaluate_numeric(bounds, op, literal),
+        LiteralValue::Str(literal) => evaluate_string(bounds, op, literal, has_no_nulls),
+        LiteralValue::Bool(literal) => evaluate_bool(bounds, op, *literal, has_no_nulls),
+        _ => evaluate_numeric(bounds, op, literal, has_no_nulls),
     }
 }
 
-/// Whether a decision is "certainly false" (`true`) or merely unknown.
-fn certainly(condition: bool) -> TriBool {
+/// A comparison can only be proved impossible; otherwise preserve both
+/// possibilities so negation remains conservative.
+fn cannot_match(condition: bool) -> Possibility {
     if condition {
-        TriBool::False
+        Possibility::NOT_TRUE
     } else {
-        TriBool::Unknown
+        Possibility::UNKNOWN
     }
 }
 
-fn evaluate_numeric(bounds: Bounds<'_>, op: CompareOp, literal: &LiteralValue) -> TriBool {
-    // The literal as a decision interval: a point for exactly representable
-    // values, [next_down, next_up] for integers f64 must round.
+// Point-domain tests (`lower == upper`) compare bounds that a writer derived
+// from the same values, so exact equality is the intended semantics.
+#[allow(clippy::float_cmp)]
+fn evaluate_numeric(
+    bounds: Bounds<'_>,
+    op: CompareOp,
+    literal: &LiteralValue,
+    has_no_nulls: bool,
+) -> Possibility {
     let (lit_lo, lit_hi) = literal_interval(literal);
-    let lower = bounds.lower.and_then(serde_json::Value::as_f64);
-    let upper = bounds.upper.and_then(serde_json::Value::as_f64);
+    let lower = bounds.lower.and_then(bound_interval);
+    let upper = bounds.upper.and_then(bound_interval);
 
     match op {
-        CompareOp::Eq => certainly(
-            lower.is_some_and(|lower| lit_hi < lower) || upper.is_some_and(|upper| lit_lo > upper),
+        CompareOp::Eq => cannot_match(
+            lower.is_some_and(|(lower_lo, _)| lit_hi < lower_lo)
+                || upper.is_some_and(|(_, upper_hi)| lit_lo > upper_hi),
         ),
-        // All non-null values equal the literal only in a point domain that
-        // contains it.
-        CompareOp::Neq => certainly(matches!((lower, upper),
-            (Some(lower), Some(upper)) if lower == upper && lit_lo <= lower && upper <= lit_hi)),
-        // gt: no value passes when max <= literal; compare against the
-        // interval's low edge to stay sound under widening.
-        CompareOp::Gt => certainly(upper.is_some_and(|upper| upper <= lit_lo)),
-        CompareOp::Gte => certainly(upper.is_some_and(|upper| upper < lit_lo)),
-        CompareOp::Lt => certainly(lower.is_some_and(|lower| lower >= lit_hi)),
-        CompareOp::Lte => certainly(lower.is_some_and(|lower| lower > lit_hi)),
-        CompareOp::In => TriBool::Unknown,
+        CompareOp::Neq => cannot_match(
+            has_no_nulls
+                && matches!((lower, upper),
+            (Some((lower_lo, lower_hi)), Some((upper_lo, upper_hi)))
+                if lit_lo == lit_hi
+                    && lower_lo == lower_hi
+                    && upper_lo == upper_hi
+                    && lit_lo == lower_lo
+                    && lower_lo == upper_lo),
+        ),
+        CompareOp::Gt => cannot_match(upper.is_some_and(|(_, upper_hi)| upper_hi <= lit_lo)),
+        CompareOp::Gte => cannot_match(upper.is_some_and(|(_, upper_hi)| upper_hi < lit_lo)),
+        CompareOp::Lt => cannot_match(lower.is_some_and(|(lower_lo, _)| lower_lo >= lit_hi)),
+        CompareOp::Lte => cannot_match(lower.is_some_and(|(lower_lo, _)| lower_lo > lit_hi)),
+        CompareOp::In | CompareOp::IsNull | CompareOp::IsNotNull => Possibility::UNKNOWN,
     }
 }
 
-fn evaluate_string(bounds: Bounds<'_>, op: CompareOp, literal: &str) -> TriBool {
+fn evaluate_string(
+    bounds: Bounds<'_>,
+    op: CompareOp,
+    literal: &str,
+    has_no_nulls: bool,
+) -> Possibility {
     let lower = bounds.lower.and_then(serde_json::Value::as_str);
     let upper = bounds.upper.and_then(serde_json::Value::as_str);
     match op {
-        CompareOp::Eq => certainly(
-            lower.is_some_and(|lower| literal < lower) || upper.is_some_and(|upper| literal > upper),
+        CompareOp::Eq => cannot_match(
+            lower.is_some_and(|lower| literal < lower)
+                || upper.is_some_and(|upper| literal > upper),
         ),
-        CompareOp::Neq => certainly(matches!((lower, upper),
-            (Some(lower), Some(upper)) if lower == upper && lower == literal)),
-        CompareOp::Gt => certainly(upper.is_some_and(|upper| upper <= literal)),
-        CompareOp::Gte => certainly(upper.is_some_and(|upper| upper < literal)),
-        CompareOp::Lt => certainly(lower.is_some_and(|lower| lower >= literal)),
-        CompareOp::Lte => certainly(lower.is_some_and(|lower| lower > literal)),
-        CompareOp::In => TriBool::Unknown,
+        CompareOp::Neq => cannot_match(
+            has_no_nulls
+                && matches!((lower, upper),
+            (Some(lower), Some(upper)) if lower == upper && lower == literal),
+        ),
+        CompareOp::Gt => cannot_match(upper.is_some_and(|upper| upper <= literal)),
+        CompareOp::Gte => cannot_match(upper.is_some_and(|upper| upper < literal)),
+        CompareOp::Lt => cannot_match(lower.is_some_and(|lower| lower >= literal)),
+        CompareOp::Lte => cannot_match(lower.is_some_and(|lower| lower > literal)),
+        CompareOp::In | CompareOp::IsNull | CompareOp::IsNotNull => Possibility::UNKNOWN,
     }
 }
 
-/// Booleans have a two-point domain (false < true in bounds); only
-/// eq-family decisions are possible.
-fn evaluate_bool(bounds: Bounds<'_>, op: CompareOp, literal: bool) -> TriBool {
+fn evaluate_bool(
+    bounds: Bounds<'_>,
+    op: CompareOp,
+    literal: bool,
+    has_no_nulls: bool,
+) -> Possibility {
     let lower = bounds.lower.and_then(serde_json::Value::as_bool);
     let upper = bounds.upper.and_then(serde_json::Value::as_bool);
     match op {
-        CompareOp::Eq => certainly(
+        CompareOp::Eq => cannot_match(
             lower.is_some_and(|lower| !literal && lower)
                 || upper.is_some_and(|upper| literal && !upper),
         ),
-        CompareOp::Neq => certainly(
-            matches!((lower, upper), (Some(lower), Some(upper)) if lower == upper && lower != literal),
+        CompareOp::Neq => cannot_match(
+            has_no_nulls
+                && matches!((lower, upper), (Some(lower), Some(upper)) if lower == upper && lower != literal),
         ),
-        _ => TriBool::Unknown,
+        _ => Possibility::UNKNOWN,
     }
 }
 
-/// The literal's numeric decision interval. Exactly representable literals
-/// (floats, integers within f64's 2^53 exact range) are points; larger
-/// integers widen by one ulp on each side.
+/// The decision interval of an integer whose `f64` view is `exact`. An
+/// integer is exactly representable when its magnitude has at most 53
+/// significant bits; otherwise the interval widens by one ulp on each side.
+fn integer_interval(exact: f64, magnitude: u64) -> (f64, f64) {
+    let significant =
+        magnitude == 0 || magnitude.leading_zeros() + magnitude.trailing_zeros() >= u64::BITS - 53;
+    if significant {
+        (exact, exact)
+    } else {
+        (exact.next_down(), exact.next_up())
+    }
+}
+
+/// The decision interval of a numeric bound. Integer bounds beyond `f64`'s
+/// exact range get the same one-ulp widening as literals, so two distinct
+/// bounds that round to the same `f64` never form a false point domain.
+fn bound_interval(value: &serde_json::Value) -> Option<(f64, f64)> {
+    let exact = value.as_f64()?;
+    if let Some(int) = value.as_i64() {
+        return Some(integer_interval(exact, int.unsigned_abs()));
+    }
+    if let Some(uint) = value.as_u64() {
+        return Some(integer_interval(exact, uint));
+    }
+    Some((exact, exact))
+}
+
+/// The literal's numeric decision interval: a point for floats and exactly
+/// representable integers, `[next_down, next_up]` for integers `f64` rounds.
 fn literal_interval(literal: &LiteralValue) -> (f64, f64) {
     let Some(exact) = literal.as_f64() else {
         return (f64::NEG_INFINITY, f64::INFINITY);
     };
-    let Some(int) = literal.as_i64() else {
-        return (exact, exact);
-    };
-    if int as f64 == exact {
-        return (exact, exact);
+    match literal.as_i64() {
+        Some(int) => integer_interval(exact, int.unsigned_abs()),
+        None => (exact, exact),
     }
-    (
-        f64::from_bits(exact.to_bits() - 1),
-        f64::from_bits(exact.to_bits() + 1),
-    )
 }
 
 #[cfg(test)]
@@ -246,16 +356,12 @@ mod tests {
         }
     }
 
-    fn numeric_stats(
-        lower: serde_json::Value,
-        upper: serde_json::Value,
-        _total: u64,
-    ) -> FileStats {
+    fn numeric_stats(lower: serde_json::Value, upper: serde_json::Value, _total: u64) -> FileStats {
         FileStats {
             stats: FileStatistics {
                 lower_bounds: [("n".to_string(), lower)].into_iter().collect(),
                 upper_bounds: [("n".to_string(), upper)].into_iter().collect(),
-                null_counts: [].into_iter().collect(),
+                null_counts: [("n".to_string(), 0)].into_iter().collect(),
             },
         }
     }
@@ -273,33 +379,32 @@ mod tests {
         let file = numeric_stats(json!(5), json!(9), 10);
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(4)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(10)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Gt, LiteralValue::Int64(9)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Gte, LiteralValue::Int64(10)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Lt, LiteralValue::Int64(5)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Lte, LiteralValue::Int64(4)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
-        // Inside the domain: unknown, never certainly-true (bounds are not
-        // proof of existence).
+        // Inside the domain: unknown, never a proof of a matching row.
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(6)), &file, 10),
-            TriBool::Unknown
+            PruneDecision::Scan
         );
     }
 
@@ -310,22 +415,22 @@ mod tests {
         };
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(1)), &empty, 10),
-            TriBool::Unknown
+            PruneDecision::Scan
         );
 
         let point = numeric_stats(json!(7), json!(7), 10);
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Neq, LiteralValue::Int64(7)), &point, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Neq, LiteralValue::Int64(8)), &point, 10),
-            TriBool::Unknown
+            PruneDecision::Scan
         );
     }
 
     #[test]
-    fn all_null_columns_and_empty_files_prune_everything() {
+    fn all_null_comparisons_prune_even_beneath_not() {
         let file = FileStats {
             stats: FileStatistics {
                 lower_bounds: [].into_iter().collect(),
@@ -335,18 +440,66 @@ mod tests {
         };
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(1)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Lt, LiteralValue::Int64(1)), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
 
         let no_rows = numeric_stats(json!(5), json!(9), 0);
         assert_eq!(
             evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Int64(5)), &no_rows, 0),
-            TriBool::False
+            PruneDecision::Prune
         );
+
+        // SQL UNKNOWN never becomes TRUE under NOT: null rows still cannot
+        // satisfy the filter, so this is safe to prune.
+        let not = CompiledFilter::Not(Box::new(cmp(CompareOp::Eq, LiteralValue::Int64(1))));
+        assert_eq!(evaluate_bounds(&not, &file, 10), PruneDecision::Prune);
+    }
+
+    #[test]
+    fn null_checks_use_null_counts_without_needing_bounds() {
+        let file = FileStats {
+            stats: FileStatistics {
+                lower_bounds: [].into_iter().collect(),
+                upper_bounds: [].into_iter().collect(),
+                null_counts: [("n".to_string(), 10)].into_iter().collect(),
+            },
+        };
+        let null = CompiledFilter::NullCheck {
+            field: "n".into(),
+            is_null: true,
+        };
+        let not_null = CompiledFilter::NullCheck {
+            field: "n".into(),
+            is_null: false,
+        };
+        assert_eq!(evaluate_bounds(&null, &file, 10), PruneDecision::Scan);
+        assert_eq!(evaluate_bounds(&not_null, &file, 10), PruneDecision::Prune);
+        assert_eq!(
+            evaluate_bounds(&CompiledFilter::Not(Box::new(null)), &file, 10),
+            PruneDecision::Prune
+        );
+
+        let no_stats = FileStats {
+            stats: FileStatistics::default(),
+        };
+        assert_eq!(
+            evaluate_bounds(&not_null, &no_stats, 10),
+            PruneDecision::Scan
+        );
+    }
+
+    #[test]
+    fn neq_requires_zero_nulls_to_prune_a_point_domain() {
+        let mut file = numeric_stats(json!(7), json!(7), 10);
+        let neq = cmp(CompareOp::Neq, LiteralValue::Int64(7));
+        file.stats.null_counts.insert("n".into(), 1);
+        assert_eq!(evaluate_bounds(&neq, &file, 10), PruneDecision::Scan);
+        file.stats.null_counts.insert("n".into(), 0);
+        assert_eq!(evaluate_bounds(&neq, &file, 10), PruneDecision::Prune);
     }
 
     #[test]
@@ -365,38 +518,42 @@ mod tests {
         };
         assert_eq!(
             evaluate_bounds(&cmp_s(CompareOp::Eq, "aardvark"), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp_s(CompareOp::Gt, "zebra"), &file, 10),
-            TriBool::False
+            PruneDecision::Prune
         );
         assert_eq!(
             evaluate_bounds(&cmp_s(CompareOp::Eq, "mango"), &file, 10),
-            TriBool::Unknown
+            PruneDecision::Scan
         );
     }
 
     #[test]
-    fn kleene_composition_matches_the_design() {
+    fn possibility_composition_stays_conservative() {
         let file = numeric_stats(json!(5), json!(9), 10);
         let impossible = CompiledFilter::And(vec![
             cmp(CompareOp::Eq, LiteralValue::Int64(3)),
             cmp(CompareOp::Eq, LiteralValue::Int64(6)),
         ]);
-        assert_eq!(evaluate_bounds(&impossible, &file, 10), TriBool::False);
+        assert_eq!(
+            evaluate_bounds(&impossible, &file, 10),
+            PruneDecision::Prune
+        );
 
-        let not_impossible = CompiledFilter::Not(Box::new(cmp(
-            CompareOp::Eq,
-            LiteralValue::Int64(3),
-        )));
-        assert_eq!(evaluate_bounds(&not_impossible, &file, 10), TriBool::True);
+        let not_impossible =
+            CompiledFilter::Not(Box::new(cmp(CompareOp::Eq, LiteralValue::Int64(3))));
+        assert_eq!(
+            evaluate_bounds(&not_impossible, &file, 10),
+            PruneDecision::Scan
+        );
 
         let maybe = CompiledFilter::Or(vec![
             cmp(CompareOp::Eq, LiteralValue::Int64(3)),
             cmp(CompareOp::Eq, LiteralValue::Int64(6)),
         ]);
-        assert_eq!(evaluate_bounds(&maybe, &file, 10), TriBool::Unknown);
+        assert_eq!(evaluate_bounds(&maybe, &file, 10), PruneDecision::Scan);
     }
 
     #[test]
@@ -406,12 +563,59 @@ mod tests {
             field: "n".into(),
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(2)],
         };
-        assert_eq!(evaluate_bounds(&miss, &file, 10), TriBool::False);
+        assert_eq!(evaluate_bounds(&miss, &file, 10), PruneDecision::Prune);
 
         let hit = CompiledFilter::InList {
             field: "n".into(),
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(6)],
         };
-        assert_eq!(evaluate_bounds(&hit, &file, 10), TriBool::Unknown);
+        assert_eq!(evaluate_bounds(&hit, &file, 10), PruneDecision::Scan);
+    }
+
+    /// `2^60` and `2^60 + 1` are distinct integers that both round to the
+    /// same `f64`. Decisions over the rounded values must stay "unknown":
+    /// `2^60 < 2^60 + 1` holds, and a point domain at `2^60` is not equal to
+    /// the rounded `2^60 + 1`.
+    #[test]
+    fn large_integer_bounds_never_over_prune() {
+        let point = numeric_stats(json!(1i64 << 60), json!(1i64 << 60), 10);
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Lt, LiteralValue::Int64((1i64 << 60) + 1)),
+                &point,
+                10
+            ),
+            PruneDecision::Scan
+        );
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Int64((1i64 << 60) + 1)),
+                &point,
+                10
+            ),
+            PruneDecision::Scan
+        );
+
+        // Two distinct bounds that round to the same f64 are not a point
+        // domain, so `neq 2^60` can still match `2^60 + 1`.
+        let wide = numeric_stats(json!(1i64 << 60), json!((1i64 << 60) + 1), 10);
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Int64(1i64 << 60)),
+                &wide,
+                10
+            ),
+            PruneDecision::Scan
+        );
+
+        // Exactly representable large integers keep their pruning power.
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Int64(1i64 << 60)),
+                &point,
+                10
+            ),
+            PruneDecision::Prune
+        );
     }
 }

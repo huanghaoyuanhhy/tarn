@@ -7,7 +7,7 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError};
-use tarn_core::data::DataFileInfo;
+use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
 use tarn_core::query::SearchQuery;
 use tarn_core::schema::{DataType, Schema};
@@ -192,16 +192,8 @@ impl MountService {
             spec: entity.spec.clone(),
             snapshot_id: snapshot.snapshot_id,
             schema: snapshot.schema,
-            files: snapshot
-                .data_files
-                .into_iter()
-                .map(|file| DataFileInfo {
-                    path: file.path,
-                    file_size_in_bytes: file.file_size_in_bytes,
-                    record_count: file.record_count,
-                    statistics: file.statistics,
-                })
-                .collect(),
+            files: snapshot.data_files,
+            position_deletes: snapshot.position_deletes,
             store,
         })
     }
@@ -231,6 +223,7 @@ pub struct ResolvedMount {
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,
+    pub position_deletes: Vec<DeleteFileInfo>,
     pub store: ObjectStore,
 }
 
@@ -243,6 +236,7 @@ impl ResolvedMount {
             snapshot_id: self.snapshot_id,
             schema: self.schema.clone(),
             files: self.files.clone(),
+            position_deletes: self.position_deletes.clone(),
         }
     }
 }
@@ -326,7 +320,7 @@ mod tests {
     use tarn_core::mount::{CachePolicy, DistanceMetric, VectorSchema};
     use tarn_core::source::SourceSpec;
     use tarn_core::vault::Vault;
-    use tarn_format_iceberg::fixtures::sample_table;
+    use tarn_format_iceberg::fixtures::{DeleteShape, sample_table, sample_table_with_deletes};
     use tarn_storage::opendal::ObjectStore;
 
     fn ram_service() -> MountService {
@@ -432,5 +426,50 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(error, MountError::NotFound), "{error}");
+    }
+
+    #[tokio::test]
+    async fn tables_with_equality_deletes_fail_search_resolution() {
+        let service = ram_service();
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table_with_deletes(DeleteShape::AliveEqualityDeletes)
+            .await
+            .seed(&store)
+            .await;
+        let path = register_iceberg_mount(&service, "embedding").await;
+
+        // The mount GET publishes the failure under `status`…
+        let error = service.view(&path).await.unwrap().observation.unwrap_err();
+        assert!(matches!(error, MountError::Unsupported(_)), "{error}");
+        // …while search refuses the request instead of returning deleted rows.
+        let Err(error) = service.resolve_search(&path).await else {
+            panic!("search must refuse tables with equality deletes");
+        };
+        assert!(matches!(error, MountError::Unsupported(_)), "{error}");
+    }
+
+    #[tokio::test]
+    async fn position_deletes_resolve_onto_the_search_view() {
+        let service = ram_service();
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table_with_deletes(DeleteShape::AlivePositionDeletes)
+            .await
+            .seed(&store)
+            .await;
+        let path = register_iceberg_mount(&service, "embedding").await;
+
+        let mount = service.resolve_search(&path).await.unwrap();
+        assert_eq!(mount.position_deletes.len(), 1);
+        assert_eq!(
+            mount.position_deletes[0].path,
+            "table/data/deletes-1.parquet"
+        );
+        assert_eq!(mount.position_deletes[0].record_count, 1);
+        // The data file keeps its metadata URI so delete entries can match it.
+        assert_eq!(mount.files.len(), 1);
+        assert_eq!(
+            mount.files[0].uri,
+            "s3://fixture-bucket/table/data/part-a.parquet"
+        );
     }
 }

@@ -4,7 +4,7 @@
 
 use tarn_core::schema::DataType;
 use tarn_core::source::{Credentials, S3ProviderConfig, SourceSpec};
-use tarn_format_iceberg::fixtures::sample_table;
+use tarn_format_iceberg::fixtures::{DeleteShape, sample_table, sample_table_with_deletes};
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError};
 use tarn_storage::opendal::ObjectStore;
 
@@ -188,4 +188,66 @@ async fn reads_empty_tables_without_snapshots() {
     assert_eq!(snapshot.total_data_files(), 0);
     assert_eq!(snapshot.total_records(), 0);
     assert_eq!(snapshot.schema.fields.len(), 3);
+}
+
+#[tokio::test]
+async fn surfaces_position_delete_files() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    sample_table_with_deletes(DeleteShape::AlivePositionDeletes)
+        .await
+        .seed(&store)
+        .await;
+
+    let snapshot = ram_reader(store)
+        .current_snapshot(TABLE_ROOT)
+        .await
+        .expect("position deletes are surfaced, not refused");
+    assert_eq!(snapshot.total_data_files(), 1);
+    assert_eq!(snapshot.position_deletes.len(), 1);
+    let delete = &snapshot.position_deletes[0];
+    assert_eq!(delete.path, "table/data/deletes-1.parquet");
+    assert_eq!(delete.record_count, 1);
+    assert_eq!(delete.sequence_number, 0);
+    // Data files keep their metadata URI so delete entries can match them.
+    assert_eq!(
+        snapshot.data_files[0].uri,
+        "s3://fixture-bucket/table/data/part-a.parquet"
+    );
+    assert_eq!(snapshot.data_files[0].sequence_number, 0);
+}
+
+#[tokio::test]
+async fn rejects_snapshots_with_equality_deletes() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    sample_table_with_deletes(DeleteShape::AliveEqualityDeletes)
+        .await
+        .seed(&store)
+        .await;
+
+    let error = ram_reader(store)
+        .current_snapshot(TABLE_ROOT)
+        .await
+        .expect_err("equality deletes must fail the snapshot");
+    assert!(matches!(error, ReaderError::Unsupported(_)), "{error}");
+    assert!(
+        error.to_string().contains("equality delete files"),
+        "the error names the unapplied deletes: {error}"
+    );
+}
+
+#[tokio::test]
+async fn tolerates_tombstoned_delete_manifests() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    sample_table_with_deletes(DeleteShape::TombstonedPositionDeletes)
+        .await
+        .seed(&store)
+        .await;
+
+    let snapshot = ram_reader(store)
+        .current_snapshot(TABLE_ROOT)
+        .await
+        .expect("tombstoned delete manifests do not change visibility");
+    assert_eq!(snapshot.total_data_files(), 1);
+    assert_eq!(snapshot.total_records(), 3);
+    assert_eq!(snapshot.position_deletes.len(), 0);
 }

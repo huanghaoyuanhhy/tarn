@@ -109,18 +109,19 @@ pub fn fused_dot_sqnorm(query: &[f32], vector: &[f32]) -> (f32, f32) {
 /// is distinguishable. `query_sqnorm` is `Σq²`, computed once per query.
 #[inline]
 #[must_use]
-pub fn cosine(query_sqnorm: f32, query: &[f32], vector: &[f32]) -> Option<f32> {
+pub fn cosine(query_sqnorm: f32, query: &[f32], vector: &[f32]) -> f32 {
     let (dot, sqnorm) = fused_dot_sqnorm(query, vector);
-    let score = if sqnorm == 0.0 || query_sqnorm == 0.0 {
+    if sqnorm == 0.0 || query_sqnorm == 0.0 {
         0.0
     } else {
         dot / (query_sqnorm * sqnorm).sqrt()
-    };
-    guard(score)
+    }
 }
 
 /// The score for one row under the metric. Returns `None` for rows the heap
-/// must not see (NaN propagation guard: drop rather than corrupt Top-K).
+/// must not see (NaN propagation guard: drop rather than corrupt Top-K). The
+/// guard is applied here once for every metric; the kernels themselves return
+/// raw `f32`.
 ///
 /// `query_sqnorm` may be precomputed once per query; L2 and inner product
 /// ignore it (L2 loses it to cancellation, inner product never needs it).
@@ -132,11 +133,12 @@ pub fn score(
     query: &[f32],
     vector: &[f32],
 ) -> Option<f32> {
-    match metric {
-        DistanceMetric::Ip => guard(dot_product(query, vector)),
+    let raw = match metric {
+        DistanceMetric::Ip => dot_product(query, vector),
         DistanceMetric::Cosine => cosine(query_sqnorm, query, vector),
-        DistanceMetric::L2 => guard(-l2_squared(query, vector)),
-    }
+        DistanceMetric::L2 => -l2_squared(query, vector),
+    };
+    guard(raw)
 }
 
 /// `Σvᵢ²`, computed once per query for cosine.

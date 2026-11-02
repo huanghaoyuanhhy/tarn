@@ -6,14 +6,16 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
-/// A candidate hit before projection: its score and its locator.
+/// A candidate hit before projection: its score and its locator. Indices are
+/// memory indices: the plan's file list and the scanner's batch vocabulary are
+/// both addressable in-process, so no fixed-width locator encoding is needed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Candidate {
     /// Internal score, higher-is-better (search design §7).
     pub score: f32,
-    pub file_idx: u32,
-    pub row_group: u32,
-    pub row: u64,
+    pub file_idx: usize,
+    pub row_group: usize,
+    pub row: usize,
 }
 
 /// Higher score ranks "better"; equal scores prefer the smaller locator, so
@@ -35,7 +37,7 @@ impl PartialOrd for Candidate {
 }
 
 impl Candidate {
-    fn locator(&self) -> (u32, u32, u64) {
+    fn locator(&self) -> (usize, usize, usize) {
         (self.file_idx, self.row_group, self.row)
     }
 }
@@ -109,7 +111,7 @@ impl TopK {
 mod tests {
     use super::*;
 
-    fn candidate(score: f32, file_idx: u32, row: u64) -> Candidate {
+    fn candidate(score: f32, file_idx: usize, row: usize) -> Candidate {
         Candidate {
             score,
             file_idx,
@@ -132,7 +134,8 @@ mod tests {
             top.offer(candidate(score, file, row));
         }
         let best = top.into_sorted();
-        let ids: Vec<(f32, u32, u64)> = best.iter().map(|c| (c.score, c.file_idx, c.row)).collect();
+        let ids: Vec<(f32, usize, usize)> =
+            best.iter().map(|c| (c.score, c.file_idx, c.row)).collect();
         // Top 3; the 7.0 tie keeps the two smallest locators, in order.
         assert_eq!(ids, vec![(9.0, 1, 0), (7.0, 0, 2), (7.0, 0, 3)]);
     }

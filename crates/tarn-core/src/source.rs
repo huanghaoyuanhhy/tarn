@@ -122,7 +122,9 @@ pub enum Credentials {
     /// Opaque blob produced by the credentials vault
     /// ([`tarn_core::vault`](crate::vault)): the catalog's storage-internal
     /// form of static credentials. Never accepted as API or config input.
-    Sealed { blob: String },
+    Sealed {
+        blob: String,
+    },
 }
 
 impl Credentials {

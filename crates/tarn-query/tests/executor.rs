@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
-use tarn_core::data::{DataFileInfo, FileStatistics};
+use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
 use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, VectorSchema};
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
 use tarn_core::schema::{DataType, Field, Schema};
@@ -63,6 +63,8 @@ struct FakeStore {
     files: Vec<FakeFile>,
     /// `(file index, row group)` of every `scan_batch` call, in order.
     scans: Mutex<Vec<(usize, usize)>>,
+    /// The entries `read_position_deletes` serves per delete-file path.
+    deletes: BTreeMap<String, Vec<PositionDelete>>,
 }
 
 impl FakeStore {
@@ -78,12 +80,14 @@ impl FakeStore {
             .iter()
             .map(|file| DataFileInfo {
                 path: file.path.clone(),
+                uri: file.path.clone(),
                 file_size_in_bytes: 1024,
                 record_count: file
                     .groups
                     .iter()
-                    .map(|group| group.vectors.len() as u64)
+                    .map(|group| u64::try_from(group.vectors.len()).expect("row count"))
                     .sum(),
+                sequence_number: 0,
                 statistics: file.statistics.clone(),
             })
             .collect()
@@ -146,7 +150,7 @@ impl FileScanner for FakeScanner {
                 .groups
                 .iter()
                 .map(|group| RowGroupLayout {
-                    num_rows: group.vectors.len() as u64,
+                    num_rows: group.vectors.len(),
                     statistics: group.statistics.clone(),
                 })
                 .collect(),
@@ -157,7 +161,7 @@ impl FileScanner for FakeScanner {
     fn scan_batch(
         &mut self,
         row_group: usize,
-        rows: Range<u64>,
+        rows: Range<usize>,
         columns: &ScanColumns,
     ) -> impl Future<Output = Result<RowBatch, ScanError>> + Send {
         let store = Arc::clone(&self.store);
@@ -174,8 +178,8 @@ impl FileScanner for FakeScanner {
                         key: format!("fake/{file}"),
                         detail: format!("row group {row_group} out of range"),
                     })?;
-            let start = usize::try_from(rows.start).unwrap() - store.group_start(file, row_group);
-            let len = usize::try_from(rows.end - rows.start).unwrap();
+            let start = rows.start - store.group_start(file, row_group);
+            let len = rows.end - rows.start;
 
             let mut batch = RowBatch {
                 rows: rows.clone(),
@@ -201,7 +205,7 @@ impl FileScanner for FakeScanner {
     fn fetch_rows(
         &mut self,
         row_group: usize,
-        rows: &[u64],
+        rows: &[usize],
         columns: &[String],
     ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send {
         let store = Arc::clone(&self.store);
@@ -226,7 +230,7 @@ impl FileScanner for FakeScanner {
                 })?;
                 let cells = rows
                     .iter()
-                    .map(|row| values.json_at(usize::try_from(*row).unwrap() - group_start))
+                    .map(|row| values.json_at(*row - group_start))
                     .collect();
                 rendered.insert(name.clone(), cells);
             }
@@ -239,7 +243,7 @@ impl FileScanner for FakeScanner {
 }
 
 fn vector_column(group: &FakeGroup, start: usize, len: usize) -> VectorColumn {
-    let mut offsets = vec![0u64];
+    let mut offsets = vec![0usize];
     let mut values = Vec::new();
     let mut validity = Vec::new();
     for row in start..start + len {
@@ -250,7 +254,7 @@ fn vector_column(group: &FakeGroup, start: usize, len: usize) -> VectorColumn {
             }
             None => validity.push(false),
         }
-        offsets.push(values.len() as u64);
+        offsets.push(values.len());
     }
     VectorColumn {
         offsets,
@@ -280,6 +284,18 @@ impl FileScannerFactory for FakeFactory {
             store: Arc::clone(&self.store),
             file: index,
         })
+    }
+
+    fn read_position_deletes(
+        &self,
+        file: &DeleteFileInfo,
+    ) -> impl Future<Output = Result<Vec<PositionDelete>, ScanError>> + Send {
+        std::future::ready(Ok(self
+            .store
+            .deletes
+            .get(&file.path)
+            .cloned()
+            .unwrap_or_default()))
     }
 }
 
@@ -327,6 +343,7 @@ fn source(store: &FakeStore, metric: DistanceMetric) -> ScanSource {
         snapshot_id: Some(1),
         schema: schema(),
         files: store.file_info(),
+        position_deletes: Vec::new(),
     }
 }
 
@@ -381,6 +398,7 @@ fn store_fixture() -> Arc<FakeStore> {
             },
         ],
         scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::new(),
     })
 }
 
@@ -429,7 +447,7 @@ async fn row_group_statistics_prune_before_the_scan() {
     let filter = Filter::Comparison(Comparison {
         field: "label".into(),
         op: CompareOp::Eq,
-        value: serde_json::json!("a"),
+        value: Some(serde_json::json!("a")),
     });
     let response = run(
         &store,
@@ -462,11 +480,12 @@ async fn file_statistics_prune_the_whole_file() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::new(),
     });
     let filter = Filter::Comparison(Comparison {
         field: "id".into(),
         op: CompareOp::Eq,
-        value: serde_json::json!(99),
+        value: Some(serde_json::json!(99)),
     });
     let response = run(
         &store,
@@ -478,6 +497,85 @@ async fn file_statistics_prune_the_whole_file() {
 
     assert_eq!(response.returned_hits, 0);
     assert!(store.scans.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn null_semantics_match_file_pruning_and_null_checks() {
+    let all_null = FileStatistics {
+        lower_bounds: BTreeMap::new(),
+        upper_bounds: BTreeMap::new(),
+        null_counts: [("label".to_owned(), 2)].into_iter().collect(),
+    };
+    let store = Arc::new(FakeStore {
+        files: vec![FakeFile {
+            path: "a.parquet".into(),
+            statistics: all_null.clone(),
+            groups: vec![group(
+                vec![Some(vector(1.0, 0.0, 0.0)), Some(vector(0.0, 1.0, 0.0))],
+                vec![None, None],
+                vec![1, 2],
+                all_null,
+            )],
+        }],
+        scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::new(),
+    });
+    let not_eq = Filter::Not {
+        not: Box::new(Filter::Comparison(Comparison {
+            field: "label".into(),
+            op: CompareOp::Eq,
+            value: Some(serde_json::json!("apple")),
+        })),
+    };
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(not_eq), &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.returned_hits, 0);
+    assert!(store.scans.lock().unwrap().is_empty());
+
+    let is_null: Filter = serde_json::from_str(r#"{"field":"label","op":"is_null"}"#).unwrap();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(is_null), &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.returned_hits, 2);
+    assert_eq!(store.scans.lock().unwrap().len(), 2);
+
+    let store = store_fixture();
+    let not_eq = Filter::Not {
+        not: Box::new(Filter::Comparison(Comparison {
+            field: "label".into(),
+            op: CompareOp::Eq,
+            value: Some(serde_json::json!("apple")),
+        })),
+    };
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(not_eq), &[]),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "c", "e", "b", "d"]);
+
+    let is_not_null: Filter =
+        serde_json::from_str(r#"{"field":"label","op":"is_not_null"}"#).unwrap();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(is_not_null), &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.returned_hits, 5);
 }
 
 #[tokio::test]
@@ -498,6 +596,7 @@ async fn l2_reports_squared_distances_without_collapsing_near_duplicates() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::new(),
     });
     let response = run(
         &store,
@@ -530,6 +629,7 @@ async fn ragged_vectors_fail_the_query_as_corrupt_data() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::new(),
     });
     let err = run(
         &store,
@@ -557,4 +657,85 @@ async fn query_dimension_mismatch_is_invalid_input() {
     .unwrap_err();
 
     assert!(matches!(err, SearchError::InvalidInput(_)), "{err}");
+}
+
+/// One file, two row groups (`a`, `b`, `c` | `d`); the delete file removes
+/// absolute rows 1 and 3 — one per group, exercising the cursor across the
+/// group boundary.
+fn deleted_rows_store() -> Arc<FakeStore> {
+    Arc::new(FakeStore {
+        files: vec![FakeFile {
+            path: "a.parquet".into(),
+            statistics: FileStatistics::default(),
+            groups: vec![
+                group(
+                    vec![
+                        Some(vector(1.0, 0.0, 0.0)),
+                        Some(vector(0.0, 1.0, 0.0)),
+                        Some(vector(1.0, 1.0, 0.0)),
+                    ],
+                    vec![Some("a"), Some("b"), Some("c")],
+                    vec![5, 6, 7],
+                    FileStatistics::default(),
+                ),
+                group(
+                    vec![Some(vector(0.0, 0.0, 1.0))],
+                    vec![Some("d")],
+                    vec![8],
+                    FileStatistics::default(),
+                ),
+            ],
+        }],
+        scans: Mutex::new(Vec::new()),
+        deletes: BTreeMap::from([(
+            "deletes.parquet".into(),
+            vec![
+                PositionDelete {
+                    target_uri: "s3://lake/a.parquet".into(),
+                    pos: 1,
+                },
+                PositionDelete {
+                    target_uri: "s3://lake/a.parquet".into(),
+                    pos: 3,
+                },
+            ],
+        )]),
+    })
+}
+
+#[tokio::test]
+async fn position_deletes_remove_their_rows() {
+    let store = deleted_rows_store();
+    let mut source = source(&store, DistanceMetric::Cosine);
+    source.files[0].uri = "s3://lake/a.parquet".into();
+    source.files[0].sequence_number = 2;
+    source.position_deletes = vec![DeleteFileInfo {
+        path: "deletes.parquet".into(),
+        file_size_in_bytes: 512,
+        record_count: 2,
+        sequence_number: 3,
+    }];
+    let executor = SearchExecutor::new(FakeFactory {
+        store: Arc::clone(&store),
+    });
+
+    // The delete file's sequence number is above the data file's, so it
+    // applies: rows 1 (`b`) and 3 (`d`) never reach the Top-K.
+    let response = executor
+        .search(&source, &query(vec![1.0, 0.0, 0.0], 5, None, &[]))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "c"]);
+
+    // A delete file written in the same transaction (equal sequence number)
+    // does not apply to the data file (Iceberg v2 spec). `b` and `d` tie at
+    // zero; the locator tie-break keeps `b` first.
+    source.position_deletes[0].sequence_number = 2;
+    let response = executor
+        .search(&source, &query(vec![1.0, 0.0, 0.0], 5, None, &[]))
+        .await
+        .unwrap();
+    let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
+    assert_eq!(ids, vec!["a", "c", "b", "d"]);
 }

@@ -23,12 +23,42 @@ pub enum Filter {
     Comparison(Comparison),
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Comparison {
     pub field: String,
     pub op: CompareOp,
-    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<Value>,
+}
+
+impl<'de> Deserialize<'de> for Comparison {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let fields = ComparisonFields::deserialize(deserializer)?;
+        Ok(Self {
+            field: fields.field,
+            op: fields.op,
+            value: fields.value,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ComparisonFields {
+    field: String,
+    op: CompareOp,
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    value: Option<Value>,
+}
+
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -41,6 +71,8 @@ pub enum CompareOp {
     Lt,
     Lte,
     In,
+    IsNull,
+    IsNotNull,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]

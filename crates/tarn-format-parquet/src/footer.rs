@@ -21,13 +21,10 @@ pub(super) async fn read_footer(
     store: &ObjectStore,
     key: &str,
 ) -> Result<ParquetMetaData, ScanError> {
-    let Some(file_size) = store
-        .stat_size(key)
-        .await
-        .map_err(|err| ScanError::Store {
-            key: key.to_owned(),
-            detail: err.to_string(),
-        })?
+    let Some(file_size) = store.stat_size(key).await.map_err(|err| ScanError::Store {
+        key: key.to_owned(),
+        detail: err.to_string(),
+    })?
     else {
         // A resolved snapshot's data file vanished: external snapshot
         // expiration deleted it mid-read (search design §4.1).
@@ -52,12 +49,16 @@ pub(super) async fn read_footer(
         tail[tail.len() - 8..tail.len() - 4]
             .try_into()
             .map_err(|_| corrupt(key, "footer length field"))?,
-    ) as usize;
-    if footer_len + 8 > tail.len() {
+    );
+    let fits_probe =
+        usize::try_from(footer_len).is_ok_and(|len| len.saturating_add(8) <= tail.len());
+    if !fits_probe {
         // Metadata larger than the probe: re-read the exact span.
-        let start = file_size - 8 - footer_len as u64;
+        let start = file_size - 8 - u64::from(footer_len);
         tail = read_range(store, key, start, file_size).await?;
     }
+    let footer_len = usize::try_from(footer_len)
+        .map_err(|_| corrupt(key, "footer length exceeds the platform's address space"))?;
     let meta_start = tail.len() - 8 - footer_len;
     let bytes = &tail[meta_start..tail.len() - 8];
     ParquetMetaDataReader::decode_metadata(bytes)
@@ -94,8 +95,8 @@ fn corrupt(key: &str, detail: impl Into<String>) -> ScanError {
 
 /// The row group's top-level scalar statistics, keyed by field name for the
 /// bounds evaluator. List columns and nested paths are skipped (filters only
-/// compare scalars); NaN bounds and non-UTF-8 strings are dropped rather than
-/// approximated, matching the manifest-statistics precedent.
+/// compare scalars); inexact bounds, NaN bounds and non-UTF-8 strings are
+/// dropped rather than approximated, matching the manifest-statistics precedent.
 pub(super) fn row_group_statistics(row_group: &RowGroupMetaData) -> FileStatistics {
     let mut statistics = FileStatistics::default();
     for column in row_group.columns() {
@@ -126,13 +127,17 @@ enum Bound {
 }
 
 fn statistics_bound(stats: &Statistics, bound: Bound) -> Option<serde_json::Value> {
+    // A truncated bound cannot exclude values beyond the stored prefix.
+    let exact = match bound {
+        Bound::Min => stats.min_is_exact(),
+        Bound::Max => stats.max_is_exact(),
+    };
+    if !exact {
+        return None;
+    }
     let value = match (stats, bound) {
-        (Statistics::Boolean(stats), Bound::Min) => {
-            serde_json::to_value(stats.min_opt()?).ok()?
-        }
-        (Statistics::Boolean(stats), Bound::Max) => {
-            serde_json::to_value(stats.max_opt()?).ok()?
-        }
+        (Statistics::Boolean(stats), Bound::Min) => serde_json::to_value(stats.min_opt()?).ok()?,
+        (Statistics::Boolean(stats), Bound::Max) => serde_json::to_value(stats.max_opt()?).ok()?,
         (Statistics::Int32(stats), Bound::Min) => serde_json::json!(stats.min_opt()?),
         (Statistics::Int32(stats), Bound::Max) => serde_json::json!(stats.max_opt()?),
         (Statistics::Int64(stats), Bound::Min) => serde_json::json!(stats.min_opt()?),

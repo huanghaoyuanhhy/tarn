@@ -144,11 +144,11 @@ pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
 
 /// 扫描趟：一个 row-group 切片作为 RowBatch —— 向量列加上计划点名的过滤列。
 /// 字典编码还原为普通值；可空性显式表达。
-pub fn scan_batch(&mut self, row_group: usize, rows: Range<u64>,
+pub fn scan_batch(&mut self, row_group: usize, rows: Range<usize>,
                   columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
 
 /// 投影趟：k 个存活行在 id 与负载列上的值。
-pub fn fetch_rows(&mut self, row_group: usize, rows: &[u64],
+pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
                   columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
 ```
 
@@ -172,16 +172,20 @@ pub fn fetch_rows(&mut self, row_group: usize, rows: &[u64],
 
 ```rust
 pub struct RowBatch {
-    pub rows: Range<u64>,                  // 文件内行号
+    pub rows: Range<usize>,                // 文件内行号（内存下标）
     pub vector: VectorColumn,              // values: Vec<f32>（扁平）、每行 offsets、validity
     pub scalars: BTreeMap<String, ScalarColumn>, // 类型化数组：Bool/I32/I64/F32/F64/Str
 }
-pub struct Selection(pub Vec<u32>);        // 由行掩码压缩而来
+pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 ```
 
-过滤求值产出每批的行掩码（bitset）；AND/OR/NOT 是位运算；掩码压缩成 `Selection`，
-驱动 kernel 收集选中行的向量切片。这是 DuckDB 掩码 → selection vector 流程的复刻，
-取的是能参与逻辑组合的最简表示。
+行号、元素偏移与 selection 一律用 `usize`：batch 受内存约束，扫描词汇就用内存下标
+类型；只有对象存储的偏移与字节大小保持 `u64`。Parquet 的 `i64` 元数据计数在扫描器
+边界一次性转换，负数表示元数据损坏。
+
+过滤求值产出每批的行掩码（bitset）；AND/OR/NOT 对 SQL TRUE/UNKNOWN 状态做位运算，
+最终掩码只保留 TRUE 行，再压缩成 `Selection`，驱动 kernel 收集选中行的向量切片。
+缺失值必须显式使用 `is_null` / `is_not_null` 谓词。
 
 ## 5. 规划
 
@@ -190,8 +194,8 @@ pub struct Selection(pub Vec<u32>);        // 由行掩码压缩而来
 
 - **schema 检查：**`filter` 的每个字段与 `columns` 的每项都必须命名快照 schema 中的
   字段；每个比较的 literal 必须能强转到该字段的 `DataType`（JSON 数值按类型 →
-  i64/f64；`null` literal 拒收 —— AST 没有 "is null" 语义）。向量列在 mount 观测时
-  已验证为 `list<float32>`。
+  i64/f64；`null` literal 拒收）。`is_null` / `is_not_null` 不带值，也支持 list 字段。
+  向量列在 mount 观测时已验证为 `list<float32>`。
 - **id 列**解析（§9）。
 - **文件剪枝：**边界求值器（§5.1）拿 filter 对每个文件的 `FileStatistics` 求值；
   certainly-false 的文件在泵启动前丢弃。
@@ -201,13 +205,14 @@ pub struct Selection(pub Vec<u32>);        // 由行掩码压缩而来
 
 ### 5.1 边界求值器（一个求值器，两种粒度）
 
-每个比较在文件/row-group 的值域上做三值逻辑 —— *certainly true / certainly false /
-unknown* —— 依据 min/max 边界（缺边界或词汇表外的值 → unknown）。组合用 Kleene 逻辑：
-`AND` 任一子项 certainly-false 即 certainly-false；`OR` 全部 certainly-false 才
-certainly-false；`NOT` 翻转 true/false。文件（或 row group）仅在 *certainly false*
-时剪枝，所以不可靠的边界永远不会丢行。Null 计数在整列皆 null 时精化 `eq`。这就是
-DuckDB 的 zone-map 逻辑用到 manifest 统计上，也正是 `FileStatistics` 用 JSON 类型的
-原因：同一个求值器经一个小 trait 即可跑在类型化的 footer min/max 上。
+每个谓词在文件/row-group 的值域上保守推导“可能为 TRUE / FALSE / UNKNOWN”，依据
+min/max 边界与 null 计数；`AND`/`OR` 组合这些可能性，`NOT` 交换 TRUE/FALSE 并保留
+UNKNOWN。缺失或词汇表外的统计保留全部可能性。只有不可能包含 TRUE 行的块才剪枝；
+公共结果仅为 `Prune` / `Scan`，不会把 SQL 真值交给调用方取反。Null 计数为
+`is_null` / `is_not_null` 提供精确剪枝；全 null 块不能满足普通比较，即使在 `NOT`
+下也一样，因为 SQL UNKNOWN 不会变成 TRUE。
+这就是 DuckDB 的 zone-map 逻辑用到 manifest 统计上，也正是 `FileStatistics` 用 JSON
+类型的原因：同一个求值器经一个小 trait 即可跑在类型化的 footer min/max 上。
 
 ## 6. 执行：morsel 泵
 

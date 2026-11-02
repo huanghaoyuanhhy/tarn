@@ -1,8 +1,8 @@
 //! The Iceberg snapshot reader: metadata document → manifest list → manifests
-//! → alive data files with statistics.
+//! → alive data files, position-delete files and statistics.
 
 use iceberg::spec::{DataContentType, Manifest, ManifestContentType, ManifestList, TableMetadata};
-use tarn_core::data::DataFileInfo;
+use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_storage::location::ObjectLocation;
 use tarn_storage::opendal::ObjectStore;
 
@@ -17,6 +17,9 @@ pub struct TableSnapshot {
     pub snapshot_id: Option<i64>,
     pub schema: tarn_core::schema::Schema,
     pub data_files: Vec<DataFileInfo>,
+    /// The snapshot's position-delete files; the scan plane reads them and
+    /// subtracts their rows from the affected data files.
+    pub position_deletes: Vec<DeleteFileInfo>,
 }
 
 impl TableSnapshot {
@@ -36,9 +39,13 @@ impl TableSnapshot {
 /// Reads the current snapshot of an Iceberg table through a `tarn-storage`
 /// object store.
 ///
-/// The reader is metadata-only: it never opens data files, and it does not
-/// apply delete files (equality or position deletes) yet, so tables with
-/// delete files may report rows that a full Iceberg reader would remove.
+/// The reader is metadata-only: it never opens data or delete files. It
+/// surfaces position-delete files on the snapshot for the scan plane to
+/// apply. Equality deletes and v3 deletion vectors are not implemented:
+/// snapshots carrying them fail with `Unsupported` instead of silently
+/// reporting rows that a full Iceberg reader would remove. Tombstoned delete
+/// manifests left behind by overwrites do not change visibility and are
+/// tolerated.
 #[derive(Clone)]
 pub struct IcebergReader {
     store: ObjectStore,
@@ -52,8 +59,8 @@ impl IcebergReader {
         Self { store, resolver }
     }
 
-    /// Read the table's current snapshot: normalized schema, data files and
-    /// their statistics.
+    /// Read the table's current snapshot: normalized schema, data files,
+    /// position-delete files and their statistics.
     ///
     /// # Errors
     /// `TableNotFound` when no metadata document exists under the table root,
@@ -69,16 +76,18 @@ impl IcebergReader {
                 snapshot_id: None,
                 schema,
                 data_files: Vec::new(),
+                position_deletes: Vec::new(),
             });
         };
 
-        let files = self
-            .collect_data_files(&metadata, snapshot.sequence_number())
+        let (data_files, position_deletes) = self
+            .collect_files(&metadata, snapshot.sequence_number())
             .await?;
         Ok(TableSnapshot {
             snapshot_id: Some(snapshot.snapshot_id()),
             schema,
-            data_files: files,
+            data_files,
+            position_deletes,
         })
     }
 
@@ -145,14 +154,15 @@ impl IcebergReader {
         })
     }
 
-    /// Walk the snapshot's manifest list and collect alive data-file entries.
-    async fn collect_data_files(
+    /// Walk the snapshot's manifest list and collect alive data-file and
+    /// position-delete-file entries.
+    async fn collect_files(
         &self,
         metadata: &TableMetadata,
         snapshot_sequence: i64,
-    ) -> Result<Vec<DataFileInfo>> {
+    ) -> Result<(Vec<DataFileInfo>, Vec<DeleteFileInfo>)> {
         let Some(snapshot) = metadata.current_snapshot() else {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         };
         let list_key = self
             .resolver
@@ -167,9 +177,17 @@ impl IcebergReader {
             .map_err(|err| ReaderError::from_iceberg(&err))?;
 
         let mut files = Vec::new();
+        let mut position_deletes = Vec::new();
         for manifest_file in list.entries() {
             if manifest_file.content != ManifestContentType::Data {
-                // Delete manifests are not applied yet (see reader docs).
+                let deletes = self
+                    .collect_deletes(
+                        &manifest_file.manifest_path,
+                        manifest_file.sequence_number,
+                        snapshot_sequence,
+                    )
+                    .await?;
+                position_deletes.extend(deletes);
                 continue;
             }
             let manifest_key = self
@@ -187,12 +205,14 @@ impl IcebergReader {
                 if !entry.is_alive() || entry.data_file().content_type() != DataContentType::Data {
                     continue;
                 }
-                // Entries with a sequence number beyond this snapshot's are
-                // not visible to it (only possible in rewritten manifests).
-                if entry
+                // A null entry sequence number is inherited from the
+                // manifest's own sequence number. Entries with a sequence
+                // number beyond this snapshot's are not visible to it (only
+                // possible in rewritten manifests).
+                let sequence = entry
                     .sequence_number()
-                    .is_some_and(|seq| seq > snapshot_sequence)
-                {
+                    .unwrap_or(manifest_file.sequence_number);
+                if sequence > snapshot_sequence {
                     continue;
                 }
                 let data_file = entry.data_file();
@@ -200,15 +220,86 @@ impl IcebergReader {
                     .resolver
                     .resolve_uri(data_file.file_path())
                     .map_err(|err| corrupt_reference("data file", err))?;
+                if data_file.content_offset().is_some() {
+                    return Err(ReaderError::Unsupported(format!(
+                        "data file `{}` carries a deletion vector, which Tarn does not apply yet",
+                        path.as_str()
+                    )));
+                }
                 files.push(DataFileInfo {
                     path: path.as_str().to_owned(),
+                    uri: data_file.file_path().to_owned(),
                     file_size_in_bytes: data_file.file_size_in_bytes(),
                     record_count: data_file.record_count(),
+                    sequence_number: sequence,
                     statistics: normalize_statistics(data_file, metadata.current_schema()),
                 });
             }
         }
-        Ok(files)
+        Ok((files, position_deletes))
+    }
+
+    /// Collect a delete manifest's applicable position-delete entries.
+    ///
+    /// Equality deletes are refused: applying them is an anti-join the scan
+    /// plane does not implement, so serving the snapshot would return rows
+    /// the table has deleted. Tombstoned manifests — left behind when
+    /// operations overwrite delete files — do not change visibility and are
+    /// tolerated. Entries with a sequence number beyond the snapshot's are
+    /// not visible to it, like data entries.
+    async fn collect_deletes(
+        &self,
+        manifest_path: &str,
+        manifest_sequence: i64,
+        snapshot_sequence: i64,
+    ) -> Result<Vec<DeleteFileInfo>> {
+        let manifest_key = self
+            .resolver
+            .resolve_uri(manifest_path)
+            .map_err(|err| corrupt_reference("manifest", err))?;
+        let stored = self
+            .store
+            .read(manifest_key.as_str())
+            .await?
+            .ok_or_else(|| ReaderError::ObjectNotFound(manifest_key.as_str().to_owned()))?;
+        let manifest =
+            Manifest::parse_avro(&stored.bytes).map_err(|err| ReaderError::from_iceberg(&err))?;
+        let mut deletes = Vec::new();
+        for entry in manifest.entries() {
+            if !entry.is_alive() {
+                continue;
+            }
+            let sequence = entry.sequence_number().unwrap_or(manifest_sequence);
+            if sequence > snapshot_sequence {
+                continue;
+            }
+            match entry.data_file().content_type() {
+                DataContentType::PositionDeletes => {
+                    let data_file = entry.data_file();
+                    let path = self
+                        .resolver
+                        .resolve_uri(data_file.file_path())
+                        .map_err(|err| corrupt_reference("delete file", err))?;
+                    deletes.push(DeleteFileInfo {
+                        path: path.as_str().to_owned(),
+                        file_size_in_bytes: data_file.file_size_in_bytes(),
+                        record_count: data_file.record_count(),
+                        sequence_number: sequence,
+                    });
+                }
+                DataContentType::EqualityDeletes => {
+                    return Err(ReaderError::Unsupported(format!(
+                        "table has equality delete files (manifest `{}`) that Tarn does not \
+                         apply yet: serving the snapshot would return rows the table has \
+                         deleted, so the table must be compacted to rewrite its data files \
+                         without deletes",
+                        manifest_key.as_str()
+                    )));
+                }
+                DataContentType::Data => {}
+            }
+        }
+        Ok(deletes)
     }
 }
 

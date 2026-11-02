@@ -629,7 +629,10 @@ async fn static_vault_seals_credentials_at_rest_and_unseals_on_read() {
     let name = SourceName::new("s3-prod").unwrap();
     let key = source_key(&name);
 
-    let put = repo.put(&name, s3_static_spec("bucket-a"), 100).await.unwrap();
+    let put = repo
+        .put(&name, s3_static_spec("bucket-a"), 100)
+        .await
+        .unwrap();
     let expected = put.entity.spec.clone();
 
     // The stored bytes carry no credential material, only the sealed blob.
@@ -648,7 +651,10 @@ async fn static_vault_seals_credentials_at_rest_and_unseals_on_read() {
     assert_eq!(repo.list().await.unwrap()[0].spec, expected);
 
     // Republishing the identical spec stays a no-op despite fresh ciphertext.
-    let noop = repo.put(&name, s3_static_spec("bucket-a"), 200).await.unwrap();
+    let noop = repo
+        .put(&name, s3_static_spec("bucket-a"), 200)
+        .await
+        .unwrap();
     assert!(!noop.created);
     assert_eq!(noop.entity.revision, put.entity.revision);
 }

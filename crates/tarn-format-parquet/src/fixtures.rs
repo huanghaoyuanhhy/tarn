@@ -6,12 +6,6 @@
 //! Enabled by the `test-fixtures` feature; never compiled into production
 //! builds.
 
-
-// Parquet metadata counts are i64 and file offsets u64; memory indexing is
-// usize. Values come from footers this crate just parsed and are bounded by
-// the object size, so the crossings cannot truncate in practice.
-#![allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-
 use bytes::Bytes;
 use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType};
 use parquet::data_type::ByteArray;
@@ -104,6 +98,8 @@ pub struct ParquetFixture {
     pub dictionary: bool,
     /// Page/offset index presence.
     pub statistics: Option<EnabledStatistics>,
+    /// Maximum byte length of footer min/max values.
+    pub statistics_truncate_length: Option<usize>,
 }
 
 impl ParquetFixture {
@@ -130,6 +126,9 @@ impl ParquetFixture {
         }
         if let Some(statistics) = self.statistics {
             properties = properties.set_statistics_enabled(statistics);
+        }
+        if let Some(length) = self.statistics_truncate_length {
+            properties = properties.set_statistics_truncate_length(Some(length));
         }
         let properties = std::sync::Arc::new(properties.build());
 
@@ -180,10 +179,11 @@ fn write_row_group(
         cell.close()?;
     }
     if let Some(vector) = &fixture.vector
-        && let Some(mut cell) = row_group.next_column()? {
-            write_vector(&mut cell, vector, range.clone())?;
-            cell.close()?;
-        }
+        && let Some(mut cell) = row_group.next_column()?
+    {
+        write_vector(&mut cell, vector, range.clone())?;
+        cell.close()?;
+    }
     row_group.close()?;
     Ok(())
 }
@@ -336,7 +336,7 @@ pub fn read_fixture(bytes: &[u8]) -> FixtureRows {
         for index in 0..metadata.num_columns() {
             let column = metadata.column(index);
             let parts = column.column_descr().path().parts();
-            let count = column.num_values().max(0) as usize;
+            let count = usize::try_from(column.num_values()).expect("fixture value count");
             if parts.len() == 3 {
                 // The 3-level list: value entries sit at max_def, any lower
                 // entry (null list, empty marker, null element) invalidates.
@@ -361,6 +361,7 @@ pub fn read_fixture(bytes: &[u8]) -> FixtureRows {
             }
             let name = parts[0].clone();
             let max_def = column.column_descr().max_def_level();
+            let row_count = usize::try_from(metadata.num_rows()).expect("fixture row count");
             let mut defs = (max_def > 0).then(Vec::new);
             macro_rules! drain_scalar {
                 ($t:ty, $to_json:expr) => {{
@@ -372,9 +373,9 @@ pub fn read_fixture(bytes: &[u8]) -> FixtureRows {
                         .read_records(count, defs.as_mut(), None, &mut values)
                         .expect("scalar column drains");
                     let defs = defs.clone().unwrap_or_default();
-                    let mut column_rows = Vec::with_capacity(metadata.num_rows() as usize);
+                    let mut column_rows = Vec::with_capacity(row_count);
                     let mut cursor = 0usize;
-                    for row in 0..metadata.num_rows() as usize {
+                    for row in 0..row_count {
                         let present =
                             max_def == 0 || defs.get(row).is_some_and(|def| *def == max_def);
                         if present {
@@ -403,7 +404,9 @@ pub fn read_fixture(bytes: &[u8]) -> FixtureRows {
                     |v: f32| serde_json::json!(f64::from(v))
                 ),
                 PhysicalType::DOUBLE => {
-                    drain_scalar!(parquet::data_type::DoubleType, |v: f64| serde_json::json!(v))
+                    drain_scalar!(parquet::data_type::DoubleType, |v: f64| serde_json::json!(
+                        v
+                    ))
                 }
                 PhysicalType::BYTE_ARRAY => drain_scalar!(
                     parquet::data_type::ByteArrayType,

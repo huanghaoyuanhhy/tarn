@@ -43,7 +43,11 @@ impl MountSpec {
         if self.vector_schema.column.trim().is_empty() {
             return Err(InvalidMountSpec::VectorColumn);
         }
-        if self.id_column.as_ref().is_some_and(|column| column.trim().is_empty()) {
+        if self
+            .id_column
+            .as_ref()
+            .is_some_and(|column| column.trim().is_empty())
+        {
             return Err(InvalidMountSpec::IdColumn);
         }
         self.cache_policy

@@ -314,7 +314,11 @@ where
                     );
                     match self
                         .store
-                        .compare_and_swap(key, &stored.token, &encode_record::<K>(&self.vault, key, &record)?)
+                        .compare_and_swap(
+                            key,
+                            &stored.token,
+                            &encode_record::<K>(&self.vault, key, &record)?,
+                        )
                         .await
                     {
                         Ok(()) => return Ok(RecordOutcome { record, created }),
@@ -358,7 +362,11 @@ where
             );
             match self
                 .store
-                .compare_and_swap(key, &stored.token, &encode_record::<K>(&self.vault, key, &tombstone)?)
+                .compare_and_swap(
+                    key,
+                    &stored.token,
+                    &encode_record::<K>(&self.vault, key, &tombstone)?,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),

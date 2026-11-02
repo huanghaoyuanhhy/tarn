@@ -54,7 +54,11 @@ fn default_bind() -> String {
 /// `provider = "<kind>"` plus a `[vault.provider_config]` table where the
 /// provider needs one.
 #[derive(Debug, Default, Deserialize)]
-#[serde(tag = "provider", content = "provider_config", rename_all = "snake_case")]
+#[serde(
+    tag = "provider",
+    content = "provider_config",
+    rename_all = "snake_case"
+)]
 pub enum VaultConfig {
     /// Store Source credentials as plain JSON in the catalog records. The
     /// development default; records written this way stay readable when a

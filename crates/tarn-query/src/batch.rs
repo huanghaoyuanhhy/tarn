@@ -4,11 +4,10 @@
 //! arrays. Filter evaluation composes a row mask (a `u64` bitset, the analog
 //! of `DuckDB`'s selection vectors) and compacts it to a [`Selection`] that
 //! drives gathering rows' vector slices for the distance kernel.
-
-// Row indices cross the u64 (batch vocabulary) / usize (memory indexing)
-// boundary throughout; batches are memory-bounded, so truncation on 32-bit
-// targets cannot occur for the sizes this pipeline accepts.
-#![allow(clippy::cast_possible_truncation)]
+//!
+//! Batches are memory-bounded, so every row index and element offset in this
+//! vocabulary is a `usize`; only storage- and protocol-level row counts are
+//! wider, and they are converted where a batch is built.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -17,7 +16,7 @@ use std::ops::Range;
 #[derive(Debug, Default)]
 pub struct RowBatch {
     /// File-local row ids covered by the batch.
-    pub rows: Range<u64>,
+    pub rows: Range<usize>,
     /// The vector column; empty (zero rows) when the scan asked for scalars
     /// only. Rows with an invalid vector are excluded from scoring.
     pub vector: VectorColumn,
@@ -30,7 +29,7 @@ pub struct RowBatch {
 /// row — `false` for null or unusable vectors, which never reach the kernel.
 #[derive(Debug, Default)]
 pub struct VectorColumn {
-    pub offsets: Vec<u64>,
+    pub offsets: Vec<usize>,
     pub values: Vec<f32>,
     pub validity: Vec<bool>,
 }
@@ -42,10 +41,7 @@ impl VectorColumn {
         self.validity
             .iter()
             .position(|valid| *valid)
-            .map(|row| {
-                let (start, end) = (self.offsets[row], self.offsets[row + 1]);
-                usize::try_from(end - start).unwrap_or(0)
-            })
+            .map(|row| self.offsets[row + 1] - self.offsets[row])
     }
 
     /// The vector slice for a row; empty when the row is out of range.
@@ -57,7 +53,6 @@ impl VectorColumn {
         let Some(&end) = self.offsets.get(row + 1) else {
             return &[];
         };
-        let (start, end) = (start as usize, end as usize);
         self.values.get(start..end).unwrap_or(&[])
     }
 
@@ -147,14 +142,14 @@ pub struct ScanColumns {
 /// column's value vector is aligned with it; null cells are `Value::Null`.
 #[derive(Debug, Default)]
 pub struct ProjectionBatch {
-    pub rows: Vec<u64>,
+    pub rows: Vec<usize>,
     pub columns: BTreeMap<String, Vec<serde_json::Value>>,
 }
 
 impl ProjectionBatch {
     /// The value of one row's column; `None` when the row was not fetched.
     #[must_use]
-    pub fn lookup(&self, row: u64, column: &str) -> Option<serde_json::Value> {
+    pub fn lookup(&self, row: usize, column: &str) -> Option<serde_json::Value> {
         let index = self.rows.binary_search(&row).ok()?;
         self.columns.get(column)?.get(index).cloned()
     }
@@ -162,10 +157,9 @@ impl ProjectionBatch {
 
 /// A compacted row mask: the batch-local row indices that survived the filter.
 #[derive(Debug, Default)]
-pub struct Selection(pub Vec<u32>);
+pub struct Selection(pub Vec<usize>);
 
-/// A per-batch row mask as a `u64` bitset. Comparisons over null values are
-/// false (SQL WHERE semantics), so the mask is two-valued.
+/// A per-batch row mask as a `u64` bitset.
 #[derive(Debug)]
 pub struct RowMask {
     words: Vec<u64>,
@@ -200,13 +194,26 @@ impl RowMask {
         }
     }
 
+    /// Clears one row's bit — a position-deleted row, for instance.
+    pub fn clear_row(&mut self, row: usize) {
+        if let Some(word) = self.words.get_mut(row / 64) {
+            *word &= !(1 << (row % 64));
+        }
+    }
+
+    /// A mask of `rows` rows, all set.
+    #[must_use]
+    pub fn full(rows: usize) -> Self {
+        Self::unset(rows).not()
+    }
+
     /// Whether any row survived.
     #[must_use]
     pub fn any(&self) -> bool {
         self.words.iter().any(|word| *word != 0)
     }
 
-    /// Kleene conjunction against another mask of the same width.
+    /// Conjunction against another mask of the same width.
     #[must_use]
     pub fn and(&self, other: &RowMask) -> RowMask {
         Self {
@@ -220,7 +227,7 @@ impl RowMask {
         }
     }
 
-    /// Kleene disjunction against another mask of the same width.
+    /// Disjunction against another mask of the same width.
     #[must_use]
     pub fn or(&self, other: &RowMask) -> RowMask {
         Self {
@@ -248,14 +255,13 @@ impl RowMask {
                 *last &= (1 << used) - 1;
             }
         }
-        Self { words, rows: self.rows }
+        Self {
+            words,
+            rows: self.rows,
+        }
     }
 
     /// The surviving row indices, ascending.
-    ///
-    /// # Panics
-    /// Never for the batch sizes this pipeline produces: the `u32::try_from`
-    /// inside bounds the row indices a `RowBatch` can hold.
     #[must_use]
     pub fn selection(&self) -> Selection {
         let mut rows = Vec::new();
@@ -267,8 +273,7 @@ impl RowMask {
             let mut word = *word;
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
-                // Batch sizes stay far below u32::MAX.
-                rows.push(u32::try_from(base + bit).expect("row index fits u32"));
+                rows.push(base + bit);
                 word &= word - 1;
             }
         }
@@ -314,7 +319,7 @@ mod tests {
     fn empty_masks_have_no_selection() {
         let mask = RowMask::unset(10);
         assert!(!mask.any());
-        assert_eq!(mask.selection().0, [] as [u32; 0]);
+        assert_eq!(mask.selection().0, [] as [usize; 0]);
     }
 
     #[test]

@@ -227,7 +227,7 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
   }'
 ```
 
-过滤条件使用 JSON AST，支持 `and`、`or`、`not` 逻辑分支，以及 `eq`、`neq`、`gt`、`gte`、`lt`、`lte`、`in` 比较操作。
+过滤条件使用 JSON AST，支持 `and`、`or`、`not` 逻辑分支，以及 `eq`、`neq`、`gt`、`gte`、`lt`、`lte`、`in` 比较操作。`is_null` 和 `is_not_null` 不带 `value` 字段，用于判断缺失值。普通比较遵循 SQL 三值逻辑：null 比较得到 `UNKNOWN`，经 `not` 后仍是 `UNKNOWN`，不会通过过滤；如需选中 null 行，必须显式使用 `is_null`。
 
 ## 项目结构
 

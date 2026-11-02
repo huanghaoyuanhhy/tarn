@@ -25,7 +25,35 @@ pub struct FileStatistics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataFileInfo {
     pub path: String,
+    /// The file's URI as written in table metadata. Delete files reference
+    /// data files by this exact string, so matching never re-resolves URIs.
+    pub uri: String,
     pub file_size_in_bytes: u64,
     pub record_count: u64,
+    /// The snapshot sequence number the file belongs to; delete files with a
+    /// higher sequence number apply to it (Iceberg v2). `0` when the format
+    /// carries no sequence numbers.
+    pub sequence_number: i64,
     pub statistics: FileStatistics,
+}
+
+/// One position-delete file of a snapshot: Parquet rows of (`file_path`,
+/// `pos`) naming the data-file URIs and row positions the snapshot no longer
+/// serves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeleteFileInfo {
+    pub path: String,
+    pub file_size_in_bytes: u64,
+    pub record_count: u64,
+    /// The snapshot sequence number the delete file belongs to; it applies
+    /// only to data files with a lower sequence number (Iceberg v2).
+    pub sequence_number: i64,
+}
+
+/// One row removed by a position-delete file: the target data file's
+/// metadata URI and the deleted row's file-local position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PositionDelete {
+    pub target_uri: String,
+    pub pos: usize,
 }

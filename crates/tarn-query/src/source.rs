@@ -3,7 +3,7 @@
 //! because this crate depends on `tarn-core` only — execution never re-resolves
 //! and never sees credentials either way.
 
-use tarn_core::data::DataFileInfo;
+use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::MountSpec;
 use tarn_core::schema::Schema;
 
@@ -18,4 +18,7 @@ pub struct ScanSource {
     pub schema: Schema,
     /// This snapshot's alive data files with their statistics.
     pub files: Vec<DataFileInfo>,
+    /// This snapshot's position-delete files: execution reads each one once
+    /// and subtracts its rows from the affected data files' scans.
+    pub position_deletes: Vec<DeleteFileInfo>,
 }

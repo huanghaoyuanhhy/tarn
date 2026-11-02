@@ -9,16 +9,16 @@
 //! pump fetches it once per row group after the filter pass and runs the
 //! kernel over the surviving rows in morsel-sized slices; page-index
 //! sub-ranges are the measured follow-up (search design §13.7).
-
-// Row ids and file indices cross the u64/usize/u32 locator boundaries; the
-// locator vocabulary is u32 file idx + u64 row, and files per query are few.
-#![allow(clippy::cast_possible_truncation)]
+//!
+//! Row ids, row-group indices and morsel indices are memory indices (`usize`)
+//! across this module and the batch vocabulary; only object-store offsets and
+//! byte sizes are `u64`.
 
 use std::future::Future;
 use std::ops::Range;
 use std::sync::Arc;
 
-use tarn_core::data::{DataFileInfo, FileStatistics};
+use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
 use tarn_core::mount::DistanceMetric;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -26,7 +26,7 @@ use crate::batch::{ProjectionBatch, RowBatch, RowMask, ScanColumns, Selection, V
 use crate::distance;
 use crate::error::{ScanError, SearchError};
 use crate::filter::CompiledFilter;
-use crate::prune::{self, TriBool};
+use crate::prune::{self, PruneDecision};
 use crate::topk::{Candidate, TopK};
 
 /// MVP execution limits (search design §15.4: internal constants, knobs are a
@@ -63,15 +63,14 @@ pub struct ByteLimiter {
 impl ByteLimiter {
     #[must_use]
     pub fn new(capacity: usize) -> Self {
+        // The semaphore refuses more than `MAX_PERMITS`; a larger byte budget
+        // would be unusable anyway (a single acquisition takes at most
+        // `u32::MAX` permits).
+        let capacity = capacity.min(Semaphore::MAX_PERMITS);
         Self {
             inner: Arc::new(Semaphore::new(capacity)),
             capacity,
         }
-    }
-
-    #[must_use]
-    pub fn capacity(&self) -> usize {
-        self.capacity
     }
 
     /// Acquire permits for `bytes`, capped at the capacity so a single chunk
@@ -80,7 +79,8 @@ impl ByteLimiter {
     /// # Errors
     /// Only when the limiter is closed, which never happens.
     pub async fn acquire(&self, bytes: u64) -> Result<OwnedSemaphorePermit, ScanError> {
-        let permits = bytes.clamp(1, self.capacity as u64) as u32;
+        let capacity = u32::try_from(self.capacity).unwrap_or(u32::MAX);
+        let permits = u32::try_from(bytes).unwrap_or(u32::MAX).clamp(1, capacity);
         self.inner
             .clone()
             .acquire_many_owned(permits)
@@ -101,7 +101,7 @@ pub struct FileLayout {
 
 #[derive(Debug, Default)]
 pub struct RowGroupLayout {
-    pub num_rows: u64,
+    pub num_rows: usize,
     pub statistics: FileStatistics,
 }
 
@@ -114,14 +114,14 @@ pub trait FileScanner {
     fn scan_batch(
         &mut self,
         row_group: usize,
-        rows: Range<u64>,
+        rows: Range<usize>,
         columns: &ScanColumns,
     ) -> impl Future<Output = Result<RowBatch, ScanError>> + Send;
 
     fn fetch_rows(
         &mut self,
         row_group: usize,
-        rows: &[u64],
+        rows: &[usize],
         columns: &[String],
     ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send;
 }
@@ -135,6 +135,18 @@ pub trait FileScannerFactory {
     /// # Errors
     /// Scanner construction failures are scan failures.
     fn open(&self, file: &DataFileInfo) -> Result<Self::Scanner, ScanError>;
+
+    /// Reads one position-delete file's entries: (`file_path`, `pos`) rows
+    /// naming, by data-file URI and file-local position, the rows the
+    /// snapshot no longer serves. The adapter decodes the delete file like
+    /// any other Parquet object, byte limiter included.
+    ///
+    /// # Errors
+    /// Scan failures: storage faults, corrupt or malformed delete files.
+    fn read_position_deletes(
+        &self,
+        file: &DeleteFileInfo,
+    ) -> impl Future<Output = Result<Vec<PositionDelete>, ScanError>> + Send;
 }
 
 /// The query data kernels need, precomputed once per request.
@@ -152,8 +164,8 @@ pub struct Counters {
     pub files_scanned: usize,
     pub row_groups_total: usize,
     pub row_groups_scanned: usize,
-    pub rows_scanned: u64,
-    pub rows_selected: u64,
+    pub rows_scanned: usize,
+    pub rows_selected: usize,
 }
 
 impl Counters {
@@ -170,12 +182,15 @@ impl Counters {
 /// The per-file task input, owned by one spawned future.
 pub struct FileTask<S: FileScanner> {
     pub file: DataFileInfo,
-    pub file_idx: u32,
+    pub file_idx: usize,
     pub scanner: S,
     pub filter: Option<Arc<CompiledFilter>>,
     pub filter_columns: Vec<String>,
     pub query: Arc<QueryCore>,
     pub limits: SearchLimits,
+    /// This file's position-deleted rows, ascending and deduped, as absolute
+    /// file-local row ids. Empty when no delete file targets the file.
+    pub deleted_rows: Vec<usize>,
 }
 
 /// Run one file's scan: footer → row-group pruning → per row group: filter
@@ -195,15 +210,28 @@ pub async fn scan_file<S: FileScanner>(
     counters.row_groups_total += layout.row_groups.len();
 
     let mut top = TopK::new(task.query.top_k);
+    // Position-deleted rows are ascending and deduped; the cursor slides with
+    // the row groups so each group only clears its own slice of the list.
+    let mut deleted_cursor = 0usize;
     // Row groups tile the file in order; row ids are file-local, so each
     // group's range starts at the sum of its predecessors' row counts.
-    let mut rows_start = 0u64;
+    let mut rows_start = 0usize;
     for (rg_idx, row_group) in layout.row_groups.iter().enumerate() {
-        let rows = rows_start..rows_start + row_group.num_rows;
-        rows_start = rows.end;
+        let rows_end =
+            rows_start
+                .checked_add(row_group.num_rows)
+                .ok_or_else(|| ScanError::Corrupt {
+                    key: key.clone(),
+                    detail: format!("row group {rg_idx} overflows the file's row count"),
+                })?;
+        let rows = rows_start..rows_end;
+        rows_start = rows_end;
         if let Some(filter) = &task.filter
-            && prune::evaluate_bounds(filter, &row_group.statistics, row_group.num_rows)
-                == TriBool::False
+            && prune::evaluate_bounds(
+                filter,
+                &row_group.statistics,
+                u64::try_from(row_group.num_rows).unwrap_or(u64::MAX),
+            ) == PruneDecision::Prune
         {
             continue;
         }
@@ -211,7 +239,7 @@ pub async fn scan_file<S: FileScanner>(
 
         // Filter pass: scalar columns first; the vector column is fetched
         // only when some row survives (search design §6, "filter-then-fetch").
-        let mask = if let Some(filter) = &task.filter {
+        let mut mask = if let Some(filter) = &task.filter {
             let batch = task
                 .scanner
                 .scan_batch(
@@ -226,17 +254,20 @@ pub async fn scan_file<S: FileScanner>(
                 .map_err(SearchError::from)?;
             crate::filter::evaluate(filter, &batch)
         } else {
-            let mut mask = RowMask::unset(row_group.num_rows as usize);
-            for row in 0..row_group.num_rows as usize {
+            let mut mask = RowMask::unset(row_group.num_rows);
+            for row in 0..row_group.num_rows {
                 mask.set(row);
             }
             mask
         };
+        // Position-deleted rows drop out of the mask before the selection
+        // compacts, so they never reach the kernels or the Top-K.
+        clear_deleted_rows(&mut mask, &task.deleted_rows, &mut deleted_cursor, &rows);
         if !mask.any() {
             continue;
         }
         let selection = mask.selection();
-        counters.rows_selected += selection.0.len() as u64;
+        counters.rows_selected += selection.0.len();
 
         // Vector pass, then one metric kernel over the surviving rows in
         // morsel-sized slices. The metric is dispatched once per row group;
@@ -255,7 +286,7 @@ pub async fn scan_file<S: FileScanner>(
             .await
             .map_err(SearchError::from)?;
         check_dimension(&batch.vector, &task.query, &key)?;
-        counters.rows_scanned += batch.vector.row_count() as u64;
+        counters.rows_scanned += batch.vector.row_count();
 
         let scan = RowScan {
             selection: &selection,
@@ -263,7 +294,7 @@ pub async fn scan_file<S: FileScanner>(
             expected_dimension: task.query.vector.len(),
             rows_start: rows.start,
             file_idx: task.file_idx,
-            row_group: u32::try_from(rg_idx).unwrap_or(u32::MAX),
+            row_group: rg_idx,
             morsel_rows: task.limits.morsel_rows,
             key: &key,
         };
@@ -272,7 +303,7 @@ pub async fn scan_file<S: FileScanner>(
         match task.query.metric {
             DistanceMetric::Ip => {
                 scan_rows(&scan, &mut top, |vector| {
-                    distance::guard(distance::dot_product(query, vector))
+                    distance::dot_product(query, vector)
                 })?;
             }
             DistanceMetric::Cosine => {
@@ -282,7 +313,7 @@ pub async fn scan_file<S: FileScanner>(
             }
             DistanceMetric::L2 => {
                 scan_rows(&scan, &mut top, |vector| {
-                    distance::guard(-distance::l2_squared(query, vector))
+                    -distance::l2_squared(query, vector)
                 })?;
             }
         }
@@ -290,21 +321,42 @@ pub async fn scan_file<S: FileScanner>(
     Ok(top)
 }
 
+/// Clear one row group's position-deleted rows from the mask. `cursor` walks
+/// the ascending delete list across row groups, so each group only visits its
+/// own slice.
+fn clear_deleted_rows(
+    mask: &mut RowMask,
+    deleted: &[usize],
+    cursor: &mut usize,
+    rows: &Range<usize>,
+) {
+    while *cursor < deleted.len() && deleted[*cursor] < rows.start {
+        *cursor += 1;
+    }
+    for &row in &deleted[*cursor..] {
+        if row >= rows.end {
+            break;
+        }
+        mask.clear_row(row - rows.start);
+    }
+}
+
 /// The per-row inputs of the scoring phase, shared by every metric kernel.
 struct RowScan<'a> {
     selection: &'a Selection,
     vector: &'a VectorColumn,
     expected_dimension: usize,
-    rows_start: u64,
-    file_idx: u32,
-    row_group: u32,
+    rows_start: usize,
+    file_idx: usize,
+    row_group: usize,
     morsel_rows: usize,
     key: &'a str,
 }
 
 /// Score the selected rows with one metric kernel and offer each usable row
 /// to the local Top-K. `score` is a plain closure so the caller's `match`
-/// monomorphizes this loop per metric.
+/// monomorphizes this loop per metric. The NaN guard lives here, once for
+/// every metric; the kernels return raw `f32`.
 ///
 /// # Errors
 /// A row whose vector is not `expected_dimension` long means the file itself
@@ -312,11 +364,10 @@ struct RowScan<'a> {
 /// so anything else here is a corrupt-data failure rather than a bad query.
 fn scan_rows<F>(scan: &RowScan<'_>, top: &mut TopK, score: F) -> Result<(), SearchError>
 where
-    F: Fn(&[f32]) -> Option<f32>,
+    F: Fn(&[f32]) -> f32,
 {
     for morsel in scan.selection.0.chunks(scan.morsel_rows) {
         for &row in morsel {
-            let row = row as usize;
             if !scan.vector.validity.get(row).copied().unwrap_or(false) {
                 continue;
             }
@@ -326,19 +377,19 @@ where
                     "data file `{}` carries a {}-dimensional vector at row {} of row group {}; the query has {} dimensions",
                     scan.key,
                     vector.len(),
-                    scan.rows_start + row as u64,
+                    scan.rows_start + row,
                     scan.row_group,
                     scan.expected_dimension
                 )));
             }
-            let Some(score) = score(vector) else {
+            let Some(score) = distance::guard(score(vector)) else {
                 continue;
             };
             top.offer(Candidate {
                 score,
                 file_idx: scan.file_idx,
                 row_group: scan.row_group,
-                row: scan.rows_start + row as u64,
+                row: scan.rows_start + row,
             });
         }
     }

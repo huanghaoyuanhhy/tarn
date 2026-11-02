@@ -301,7 +301,14 @@ Filter AST structure:
 - Comparison predicates:
   - `op`: `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, or `in`.
   - `field`: string identifying the target field.
-  - `value`: scalar, or an array when using `in`.
+  - `value`: scalar, or an array when using `in`. Null literals are rejected.
+- Null predicates:
+  - `op`: `is_null` or `is_not_null`.
+  - `field`: string identifying the target field; no `value` field is accepted.
+
+Ordinary comparisons follow SQL three-valued logic: a comparison with null is
+`UNKNOWN`, remains `UNKNOWN` under `not`, and does not pass the filter. Use
+`is_null` or `is_not_null` to select rows by missing values explicitly.
 
 Response (`200 OK`):
 
