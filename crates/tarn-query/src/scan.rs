@@ -107,7 +107,11 @@ pub struct RowGroupLayout {
 
 /// The data-reader seam (search design §4.3): one file, opened through the
 /// resolved view's object store. `metadata` runs once; `scan_batch` and
-/// `fetch_rows` decode column chunks as byte ranges into the batch vocabulary.
+/// `fetch_rows` decode column chunks as byte ranges into the batch
+/// vocabulary, resolving each requested field against the file by its stable
+/// id (the read contract: files written under older schemas — renamed
+/// columns, same-named re-adds — answer by identity, and a field a file
+/// predates is served as nulls when it is nullable).
 pub trait FileScanner {
     fn metadata(&mut self) -> impl Future<Output = Result<FileLayout, ScanError>> + Send;
 
@@ -122,7 +126,7 @@ pub trait FileScanner {
         &mut self,
         row_group: usize,
         rows: &[usize],
-        columns: &[String],
+        fields: &[tarn_core::schema::Field],
     ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send;
 }
 
@@ -185,7 +189,8 @@ pub struct FileTask<S: FileScanner> {
     pub file_idx: usize,
     pub scanner: S,
     pub filter: Option<Arc<CompiledFilter>>,
-    pub filter_columns: Vec<String>,
+    /// The filter's scalar fields, keyed by stable id when fetched.
+    pub filter_fields: Vec<tarn_core::schema::Field>,
     pub query: Arc<QueryCore>,
     pub limits: SearchLimits,
     /// This file's position-deleted rows, ascending and deduped, as absolute
@@ -247,7 +252,7 @@ pub async fn scan_file<S: FileScanner>(
                     rows.clone(),
                     &ScanColumns {
                         vector: false,
-                        scalars: task.filter_columns.clone(),
+                        scalars: task.filter_fields.clone(),
                     },
                 )
                 .await

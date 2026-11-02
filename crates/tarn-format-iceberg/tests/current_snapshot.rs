@@ -45,16 +45,19 @@ async fn reads_current_snapshot_with_schema_and_statistics() {
         snapshot.schema.fields,
         [
             tarn_core::schema::Field {
+                id: tarn_core::schema::FieldId(1),
                 name: "id".into(),
                 data_type: DataType::Int64,
                 nullable: false,
             },
             tarn_core::schema::Field {
+                id: tarn_core::schema::FieldId(2),
                 name: "label".into(),
                 data_type: DataType::String,
                 nullable: true,
             },
             tarn_core::schema::Field {
+                id: tarn_core::schema::FieldId(3),
                 name: "embedding".into(),
                 data_type: DataType::List {
                     element: Box::new(DataType::Float32),
@@ -69,15 +72,24 @@ async fn reads_current_snapshot_with_schema_and_statistics() {
     assert_eq!(file.file_size_in_bytes, 1024);
     assert_eq!(file.record_count, 3);
     assert_eq!(
-        file.statistics.lower_bounds.get("id"),
+        file.statistics
+            .lower_bounds
+            .get(&tarn_core::schema::FieldId(1)),
         Some(&serde_json::json!(5)),
         "id lower bound normalizes to a JSON number"
     );
     assert_eq!(
-        file.statistics.upper_bounds.get("label"),
+        file.statistics
+            .upper_bounds
+            .get(&tarn_core::schema::FieldId(2)),
         Some(&serde_json::json!("zebra"))
     );
-    assert_eq!(file.statistics.null_counts.get("label"), Some(&1));
+    assert_eq!(
+        file.statistics
+            .null_counts
+            .get(&tarn_core::schema::FieldId(2)),
+        Some(&1)
+    );
 }
 
 #[tokio::test]

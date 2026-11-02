@@ -167,19 +167,35 @@ context. Contract:
 /// byte ranges (offset/len) and typed min/max for row-group pruning.
 pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
 
-/// Scan pass: one row-group slice as a RowBatch — the vector column
-/// plus the filter columns named by the plan. Dictionary encoding is
+/// Scan pass: one row-group slice as a RowBatch — the vector field
+/// plus the filter fields the plan resolved. Dictionary encoding is
 /// resolved into plain values; nullability is explicit.
 pub fn scan_batch(&mut self, row_group: usize, rows: Range<usize>,
                   columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
 
-/// Projection pass: k surviving rows' values for the id and payload columns.
+/// Projection pass: k surviving rows' values for the id and payload fields.
 pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
-                  columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
+                  fields: &[Field]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
 ```
 
 (the exact async-trait shape — AFIT over a generic executor — is settled at
 implementation; the seam stays static-dispatch.)
+
+**Projection by field id.** The read contract's column identity is the
+field's stable id, carried on the domain `Field` (`tarn-core`): the plan
+resolves the query's names against the snapshot schema, and every request the
+scanner sees — filter fields, vector field, projection — travels with its id,
+current name, type and nullability. This is the Iceberg projection rule: ids
+are assigned when a field is added and never reused, so files resolve columns
+by the ids embedded in their footers. Renames keep identity in files written
+under old names; a field deleted and re-added under the same name gets a
+fresh id that old files cannot answer — they serve all-null rows for it when
+the field is nullable (and fail the scan for required fields, since
+added-required columns with defaults are unsupported). Manifest and footer
+statistics stay keyed by field id end to end. Files whose schema carries no
+embedded ids are refused rather than name-matched. The one exception is
+position-delete files: their two-column schema is pinned by name in the
+Iceberg spec and carries no evolution.
 
 Implementation notes that matter:
 
@@ -206,7 +222,7 @@ Implementation notes that matter:
 pub struct RowBatch {
     pub rows: Range<usize>,                // file-local row ids (memory indices)
     pub vector: VectorColumn,              // values: Vec<f32> (flat), offsets per row, validity
-    pub scalars: BTreeMap<String, ScalarColumn>, // typed arrays: Bool/I32/I64/F32/F64/Str
+    pub scalars: BTreeMap<FieldId, ScalarColumn>, // typed arrays: Bool/I32/I64/F32/F64/Str
 }
 pub struct Selection(pub Vec<usize>);      // compacted from a row mask
 ```
@@ -232,7 +248,9 @@ every failure here is request-level (400):
   the field's `DataType` (JSON number → i64/f64 per type; `null` literals are
   rejected). `is_null` / `is_not_null` take no value and also work on list
   fields. The vector column was
-  already validated as `list<float32>` at mount observation.
+  already validated as `list<float32>` at mount observation. Resolved fields
+  travel through the plan by stable field id (§4.3) — the schema's names are
+  for the API, the ids are for the files.
 - **Id column** resolution (§9).
 - **File pruning:** the bounds evaluator (§5.1) runs the filter against each
   file's `FileStatistics`; certainly-false files are dropped before the pump.

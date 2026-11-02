@@ -283,11 +283,21 @@ impl SearchService {
     ) -> Result<EngineResponse, SearchServiceError> {
         let mount = self.mounts.resolve_search(path).await?;
         let limits = SearchLimits::default();
-        let factory = ParquetScannerFactory::new(
-            mount.store.clone(),
-            self.limiter.clone(),
-            mount.spec.vector_schema.column.clone(),
-        );
+        // The scanner resolves every column by stable field id; the vector
+        // field rides in with its full identity. Resolution already validated
+        // the declared column against this schema.
+        let vector_field = mount
+            .schema
+            .field_by_name(&mount.spec.vector_schema.column)
+            .ok_or_else(|| {
+                MountError::InvalidMount(format!(
+                    "vector column `{}` is not in the table schema",
+                    mount.spec.vector_schema.column
+                ))
+            })?
+            .clone();
+        let factory =
+            ParquetScannerFactory::new(mount.store.clone(), self.limiter.clone(), vector_field);
         let executor = SearchExecutor::with_limits(factory, limits);
         let response = executor.search(&mount.scan_source(), query).await?;
         Ok(response)
@@ -297,11 +307,7 @@ impl SearchService {
 /// The declared vector column must be a `list<float>` field of the table
 /// schema, or the mount cannot serve searches.
 fn validate_vector_column(spec: &MountSpec, snapshot: &TableSnapshot) -> Result<(), MountError> {
-    let field = snapshot
-        .schema
-        .fields
-        .iter()
-        .find(|field| field.name == spec.vector_schema.column);
+    let field = snapshot.schema.field_by_name(&spec.vector_schema.column);
     let is_float_list = field.map(|field| &field.data_type).is_some_and(|data_type| {
         matches!(data_type, DataType::List { element } if **element == DataType::Float32)
     });

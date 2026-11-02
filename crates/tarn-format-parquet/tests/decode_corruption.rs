@@ -47,6 +47,7 @@ fn raw_vector_with_repetition(
     let field = Type::group_type_builder("embedding")
         .with_repetition(Repetition::OPTIONAL)
         .with_logical_type(Some(LogicalType::List))
+        .with_id(Some(3))
         .with_fields(vec![Arc::new(list)])
         .build()
         .unwrap();
@@ -64,6 +65,14 @@ fn raw_vector_with_repetition(
 }
 
 fn raw_scalar(defs: Vec<i16>, values: &[i64]) -> RawColumn {
+    raw_scalar_typed(defs, values, Some(1))
+}
+
+fn raw_scalar_without_id(defs: Vec<i16>, values: &[i64]) -> RawColumn {
+    raw_scalar_typed(defs, values, None)
+}
+
+fn raw_scalar_typed(defs: Vec<i16>, values: &[i64], id: Option<i32>) -> RawColumn {
     RawColumn {
         field: Type::primitive_type_builder("id", PhysicalType::INT64)
             .with_repetition(if defs.is_empty() {
@@ -71,6 +80,7 @@ fn raw_scalar(defs: Vec<i16>, values: &[i64]) -> RawColumn {
             } else {
                 Repetition::OPTIONAL
             })
+            .with_id(id)
             .build()
             .unwrap(),
         defs,
@@ -203,8 +213,18 @@ async fn scan_raw(
     let bytes = write_raw_file(vec![column], rows);
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     store.create_new("raw.parquet", &bytes).await.unwrap();
-    let factory =
-        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), "embedding".into());
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        tarn_core::schema::Field {
+            id: tarn_core::schema::FieldId(3),
+            name: "embedding".into(),
+            data_type: tarn_core::schema::DataType::List {
+                element: Box::new(tarn_core::schema::DataType::Float32),
+            },
+            nullable: true,
+        },
+    );
     let mut scanner = factory
         .open(&tarn_core::data::DataFileInfo {
             path: "raw.parquet".into(),
@@ -221,7 +241,16 @@ async fn scan_raw(
             0..rows,
             &tarn_query::batch::ScanColumns {
                 vector,
-                scalars: if vector { vec![] } else { vec!["id".into()] },
+                scalars: if vector {
+                    vec![]
+                } else {
+                    vec![tarn_core::schema::Field {
+                        id: tarn_core::schema::FieldId(1),
+                        name: "id".into(),
+                        data_type: tarn_core::schema::DataType::Int64,
+                        nullable: true,
+                    }]
+                },
             },
         )
         .await
@@ -335,4 +364,15 @@ async fn scalar_rejects_level_count_mismatch_with_metadata() {
     column.declared_levels = Some(1);
     let err = scan_raw(column, 2).await.unwrap_err();
     assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+}
+
+#[tokio::test]
+async fn files_without_embedded_field_ids_are_refused() {
+    // The read contract projects by stable field id; a file whose schema
+    // carries no ids must fail the scan rather than fall back to name
+    // matching, which schema evolution invalidates.
+    let err = scan_raw(raw_scalar_without_id(Vec::new(), &[1, 2]), 2)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ScanError::Unsupported { .. }), "{err}");
 }

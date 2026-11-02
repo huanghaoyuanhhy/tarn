@@ -7,17 +7,22 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::schema::FieldId;
+
 /// Per-field statistics normalized for pruning: lower/upper bounds keyed by
-/// field name with JSON-encoded scalar values, and null counts. Fields
-/// without bounds are absent from the maps; absent bounds prune nothing.
+/// the field's stable id with JSON-encoded scalar values, and null counts.
+/// Iceberg manifests publish bounds by field id and files written before a
+/// schema evolution carry different column names, so the id is the only key
+/// that survives renames. Fields without bounds are absent from the maps;
+/// absent bounds prune nothing.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct FileStatistics {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub lower_bounds: BTreeMap<String, serde_json::Value>,
+    pub lower_bounds: BTreeMap<FieldId, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub upper_bounds: BTreeMap<String, serde_json::Value>,
+    pub upper_bounds: BTreeMap<FieldId, serde_json::Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub null_counts: BTreeMap<String, u64>,
+    pub null_counts: BTreeMap<FieldId, u64>,
 }
 
 /// One data file of a snapshot, ready for the query layer: the

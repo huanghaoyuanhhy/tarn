@@ -1,9 +1,12 @@
 //! Planning (search design §5): validation and reduction before any byte is
 //! fetched. Every failure here is request-level (400): unknown fields, bad
-//! literals, malformed AST structure, unresolvable id column.
+//! literals, malformed AST structure, unresolvable id column. The plan speaks
+//! the read contract's vocabulary: every field it needs is carried with its
+//! stable id — the identity files resolve against — plus the current name,
+//! type and nullability the response and the null-fill fallback need.
 
-use tarn_core::query::{CompareOp, Filter, SearchQuery};
-use tarn_core::schema::{DataType, Schema};
+use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
+use tarn_core::schema::{DataType, Field, Schema};
 
 use crate::error::SearchError;
 use crate::filter::{CompiledFilter, LiteralValue};
@@ -13,21 +16,21 @@ use crate::source::ScanSource;
 #[derive(Clone, Debug, PartialEq)]
 pub enum IdColumn {
     /// An explicit `MountSpec.id_column` or the default first non-nullable
-    /// string field; the name the projection fetches.
-    Field(String),
+    /// string field; the projection fetches it by stable id.
+    Field(Field),
     /// No usable column: the hit id is the row locator `"{file}#{row}"`.
     Locator,
 }
 
-/// A validated, reduced plan: compiled filter, the columns each phase needs,
+/// A validated, reduced plan: compiled filter, the fields each phase needs,
 /// and the resolved id column.
 #[derive(Clone, Debug)]
 pub struct SearchPlan {
     pub filter: Option<CompiledFilter>,
-    /// Distinct scalar columns the filter reads (the scan's filter pass).
-    pub filter_columns: Vec<String>,
-    /// Payload columns the projection fetches (the request's `columns`).
-    pub projection_columns: Vec<String>,
+    /// Distinct scalar fields the filter reads (the scan's filter pass).
+    pub filter_fields: Vec<Field>,
+    /// Payload fields the projection fetches (the request's `columns`).
+    pub projection: Vec<Field>,
     pub id_column: IdColumn,
     pub top_k: usize,
     pub query: Vec<f32>,
@@ -41,28 +44,23 @@ pub struct SearchPlan {
 /// that is not a string field.
 pub fn plan(source: &ScanSource, query: &SearchQuery) -> Result<SearchPlan, SearchError> {
     let invalid = |detail: String| SearchError::InvalidInput(detail);
-
+    let schema = &source.schema;
     let field_of = |name: &str| {
-        source
-            .schema
-            .fields
-            .iter()
-            .find(|field| field.name == name)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "field `{name}` is not in the table schema; known fields: {}",
-                    field_names(&source.schema)
-                ))
-            })
+        schema.field_by_name(name).ok_or_else(|| {
+            invalid(format!(
+                "field `{name}` is not in the table schema; known fields: {}",
+                field_names(schema)
+            ))
+        })
     };
 
+    let mut filter_fields = Vec::new();
     let filter = match &query.filter {
-        Some(filter) => Some(compile_filter(filter, &source.schema)?),
+        Some(filter) => Some(compile_filter(filter, schema, &mut filter_fields)?),
         None => None,
     };
-    let mut filter_columns: Vec<String> = Vec::new();
-    collect_filter_columns(filter.as_ref(), &mut filter_columns);
 
+    let mut projection = Vec::with_capacity(query.columns.len());
     for column in &query.columns {
         let field = field_of(column)?;
         if is_list(&field.data_type) {
@@ -70,6 +68,7 @@ pub fn plan(source: &ScanSource, query: &SearchQuery) -> Result<SearchPlan, Sear
                 "column `{column}` is a list field; only scalar columns can be projected"
             )));
         }
+        projection.push(field.clone());
     }
 
     let id_column = match &source.spec.id_column {
@@ -81,17 +80,15 @@ pub fn plan(source: &ScanSource, query: &SearchQuery) -> Result<SearchPlan, Sear
                     type_description(&field.data_type)
                 )));
             }
-            IdColumn::Field(name.clone())
+            IdColumn::Field(field.clone())
         }
         None => {
-            match source
-                .schema
+            match schema
                 .fields
                 .iter()
                 .find(|field| !field.nullable && field.data_type == DataType::String)
-                .map(|field| field.name.clone())
             {
-                Some(name) => IdColumn::Field(name),
+                Some(field) => IdColumn::Field(field.clone()),
                 None => IdColumn::Locator,
             }
         }
@@ -99,28 +96,20 @@ pub fn plan(source: &ScanSource, query: &SearchQuery) -> Result<SearchPlan, Sear
 
     Ok(SearchPlan {
         filter,
-        filter_columns,
-        projection_columns: query.columns.clone(),
+        filter_fields,
+        projection,
         id_column,
         top_k: query.top_k.get(),
         query: query.vector.clone(),
     })
 }
 
-fn compile_filter(filter: &Filter, schema: &Schema) -> Result<CompiledFilter, SearchError> {
+fn compile_filter(
+    filter: &Filter,
+    schema: &Schema,
+    used: &mut Vec<Field>,
+) -> Result<CompiledFilter, SearchError> {
     let invalid = |detail: String| SearchError::InvalidInput(detail);
-    let field_of = |name: &str| {
-        schema
-            .fields
-            .iter()
-            .find(|field| field.name == name)
-            .ok_or_else(|| {
-                invalid(format!(
-                    "filter field `{name}` is not in the table schema; known fields: {}",
-                    field_names(schema)
-                ))
-            })
-    };
     match filter {
         Filter::And { and } => {
             if and.is_empty() {
@@ -128,7 +117,7 @@ fn compile_filter(filter: &Filter, schema: &Schema) -> Result<CompiledFilter, Se
             }
             let children = and
                 .iter()
-                .map(|child| compile_filter(child, schema))
+                .map(|child| compile_filter(child, schema, used))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(CompiledFilter::And(children))
         }
@@ -138,71 +127,98 @@ fn compile_filter(filter: &Filter, schema: &Schema) -> Result<CompiledFilter, Se
             }
             let children = or
                 .iter()
-                .map(|child| compile_filter(child, schema))
+                .map(|child| compile_filter(child, schema, used))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(CompiledFilter::Or(children))
         }
-        Filter::Not { not } => Ok(CompiledFilter::Not(Box::new(compile_filter(not, schema)?))),
-        Filter::Comparison(comparison) => {
-            let field = field_of(&comparison.field)?;
-            if matches!(comparison.op, CompareOp::IsNull | CompareOp::IsNotNull) {
-                if comparison.value.is_some() {
-                    return Err(invalid(format!(
-                        "`{}` filter on field `{}` does not accept a value",
-                        operation_name(comparison.op),
-                        comparison.field
-                    )));
-                }
-                return Ok(CompiledFilter::NullCheck {
-                    field: comparison.field.clone(),
-                    is_null: comparison.op == CompareOp::IsNull,
-                });
-            }
-            if is_list(&field.data_type) {
-                return Err(invalid(format!(
-                    "filter field `{}` is a list field; only scalar fields are comparable",
-                    comparison.field
-                )));
-            }
-            let value = comparison.value.as_ref().ok_or_else(|| {
-                invalid(format!(
-                    "`{}` filter on field `{}` requires a value",
-                    operation_name(comparison.op),
-                    comparison.field
-                ))
-            })?;
-            if comparison.op == CompareOp::In {
-                let values = value.as_array().ok_or_else(|| {
+        Filter::Not { not } => Ok(CompiledFilter::Not(Box::new(compile_filter(
+            not, schema, used,
+        )?))),
+        Filter::Comparison(comparison) => compile_comparison(comparison, schema, used),
+    }
+}
+
+fn compile_comparison(
+    comparison: &Comparison,
+    schema: &Schema,
+    used: &mut Vec<Field>,
+) -> Result<CompiledFilter, SearchError> {
+    let invalid = |detail: String| SearchError::InvalidInput(detail);
+    let field_of = |name: &str| {
+        schema.field_by_name(name).ok_or_else(|| {
+            invalid(format!(
+                "filter field `{name}` is not in the table schema; known fields: {}",
+                field_names(schema)
+            ))
+        })
+    };
+    // Record the field with its full identity the first time the filter
+    // reads it, so the scan's filter pass can fetch exactly these columns.
+    let mut used_field = |field: &Field| {
+        if !used.iter().any(|candidate| candidate.id == field.id) {
+            used.push(field.clone());
+        }
+    };
+    let field = field_of(&comparison.field)?;
+    if matches!(comparison.op, CompareOp::IsNull | CompareOp::IsNotNull) {
+        if comparison.value.is_some() {
+            return Err(invalid(format!(
+                "`{}` filter on field `{}` does not accept a value",
+                operation_name(comparison.op),
+                comparison.field
+            )));
+        }
+        used_field(field);
+        return Ok(CompiledFilter::NullCheck {
+            field: field.id,
+            is_null: comparison.op == CompareOp::IsNull,
+        });
+    }
+    if is_list(&field.data_type) {
+        return Err(invalid(format!(
+            "filter field `{}` is a list field; only scalar fields are comparable",
+            comparison.field
+        )));
+    }
+    let value = comparison.value.as_ref().ok_or_else(|| {
+        invalid(format!(
+            "`{}` filter on field `{}` requires a value",
+            operation_name(comparison.op),
+            comparison.field
+        ))
+    })?;
+    if comparison.op == CompareOp::In {
+        let values = value.as_array().ok_or_else(|| {
+            invalid(format!(
+                "`in` filter on field `{}` requires an array value",
+                comparison.field
+            ))
+        })?;
+        let literals = values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                coerce(value, &field.data_type).map_err(|detail| {
                     invalid(format!(
-                        "`in` filter on field `{}` requires an array value",
+                        "`in` filter on field `{}` has an invalid element at index {index}: {detail}",
                         comparison.field
                     ))
-                })?;
-                let literals = values
-                    .iter()
-                    .enumerate()
-                    .map(|(index, value)| {
-                        coerce(value, &field.data_type).map_err(|detail| {
-                            invalid(format!(
-                                "`in` filter on field `{}` has an invalid element at index {index}: {detail}",
-                                comparison.field
-                            ))
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(CompiledFilter::InList {
-                    field: comparison.field.clone(),
-                    literals,
                 })
-            } else {
-                let literal = coerce(value, &field.data_type).map_err(invalid)?;
-                Ok(CompiledFilter::Comparison {
-                    field: comparison.field.clone(),
-                    op: comparison.op,
-                    literal,
-                })
-            }
-        }
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        used_field(field);
+        Ok(CompiledFilter::InList {
+            field: field.id,
+            literals,
+        })
+    } else {
+        let literal = coerce(value, &field.data_type).map_err(invalid)?;
+        used_field(field);
+        Ok(CompiledFilter::Comparison {
+            field: field.id,
+            op: comparison.op,
+            literal,
+        })
     }
 }
 
@@ -275,25 +291,6 @@ fn operation_name(op: CompareOp) -> &'static str {
     }
 }
 
-fn collect_filter_columns(filter: Option<&CompiledFilter>, columns: &mut Vec<String>) {
-    let Some(filter) = filter else { return };
-    match filter {
-        CompiledFilter::And(children) | CompiledFilter::Or(children) => {
-            for child in children {
-                collect_filter_columns(Some(child), columns);
-            }
-        }
-        CompiledFilter::Not(child) => collect_filter_columns(Some(child), columns),
-        CompiledFilter::Comparison { field, .. }
-        | CompiledFilter::NullCheck { field, .. }
-        | CompiledFilter::InList { field, .. } => {
-            if !columns.contains(field) {
-                columns.push(field.clone());
-            }
-        }
-    }
-}
-
 fn field_names(schema: &Schema) -> String {
     schema
         .fields
@@ -344,8 +341,9 @@ mod tests {
         }
     }
 
-    fn field(name: &str, data_type: DataType, nullable: bool) -> tarn_core::schema::Field {
+    fn field(id: i32, name: &str, data_type: DataType, nullable: bool) -> tarn_core::schema::Field {
         tarn_core::schema::Field {
+            id: tarn_core::schema::FieldId(id),
             name: name.into(),
             data_type,
             nullable,
@@ -365,10 +363,11 @@ mod tests {
     fn plans_resolve_filters_columns_and_id() {
         let source = source_of(
             vec![
-                field("doc_id", DataType::String, false),
-                field("year", DataType::Int64, true),
-                field("score", DataType::Float64, true),
+                field(1, "doc_id", DataType::String, false),
+                field(2, "year", DataType::Int64, true),
+                field(3, "score", DataType::Float64, true),
                 field(
+                    4,
                     "embedding",
                     DataType::List {
                         element: Box::new(DataType::Float32),
@@ -392,16 +391,31 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(plan.filter_columns, vec!["year", "score"]);
-        assert_eq!(plan.projection_columns, vec!["doc_id", "year"]);
+        assert_eq!(
+            plan.filter_fields,
+            vec![
+                field(2, "year", DataType::Int64, true),
+                field(3, "score", DataType::Float64, true)
+            ]
+        );
+        assert_eq!(
+            plan.projection,
+            vec![
+                field(1, "doc_id", DataType::String, false),
+                field(2, "year", DataType::Int64, true)
+            ]
+        );
         // Default id: first non-nullable string field.
-        assert_eq!(plan.id_column, IdColumn::Field("doc_id".into()));
+        assert_eq!(
+            plan.id_column,
+            IdColumn::Field(field(1, "doc_id", DataType::String, false))
+        );
         assert_eq!(plan.top_k, 5);
     }
 
     #[test]
     fn unknown_fields_and_columns_are_invalid_input() {
-        let source = source_of(vec![field("doc_id", DataType::String, false)], None);
+        let source = source_of(vec![field(1, "doc_id", DataType::String, false)], None);
         let err = plan(&source, &query(None, vec!["missing"])).unwrap_err();
         assert!(matches!(err, SearchError::InvalidInput(_)), "{err}");
 
@@ -415,8 +429,8 @@ mod tests {
     fn literals_must_coerce_to_the_field_type() {
         let source = source_of(
             vec![
-                field("year", DataType::Int64, true),
-                field("label", DataType::String, true),
+                field(1, "year", DataType::Int64, true),
+                field(2, "label", DataType::String, true),
             ],
             None,
         );
@@ -437,19 +451,19 @@ mod tests {
 
     #[test]
     fn id_columns_must_be_string_fields() {
-        let source = source_of(vec![field("n", DataType::Int64, false)], Some("n"));
+        let source = source_of(vec![field(1, "n", DataType::Int64, false)], Some("n"));
         let err = plan(&source, &query(None, vec![])).unwrap_err();
         assert!(matches!(err, SearchError::InvalidInput(_)), "{err}");
 
         // No non-nullable string field → locator fallback.
-        let source = source_of(vec![field("n", DataType::Int64, false)], None);
+        let source = source_of(vec![field(1, "n", DataType::Int64, false)], None);
         let plan = plan(&source, &query(None, vec![])).unwrap();
         assert_eq!(plan.id_column, IdColumn::Locator);
     }
 
     #[test]
     fn in_filters_compile_arrays_and_reject_invalid_shapes() {
-        let source = source_of(vec![field("year", DataType::Int64, true)], None);
+        let source = source_of(vec![field(1, "year", DataType::Int64, true)], None);
         let filter: Filter =
             serde_json::from_str(r#"{"field":"year","op":"in","value":[2024,2025]}"#).unwrap();
         let planned = plan(&source, &query(Some(filter), vec![])).unwrap();
@@ -461,7 +475,8 @@ mod tests {
                     LiteralValue::Int64(2025),
                 ]
         ));
-        assert_eq!(planned.filter_columns, vec!["year"]);
+        assert_eq!(planned.filter_fields.len(), 1);
+        assert_eq!(planned.filter_fields[0].id, tarn_core::schema::FieldId(1));
 
         let filter: Filter =
             serde_json::from_str(r#"{"field":"year","op":"in","value":[]}"#).unwrap();
@@ -490,6 +505,7 @@ mod tests {
     fn null_checks_have_no_value_and_accept_list_fields() {
         let source = source_of(
             vec![field(
+                1,
                 "embedding",
                 DataType::List {
                     element: Box::new(DataType::Float32),
@@ -523,7 +539,7 @@ mod tests {
 
     #[test]
     fn float32_literals_must_fit_the_f32_range() {
-        let source = source_of(vec![field("score", DataType::Float32, true)], None);
+        let source = source_of(vec![field(1, "score", DataType::Float32, true)], None);
         for (literal, expected_ok) in [("0.5", true), ("1e300", false)] {
             let filter: Filter = serde_json::from_str(&format!(
                 r#"{{"field": "score", "op": "eq", "value": {literal}}}"#

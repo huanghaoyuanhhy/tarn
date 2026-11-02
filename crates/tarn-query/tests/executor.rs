@@ -11,7 +11,7 @@ use serde_json::Value;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
 use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, VectorSchema};
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
-use tarn_core::schema::{DataType, Field, Schema};
+use tarn_core::schema::{DataType, Field, FieldId, Schema};
 use tarn_core::source::SourceName;
 use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
 use tarn_query::error::{ScanError, SearchError};
@@ -49,7 +49,7 @@ impl FakeValues {
 
 struct FakeGroup {
     vectors: Vec<Option<Vec<f32>>>,
-    scalars: BTreeMap<String, FakeValues>,
+    scalars: BTreeMap<FieldId, FakeValues>,
     statistics: FileStatistics,
 }
 
@@ -109,11 +109,11 @@ fn group(
     assert_eq!(ids.len(), rows);
     let mut scalars = BTreeMap::new();
     scalars.insert(
-        "id".to_owned(),
+        FieldId(1),
         FakeValues::Int64(ids.into_iter().map(Some).collect()),
     );
     scalars.insert(
-        "label".to_owned(),
+        FieldId(2),
         FakeValues::Str(
             labels
                 .into_iter()
@@ -128,10 +128,10 @@ fn group(
     }
 }
 
-fn bounds(field: &str, lower: Value, upper: Value) -> FileStatistics {
+fn bounds(field: FieldId, lower: Value, upper: Value) -> FileStatistics {
     FileStatistics {
-        lower_bounds: [(field.to_owned(), lower)].into_iter().collect(),
-        upper_bounds: [(field.to_owned(), upper)].into_iter().collect(),
+        lower_bounds: [(field, lower)].into_iter().collect(),
+        upper_bounds: [(field, upper)].into_iter().collect(),
         null_counts: BTreeMap::new(),
     }
 }
@@ -189,14 +189,15 @@ impl FileScanner for FakeScanner {
             if want_vector {
                 batch.vector = vector_column(group, start, len);
             }
-            for name in &scalars {
-                let values = group.scalars.get(name).ok_or_else(|| ScanError::Corrupt {
-                    key: format!("fake/{file}"),
-                    detail: format!("column `{name}` missing"),
-                })?;
-                batch
+            for field in &scalars {
+                let values = group
                     .scalars
-                    .insert(name.clone(), values.column(start, len));
+                    .get(&field.id)
+                    .ok_or_else(|| ScanError::Corrupt {
+                        key: format!("fake/{file}"),
+                        detail: format!("column `{}` ({}) missing", field.name, field.id),
+                    })?;
+                batch.scalars.insert(field.id, values.column(start, len));
             }
             Ok(batch)
         }
@@ -206,12 +207,12 @@ impl FileScanner for FakeScanner {
         &mut self,
         row_group: usize,
         rows: &[usize],
-        columns: &[String],
+        fields: &[Field],
     ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send {
         let store = Arc::clone(&self.store);
         let file = self.file;
         let rows = rows.to_vec();
-        let columns = columns.to_vec();
+        let fields = fields.to_vec();
         async move {
             let group =
                 store.files[file]
@@ -223,16 +224,19 @@ impl FileScanner for FakeScanner {
                     })?;
             let group_start = store.group_start(file, row_group);
             let mut rendered = BTreeMap::new();
-            for name in &columns {
-                let values = group.scalars.get(name).ok_or_else(|| ScanError::Corrupt {
-                    key: format!("fake/{file}"),
-                    detail: format!("column `{name}` missing"),
-                })?;
+            for field in &fields {
+                let values = group
+                    .scalars
+                    .get(&field.id)
+                    .ok_or_else(|| ScanError::Corrupt {
+                        key: format!("fake/{file}"),
+                        detail: format!("column `{}` ({}) missing", field.name, field.id),
+                    })?;
                 let cells = rows
                     .iter()
                     .map(|row| values.json_at(*row - group_start))
                     .collect();
-                rendered.insert(name.clone(), cells);
+                rendered.insert(field.id, cells);
             }
             Ok(ProjectionBatch {
                 rows: rows.clone(),
@@ -305,16 +309,19 @@ fn schema() -> Schema {
     Schema {
         fields: vec![
             Field {
+                id: FieldId(1),
                 name: "id".into(),
                 data_type: DataType::Int64,
                 nullable: false,
             },
             Field {
+                id: FieldId(2),
                 name: "label".into(),
                 data_type: DataType::String,
                 nullable: true,
             },
             Field {
+                id: FieldId(3),
                 name: "embedding".into(),
                 data_type: DataType::List {
                     element: Box::new(DataType::Float32),
@@ -374,13 +381,13 @@ fn store_fixture() -> Arc<FakeStore> {
                         ],
                         vec![Some("a"), Some("b"), Some("c")],
                         vec![5, 6, 7],
-                        bounds("label", serde_json::json!("a"), serde_json::json!("c")),
+                        bounds(FieldId(2), serde_json::json!("a"), serde_json::json!("c")),
                     ),
                     group(
                         vec![Some(vector(0.0, 0.0, 1.0))],
                         vec![Some("d")],
                         vec![8],
-                        bounds("label", serde_json::json!("d"), serde_json::json!("d")),
+                        bounds(FieldId(2), serde_json::json!("d"), serde_json::json!("d")),
                     ),
                 ],
             },
@@ -388,7 +395,7 @@ fn store_fixture() -> Arc<FakeStore> {
                 path: "b.parquet".into(),
                 // Lets the row-group pruning test drop this file at file
                 // level: its labels cannot contain the filter literal.
-                statistics: bounds("label", serde_json::json!("e"), serde_json::json!("f")),
+                statistics: bounds(FieldId(2), serde_json::json!("e"), serde_json::json!("f")),
                 groups: vec![group(
                     vec![Some(vector(1.0, 0.0, 1.0)), None],
                     vec![Some("e"), Some("f")],
@@ -471,7 +478,7 @@ async fn file_statistics_prune_the_whole_file() {
     let store = Arc::new(FakeStore {
         files: vec![FakeFile {
             path: "a.parquet".into(),
-            statistics: bounds("id", serde_json::json!(5), serde_json::json!(9)),
+            statistics: bounds(FieldId(1), serde_json::json!(5), serde_json::json!(9)),
             groups: vec![group(
                 vec![Some(vector(1.0, 0.0, 0.0))],
                 vec![Some("a")],
@@ -504,7 +511,7 @@ async fn null_semantics_match_file_pruning_and_null_checks() {
     let all_null = FileStatistics {
         lower_bounds: BTreeMap::new(),
         upper_bounds: BTreeMap::new(),
-        null_counts: [("label".to_owned(), 2)].into_iter().collect(),
+        null_counts: [(FieldId(2), 2)].into_iter().collect(),
     };
     let store = Arc::new(FakeStore {
         files: vec![FakeFile {

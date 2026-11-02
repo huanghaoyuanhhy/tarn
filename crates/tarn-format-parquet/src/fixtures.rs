@@ -1,7 +1,8 @@
 //! In-process Parquet test fixtures, generated with the `parquet` crate's own
 //! writer so the scanner is exercised against real bytes (search design §12):
 //! dictionary/RLE and plain encodings, null scalars, null/empty vectors,
-//! multiple row groups, page indexes on and off.
+//! multiple row groups, page indexes on and off. Columns carry the stable
+//! field ids Iceberg embeds, because the scanner projects by id.
 //!
 //! Enabled by the `test-fixtures` feature; never compiled into production
 //! builds.
@@ -46,11 +47,12 @@ impl ScalarValues {
         }
     }
 
-    fn schema_field(&self, name: &str, nullable: bool) -> Type {
+    fn schema_field(&self, id: i32, name: &str, nullable: bool) -> Type {
         let builder = |physical, logical: Option<LogicalType>| {
             Type::primitive_type_builder(name, physical)
                 .with_repetition(Self::repetition(nullable))
                 .with_logical_type(logical)
+                .with_id(Some(id))
                 .build()
                 .expect("scalar field builds")
         };
@@ -65,9 +67,11 @@ impl ScalarValues {
     }
 }
 
-/// One named scalar column.
+/// One named scalar column. `id` is the stable field id the footer embeds —
+/// the identity the scanner resolves against.
 #[derive(Clone, Debug)]
 pub struct FixtureColumn {
+    pub id: i32,
     pub name: String,
     pub values: ScalarValues,
     /// Nullability in the Parquet schema; a required column must not carry
@@ -78,8 +82,11 @@ pub struct FixtureColumn {
 /// The vector column: one row per entry — `None` = null list, `Some(vec![])` =
 /// empty list, `Some(vec)` = a vector (elements may be null in the fixture
 /// model only when `element_nullable`; a null element invalidates the row).
+/// `id` is the outer LIST group's stable field id; the element leaf stays
+/// untagged, because the reader never resolves element identities.
 #[derive(Clone, Debug)]
 pub struct FixtureVector {
+    pub id: i32,
     pub name: String,
     pub rows: Vec<Option<Vec<Option<f32>>>>,
 }
@@ -135,7 +142,11 @@ impl ParquetFixture {
         let mut fields: Vec<Type> = self
             .columns
             .iter()
-            .map(|column| column.values.schema_field(&column.name, column.nullable))
+            .map(|column| {
+                column
+                    .values
+                    .schema_field(column.id, &column.name, column.nullable)
+            })
             .collect();
         if let Some(vector) = &self.vector {
             fields.push(vector.schema_field());
@@ -298,7 +309,9 @@ fn write_vector(
 }
 
 impl FixtureVector {
-    /// The 3-level LIST schema field.
+    /// The 3-level LIST schema field, tagged with the column's field id. The
+    /// element leaf stays untagged: the reader resolves vectors by the
+    /// column's id and never by the element's.
     fn schema_field(&self) -> Type {
         let element = Type::primitive_type_builder("element", PhysicalType::FLOAT)
             .with_repetition(Repetition::OPTIONAL)
@@ -312,6 +325,7 @@ impl FixtureVector {
         Type::group_type_builder(&self.name)
             .with_repetition(Repetition::OPTIONAL)
             .with_logical_type(Some(LogicalType::List))
+            .with_id(Some(self.id))
             .with_fields(vec![std::sync::Arc::new(list)])
             .build()
             .expect("list field builds")

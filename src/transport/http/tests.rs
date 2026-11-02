@@ -622,11 +622,13 @@ async fn seed_searchable_data(store: &ObjectStore) {
     let fixture = ParquetFixture {
         columns: vec![
             FixtureColumn {
+                id: 1,
                 name: "id".into(),
                 values: ScalarValues::Int64(vec![Some(5), Some(6), Some(9)]),
                 nullable: false,
             },
             FixtureColumn {
+                id: 2,
                 name: "label".into(),
                 values: ScalarValues::String(vec![
                     Some("apple".into()),
@@ -637,6 +639,7 @@ async fn seed_searchable_data(store: &ObjectStore) {
             },
         ],
         vector: Some(FixtureVector {
+            id: 3,
             name: "embedding".into(),
             rows: vec![
                 Some(vec![Some(1.0), Some(0.0), Some(0.0)]),

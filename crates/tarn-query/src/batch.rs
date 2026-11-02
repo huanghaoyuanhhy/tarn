@@ -12,6 +12,8 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use tarn_core::schema::{Field, FieldId};
+
 /// A decoded batch of rows: a row-group slice with the columns the scan needs.
 #[derive(Debug, Default)]
 pub struct RowBatch {
@@ -20,8 +22,9 @@ pub struct RowBatch {
     /// The vector column; empty (zero rows) when the scan asked for scalars
     /// only. Rows with an invalid vector are excluded from scoring.
     pub vector: VectorColumn,
-    /// The scalar filter columns named by the plan, keyed by field name.
-    pub scalars: BTreeMap<String, ScalarColumn>,
+    /// The scalar filter columns named by the plan, keyed by field id — the
+    /// identity that survives renames and same-named re-adds.
+    pub scalars: BTreeMap<FieldId, ScalarColumn>,
 }
 
 /// The vector column of a batch: flat values plus row boundaries. `offsets`
@@ -127,31 +130,36 @@ pub enum LiteralRef<'a> {
     Str(&'a str),
 }
 
-/// The scalar columns a scan should fetch: the filter columns named by the
-/// plan, plus whether the vector column is wanted in the same pass. The pump
-/// fetches scalars first, evaluates the filter, and asks for the vector only
-/// when some row survived (search design §6, "filter-then-fetch ordering").
+/// The scalar columns a scan should fetch: the filter fields named by the
+/// plan, plus whether the vector field is wanted in the same pass. Each entry
+/// is the field's full identity — stable id, current name (error messages),
+/// type and nullability (the null-fill a file that predates the field must
+/// serve). The pump fetches scalars first, evaluates the filter, and asks for
+/// the vector only when some row survived (search design §6,
+/// "filter-then-fetch ordering").
 #[derive(Debug, Default)]
 pub struct ScanColumns {
     pub vector: bool,
-    pub scalars: Vec<String>,
+    pub scalars: Vec<Field>,
 }
 
-/// The projection pass's output: the requested columns' values for exactly the
+/// The projection pass's output: the requested fields' values for exactly the
 /// requested rows. `rows` mirrors the call's row list (sorted, deduped); each
-/// column's value vector is aligned with it; null cells are `Value::Null`.
+/// field's value vector is aligned with it; null cells are `Value::Null`.
+/// Columns are keyed by field id; the executor maps ids back to the current
+/// names when it builds the response.
 #[derive(Debug, Default)]
 pub struct ProjectionBatch {
     pub rows: Vec<usize>,
-    pub columns: BTreeMap<String, Vec<serde_json::Value>>,
+    pub columns: BTreeMap<FieldId, Vec<serde_json::Value>>,
 }
 
 impl ProjectionBatch {
-    /// The value of one row's column; `None` when the row was not fetched.
+    /// The value of one row's field; `None` when the row was not fetched.
     #[must_use]
-    pub fn lookup(&self, row: usize, column: &str) -> Option<serde_json::Value> {
+    pub fn lookup(&self, row: usize, field: &FieldId) -> Option<serde_json::Value> {
         let index = self.rows.binary_search(&row).ok()?;
-        self.columns.get(column)?.get(index).cloned()
+        self.columns.get(field)?.get(index).cloned()
     }
 }
 

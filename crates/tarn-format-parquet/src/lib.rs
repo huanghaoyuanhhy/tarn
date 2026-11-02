@@ -10,9 +10,16 @@
 //! and page decompression are handled inside those readers; legacy 2-level
 //! lists are rejected as unsupported.
 //!
+//! Columns are resolved by the stable field ids embedded in the footer
+//! (Iceberg's projection rule), never by name: renames and same-named re-adds
+//! keep their identity, and a field a file predates is served as nulls when
+//! it is nullable. Files whose schema carries no embedded ids are refused.
+//! The one exception is position-delete files, whose fixed two-column schema
+//! the Iceberg spec pins by name.
+//!
 //! The scanner is opened per file by [`ParquetScannerFactory`], which owns
-//! the resolved view's object store, the byte limiter and the vector column
-//! name — credentials never reach the executor.
+//! the resolved view's object store, the byte limiter and the vector field —
+//! credentials never reach the executor.
 
 mod decode;
 mod footer;
@@ -20,12 +27,14 @@ mod footer;
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use parquet::file::metadata::ParquetMetaData;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, PositionDelete};
-use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns};
+use tarn_core::schema::{Field, FieldId};
+use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
 use tarn_query::error::ScanError;
 use tarn_query::scan::{ByteLimiter, FileLayout, FileScanner, RowGroupLayout};
 use tarn_storage::opendal::ObjectStore;
@@ -44,20 +53,20 @@ fn row_count(key: &str, num_rows: i64) -> Result<usize, ScanError> {
 }
 
 /// Builds [`ParquetFileScanner`]s for one resolved view: the view's object
-/// store plus the vector column name the mounts declare.
+/// store plus the vector field the mount declares.
 pub struct ParquetScannerFactory {
     store: ObjectStore,
     limiter: ByteLimiter,
-    vector_column: String,
+    vector: Field,
 }
 
 impl ParquetScannerFactory {
     #[must_use]
-    pub fn new(store: ObjectStore, limiter: ByteLimiter, vector_column: String) -> Self {
+    pub fn new(store: ObjectStore, limiter: ByteLimiter, vector: Field) -> Self {
         Self {
             store,
             limiter,
-            vector_column,
+            vector,
         }
     }
 
@@ -65,9 +74,9 @@ impl ParquetScannerFactory {
         ParquetFileScanner {
             store: self.store.clone(),
             limiter: self.limiter.clone(),
-            vector_column: self.vector_column.clone(),
+            vector: self.vector.clone(),
             key: key.to_owned(),
-            metadata: None,
+            resolved: None,
         }
     }
 }
@@ -85,29 +94,17 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
     ) -> Result<Vec<PositionDelete>, ScanError> {
         let key = file.path.as_str();
         let mut scanner = self.scanner_for(key);
-        let metadata = scanner.metadata().await?;
+        let (metadata, _) = scanner.prepare().await?;
         let mut entries = Vec::new();
-        for (row_group, rg) in metadata.row_groups().iter().enumerate() {
-            // Row ids are file-local; whole row groups are read in order.
-            let rows = scanner.group_range(&metadata, row_group, rg.num_rows())?;
-            let batch = scanner
-                .scan_batch(
-                    row_group,
-                    rows,
-                    &ScanColumns {
-                        vector: false,
-                        scalars: vec![
-                            POSITION_DELETE_FILE_PATH.to_owned(),
-                            POSITION_DELETE_POS.to_owned(),
-                        ],
-                    },
-                )
+        for row_group in 0..metadata.num_row_groups() {
+            let columns = scanner
+                .named_scalars(row_group, &[POSITION_DELETE_FILE_PATH, POSITION_DELETE_POS])
                 .await?;
             let corrupt = |detail: String| ScanError::Corrupt {
                 key: key.to_owned(),
                 detail,
             };
-            let paths = match batch.scalars.get(POSITION_DELETE_FILE_PATH) {
+            let paths = match columns.get(POSITION_DELETE_FILE_PATH) {
                 Some(ScalarColumn::String(paths)) => paths,
                 Some(_) => {
                     return Err(corrupt(format!(
@@ -120,7 +117,7 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
                     )));
                 }
             };
-            let positions = match batch.scalars.get(POSITION_DELETE_POS) {
+            let positions = match columns.get(POSITION_DELETE_POS) {
                 Some(ScalarColumn::Int64(positions)) => positions,
                 Some(_) => {
                     return Err(corrupt(format!(
@@ -159,25 +156,54 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
     }
 }
 
-/// One opened Parquet data file. The footer is read at most once and cached
-/// for the file's task; column chunks are fetched per pass as byte ranges.
+/// One opened Parquet data file. The footer and the field-id index are read
+/// at most once per file's task; column chunks are fetched per pass as byte
+/// ranges.
 pub struct ParquetFileScanner {
     store: ObjectStore,
     limiter: ByteLimiter,
-    vector_column: String,
+    vector: Field,
     key: String,
-    metadata: Option<Arc<ParquetMetaData>>,
+    resolved: Option<(Arc<ParquetMetaData>, Arc<ColumnIndex>)>,
+}
+
+/// A file's columns resolved by stable field id — the physical column mapping
+/// the read contract projects through. Iceberg writers embed field ids in the
+/// footer's schema; Tarn refuses files without them rather than guessing
+/// identities from names, which schema evolution invalidates.
+#[derive(Debug, Default)]
+struct ColumnIndex {
+    /// Field id → the top-level scalar leaf's ordinal in the file's column
+    /// list (row groups list their columns in the same order).
+    scalars: BTreeMap<FieldId, usize>,
+    /// Field id → the 3-level LIST column's physical name and element leaf
+    /// ordinal, the vector column's decode target.
+    lists: BTreeMap<FieldId, ListLeaf>,
+    /// Whether any top-level column carries an embedded id at all.
+    id_tagged: bool,
+}
+
+#[derive(Debug)]
+struct ListLeaf {
+    /// The column's physical name in this file, which a rename leaves behind
+    /// in files written before it: identity follows the id, not the name.
+    name: String,
+    /// The `[name, "list", "element"]` leaf's ordinal.
+    element: usize,
 }
 
 impl ParquetFileScanner {
-    /// The cached Parquet metadata, loading the footer on first use.
-    async fn metadata(&mut self) -> Result<Arc<ParquetMetaData>, ScanError> {
-        if let Some(metadata) = &self.metadata {
-            return Ok(Arc::clone(metadata));
+    /// The cached Parquet metadata and field-id index, loading the footer and
+    /// building the index on first use.
+    async fn prepare(&mut self) -> Result<(Arc<ParquetMetaData>, Arc<ColumnIndex>), ScanError> {
+        if let Some(resolved) = &self.resolved {
+            let (metadata, index) = resolved;
+            return Ok((Arc::clone(metadata), Arc::clone(index)));
         }
         let metadata = Arc::new(footer::read_footer(&self.store, &self.key).await?);
-        self.metadata = Some(Arc::clone(&metadata));
-        Ok(metadata)
+        let index = Arc::new(build_index(&metadata, &self.key)?);
+        self.resolved = Some((Arc::clone(&metadata), Arc::clone(&index)));
+        Ok((metadata, index))
     }
 
     /// One column chunk as in-memory bytes, bounded by the byte limiter.
@@ -219,11 +245,37 @@ impl ParquetFileScanner {
             })?;
         Ok(start..end)
     }
+
+    /// Named scalar columns of one row group, decoded whole. Position-delete
+    /// files use this: their two-column schema (`file_path`, `pos`) is pinned
+    /// by the Iceberg spec and carries no evolution, so they resolve by name
+    /// — the data columns' field-id contract does not apply to them.
+    async fn named_scalars(
+        &mut self,
+        row_group: usize,
+        names: &[&str],
+    ) -> Result<BTreeMap<String, ScalarColumn>, ScanError> {
+        let (metadata, _) = self.prepare().await?;
+        let rg = metadata
+            .row_groups()
+            .get(row_group)
+            .ok_or_else(|| ScanError::Corrupt {
+                key: self.key.clone(),
+                detail: format!("row group {row_group} out of range"),
+            })?;
+        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let mut columns = BTreeMap::new();
+        for name in names {
+            let column = decode::decode_named_scalar_column(self, rg, name).await?;
+            columns.insert((*name).to_owned(), decode::slice_scalar(column, 0, &group));
+        }
+        Ok(columns)
+    }
 }
 
 impl FileScanner for ParquetFileScanner {
     async fn metadata(&mut self) -> Result<FileLayout, ScanError> {
-        let metadata = self.metadata().await?;
+        let (metadata, _) = self.prepare().await?;
         let mut row_groups = Vec::with_capacity(metadata.num_row_groups());
         for rg in metadata.row_groups() {
             row_groups.push(RowGroupLayout {
@@ -240,7 +292,7 @@ impl FileScanner for ParquetFileScanner {
         rows: Range<usize>,
         columns: &ScanColumns,
     ) -> Result<RowBatch, ScanError> {
-        let metadata = self.metadata().await?;
+        let (metadata, index) = self.prepare().await?;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -248,8 +300,6 @@ impl FileScanner for ParquetFileScanner {
                 key: self.key.clone(),
                 detail: format!("row group {row_group} out of range"),
             })?;
-        // Row ids are file-local; the row group starts at the sum of its
-        // predecessors' row counts.
         let group = self.group_range(&metadata, row_group, rg.num_rows())?;
         if rows.start < group.start || rows.end > group.end || rows.end < rows.start {
             return Err(ScanError::Corrupt {
@@ -262,18 +312,18 @@ impl FileScanner for ParquetFileScanner {
         }
         let mut batch = RowBatch {
             rows: rows.clone(),
-            vector: tarn_query::batch::VectorColumn::default(),
-            scalars: std::collections::BTreeMap::default(),
+            vector: VectorColumn::default(),
+            scalars: BTreeMap::new(),
         };
 
         if columns.vector {
-            let vector = decode::decode_vector_column(self, rg, &self.vector_column).await?;
+            let vector = decode::decode_vector_column(self, rg, &index, &self.vector).await?;
             batch.vector = decode::slice_vector(vector, rows.start - group.start, &rows);
         }
-        for name in &columns.scalars {
-            let column = decode::decode_scalar_column(self, rg, name).await?;
+        for field in &columns.scalars {
+            let column = decode::decode_scalar_column(self, rg, &index, field).await?;
             batch.scalars.insert(
-                name.clone(),
+                field.id,
                 decode::slice_scalar(column, rows.start - group.start, &rows),
             );
         }
@@ -284,9 +334,9 @@ impl FileScanner for ParquetFileScanner {
         &mut self,
         row_group: usize,
         rows: &[usize],
-        columns: &[String],
+        fields: &[Field],
     ) -> Result<ProjectionBatch, ScanError> {
-        let metadata = self.metadata().await?;
+        let (metadata, index) = self.prepare().await?;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -302,10 +352,10 @@ impl FileScanner for ParquetFileScanner {
         sorted.sort_unstable();
         let mut batch = ProjectionBatch {
             rows: sorted,
-            columns: std::collections::BTreeMap::default(),
+            columns: BTreeMap::new(),
         };
-        for name in columns {
-            let column = decode::decode_scalar_column(self, rg, name).await?;
+        for field in fields {
+            let column = decode::decode_scalar_column(self, rg, &index, field).await?;
             let values = batch
                 .rows
                 .iter()
@@ -323,8 +373,73 @@ impl FileScanner for ParquetFileScanner {
                     Ok(decode::scalar_json_at(&column, index))
                 })
                 .collect::<Result<Vec<_>, ScanError>>()?;
-            batch.columns.insert(name.clone(), values);
+            batch.columns.insert(field.id, values);
         }
         Ok(batch)
     }
+}
+
+/// Resolve the file's columns by the field ids its footer embeds.
+///
+/// # Errors
+/// [`ScanError::Corrupt`] when two top-level columns claim the same id; a
+/// file without ids stays indexable (`id_tagged == false`) and fails when a
+/// column is actually resolved.
+fn build_index(metadata: &ParquetMetaData, key: &str) -> Result<ColumnIndex, ScanError> {
+    let corrupt = |detail: String| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail,
+    };
+    let schema = metadata.file_metadata().schema_descr();
+    let mut index = ColumnIndex::default();
+    for (ordinal, column) in schema.columns().iter().enumerate() {
+        let parts = column.path().parts();
+        if parts.len() != 1 {
+            continue;
+        }
+        let basic = column.self_type().get_basic_info();
+        if !basic.has_id() {
+            continue;
+        }
+        index.id_tagged = true;
+        let id = FieldId(basic.id());
+        if index.scalars.insert(id, ordinal).is_some() {
+            return Err(corrupt(format!("duplicate {id} among the file's columns")));
+        }
+    }
+    for field in schema.root_schema().get_fields() {
+        let basic = field.get_basic_info();
+        if !basic.has_id() {
+            continue;
+        }
+        index.id_tagged = true;
+        if !field.is_group() {
+            continue;
+        }
+        // A 3-level LIST group serves the vector pass; other groups (structs
+        // the schema layer never maps) resolve to nothing.
+        let name = field.name();
+        let Some(element) = schema
+            .columns()
+            .iter()
+            .position(|column| column.path().parts() == [name, "list", "element"])
+        else {
+            continue;
+        };
+        let id = FieldId(basic.id());
+        if index
+            .lists
+            .insert(
+                id,
+                ListLeaf {
+                    name: name.to_owned(),
+                    element,
+                },
+            )
+            .is_some()
+        {
+            return Err(corrupt(format!("duplicate {id} among the file's columns")));
+        }
+    }
+    Ok(index)
 }

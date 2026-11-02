@@ -11,6 +11,7 @@ use serde_json::Value;
 use tarn_core::data::DataFileInfo;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{SearchHit, SearchQuery};
+use tarn_core::schema::Field;
 use tokio::task::JoinSet;
 use tracing::info_span;
 
@@ -118,7 +119,7 @@ where
 
         // The morsel pump: one task per file, bounded by the task limit.
         let filter = plan.filter.clone().map(Arc::new);
-        let filter_columns = plan.filter_columns.clone();
+        let filter_fields = plan.filter_fields.clone();
         let mut tasks = JoinSet::new();
         let task_permits = Arc::new(tokio::sync::Semaphore::new(self.limits.max_file_tasks));
         for (file_idx, file) in survivors {
@@ -132,7 +133,7 @@ where
                 file_idx,
                 scanner,
                 filter: filter.clone(),
-                filter_columns: filter_columns.clone(),
+                filter_fields: filter_fields.clone(),
                 query: Arc::clone(&core),
                 limits: self.limits,
                 deleted_rows,
@@ -228,12 +229,13 @@ where
             _ => score,
         };
 
-        // id + requested payload columns, fetched per (file, row group).
-        let mut wanted: Vec<String> = plan.projection_columns.clone();
-        if let IdColumn::Field(name) = &plan.id_column
-            && !wanted.contains(name)
+        // id + requested payload fields, fetched per (file, row group): the
+        // read contract's fields, resolved against each file by stable id.
+        let mut wanted: Vec<Field> = plan.projection.clone();
+        if let IdColumn::Field(field) = &plan.id_column
+            && !wanted.iter().any(|wanted| wanted.id == field.id)
         {
-            wanted.push(name.clone());
+            wanted.push(field.clone());
         }
 
         let mut by_file: BTreeMap<usize, BTreeMap<usize, Vec<usize>>> = BTreeMap::new();
@@ -270,13 +272,13 @@ where
         let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
             let batch = fetched.get(&(candidate.file_idx, candidate.row_group));
-            let row_value = |column: &str| -> Value {
+            let row_value = |field: &Field| -> Value {
                 batch
-                    .and_then(|batch| batch.lookup(candidate.row, column))
+                    .and_then(|batch| batch.lookup(candidate.row, &field.id))
                     .unwrap_or(Value::Null)
             };
             let id = match &plan.id_column {
-                IdColumn::Field(name) => match row_value(name) {
+                IdColumn::Field(field) => match row_value(field) {
                     Value::String(id) => id,
                     // Null or non-string id values fall back to the locator
                     // so a hit always has a stable identity.
@@ -294,8 +296,8 @@ where
                 }
             };
             let mut fields = BTreeMap::new();
-            for column in &plan.projection_columns {
-                fields.insert(column.clone(), row_value(column));
+            for field in &plan.projection {
+                fields.insert(field.name.clone(), row_value(field));
             }
             hits.push(SearchHit {
                 id,

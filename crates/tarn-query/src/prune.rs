@@ -12,6 +12,7 @@
 use crate::filter::{CompiledFilter, LiteralValue};
 use tarn_core::data::FileStatistics;
 use tarn_core::query::CompareOp;
+use tarn_core::schema::FieldId;
 
 /// The value domain of one field within a file or row group.
 #[derive(Clone, Copy, Debug)]
@@ -20,24 +21,24 @@ pub struct Bounds<'a> {
     pub upper: Option<&'a serde_json::Value>,
 }
 
-/// A statistics source the evaluator reads bounds and null counts from. The
-/// row count the statistics describe (file record count or row-group
-/// `num_rows`) is passed to [`evaluate_bounds`] separately, since bounds
-/// vocabularies do not carry it.
+/// A statistics source the evaluator reads bounds and null counts from,
+/// keyed by the compared field's stable id. The row count the statistics
+/// describe (file record count or row-group `num_rows`) is passed to
+/// [`evaluate_bounds`] separately, since bounds vocabularies do not carry it.
 pub trait BoundSource {
-    fn bounds(&self, field: &str) -> Bounds<'_>;
-    fn null_count(&self, field: &str) -> Option<u64>;
+    fn bounds(&self, field: &FieldId) -> Bounds<'_>;
+    fn null_count(&self, field: &FieldId) -> Option<u64>;
 }
 
 impl BoundSource for FileStatistics {
-    fn bounds(&self, field: &str) -> Bounds<'_> {
+    fn bounds(&self, field: &FieldId) -> Bounds<'_> {
         Bounds {
             lower: self.lower_bounds.get(field),
             upper: self.upper_bounds.get(field),
         }
     }
 
-    fn null_count(&self, field: &str) -> Option<u64> {
+    fn null_count(&self, field: &FieldId) -> Option<u64> {
         self.null_counts.get(field).copied()
     }
 }
@@ -146,7 +147,7 @@ fn evaluate_possibility(
         }
         CompiledFilter::Not(child) => evaluate_possibility(child, stats, total).not(),
         CompiledFilter::Comparison { field, op, literal } => {
-            evaluate_comparison(stats, field, *op, literal, total)
+            evaluate_comparison(stats, *field, *op, literal, total)
         }
         CompiledFilter::NullCheck { field, is_null } => match stats.null_count(field) {
             Some(nulls) if nulls == total => {
@@ -173,7 +174,7 @@ fn evaluate_possibility(
                 return Possibility::ONLY_UNKNOWN;
             }
             if literals.iter().all(|literal| {
-                evaluate_comparison(stats, field, CompareOp::Eq, literal, total)
+                evaluate_comparison(stats, *field, CompareOp::Eq, literal, total)
                     == Possibility::NOT_TRUE
             }) {
                 Possibility::FALSE
@@ -186,16 +187,16 @@ fn evaluate_possibility(
 
 fn evaluate_comparison(
     stats: &impl BoundSource,
-    field: &str,
+    field: FieldId,
     op: CompareOp,
     literal: &LiteralValue,
     total: u64,
 ) -> Possibility {
-    if stats.null_count(field).is_some_and(|nulls| nulls == total) {
+    if stats.null_count(&field).is_some_and(|nulls| nulls == total) {
         return Possibility::ONLY_UNKNOWN;
     }
-    let bounds = stats.bounds(field);
-    let has_no_nulls = stats.null_count(field) == Some(0);
+    let bounds = stats.bounds(&field);
+    let has_no_nulls = stats.null_count(&field) == Some(0);
     match literal {
         LiteralValue::Str(literal) => evaluate_string(bounds, op, literal, has_no_nulls),
         LiteralValue::Bool(literal) => evaluate_bool(bounds, op, *literal, has_no_nulls),
@@ -347,11 +348,11 @@ mod tests {
     }
 
     impl BoundSource for FileStats {
-        fn bounds(&self, field: &str) -> Bounds<'_> {
+        fn bounds(&self, field: &FieldId) -> Bounds<'_> {
             self.stats.bounds(field)
         }
 
-        fn null_count(&self, field: &str) -> Option<u64> {
+        fn null_count(&self, field: &FieldId) -> Option<u64> {
             self.stats.null_count(field)
         }
     }
@@ -359,16 +360,16 @@ mod tests {
     fn numeric_stats(lower: serde_json::Value, upper: serde_json::Value, _total: u64) -> FileStats {
         FileStats {
             stats: FileStatistics {
-                lower_bounds: [("n".to_string(), lower)].into_iter().collect(),
-                upper_bounds: [("n".to_string(), upper)].into_iter().collect(),
-                null_counts: [("n".to_string(), 0)].into_iter().collect(),
+                lower_bounds: [(FieldId(1), lower)].into_iter().collect(),
+                upper_bounds: [(FieldId(1), upper)].into_iter().collect(),
+                null_counts: [(FieldId(1), 0)].into_iter().collect(),
             },
         }
     }
 
     fn cmp(op: CompareOp, literal: LiteralValue) -> CompiledFilter {
         CompiledFilter::Comparison {
-            field: "n".into(),
+            field: FieldId(1),
             op,
             literal,
         }
@@ -435,7 +436,7 @@ mod tests {
             stats: FileStatistics {
                 lower_bounds: [].into_iter().collect(),
                 upper_bounds: [].into_iter().collect(),
-                null_counts: [("n".to_string(), 10)].into_iter().collect(),
+                null_counts: [(FieldId(1), 10)].into_iter().collect(),
             },
         };
         assert_eq!(
@@ -465,15 +466,15 @@ mod tests {
             stats: FileStatistics {
                 lower_bounds: [].into_iter().collect(),
                 upper_bounds: [].into_iter().collect(),
-                null_counts: [("n".to_string(), 10)].into_iter().collect(),
+                null_counts: [(FieldId(1), 10)].into_iter().collect(),
             },
         };
         let null = CompiledFilter::NullCheck {
-            field: "n".into(),
+            field: FieldId(1),
             is_null: true,
         };
         let not_null = CompiledFilter::NullCheck {
-            field: "n".into(),
+            field: FieldId(1),
             is_null: false,
         };
         assert_eq!(evaluate_bounds(&null, &file, 10), PruneDecision::Scan);
@@ -496,9 +497,9 @@ mod tests {
     fn neq_requires_zero_nulls_to_prune_a_point_domain() {
         let mut file = numeric_stats(json!(7), json!(7), 10);
         let neq = cmp(CompareOp::Neq, LiteralValue::Int64(7));
-        file.stats.null_counts.insert("n".into(), 1);
+        file.stats.null_counts.insert(FieldId(1), 1);
         assert_eq!(evaluate_bounds(&neq, &file, 10), PruneDecision::Scan);
-        file.stats.null_counts.insert("n".into(), 0);
+        file.stats.null_counts.insert(FieldId(1), 0);
         assert_eq!(evaluate_bounds(&neq, &file, 10), PruneDecision::Prune);
     }
 
@@ -506,13 +507,13 @@ mod tests {
     fn string_bounds_compare_as_byte_order() {
         let file = FileStats {
             stats: FileStatistics {
-                lower_bounds: [("s".to_string(), json!("apple"))].into_iter().collect(),
-                upper_bounds: [("s".to_string(), json!("zebra"))].into_iter().collect(),
+                lower_bounds: [(FieldId(2), json!("apple"))].into_iter().collect(),
+                upper_bounds: [(FieldId(2), json!("zebra"))].into_iter().collect(),
                 null_counts: [].into_iter().collect(),
             },
         };
         let cmp_s = |op: CompareOp, literal: &str| CompiledFilter::Comparison {
-            field: "s".into(),
+            field: FieldId(2),
             op,
             literal: LiteralValue::Str(literal.to_owned()),
         };
@@ -560,13 +561,13 @@ mod tests {
     fn in_list_prunes_only_when_all_members_miss() {
         let file = numeric_stats(json!(5), json!(9), 10);
         let miss = CompiledFilter::InList {
-            field: "n".into(),
+            field: FieldId(1),
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(2)],
         };
         assert_eq!(evaluate_bounds(&miss, &file, 10), PruneDecision::Prune);
 
         let hit = CompiledFilter::InList {
-            field: "n".into(),
+            field: FieldId(1),
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(6)],
         };
         assert_eq!(evaluate_bounds(&hit, &file, 10), PruneDecision::Scan);

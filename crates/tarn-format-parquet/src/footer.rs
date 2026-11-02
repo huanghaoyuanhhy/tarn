@@ -5,6 +5,7 @@
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use tarn_core::data::FileStatistics;
+use tarn_core::schema::FieldId;
 use tarn_query::error::ScanError;
 use tarn_storage::opendal::ObjectStore;
 
@@ -93,29 +94,36 @@ fn corrupt(key: &str, detail: impl Into<String>) -> ScanError {
     }
 }
 
-/// The row group's top-level scalar statistics, keyed by field name for the
-/// bounds evaluator. List columns and nested paths are skipped (filters only
-/// compare scalars); inexact bounds, NaN bounds and non-UTF-8 strings are
-/// dropped rather than approximated, matching the manifest-statistics precedent.
+/// The row group's top-level scalar statistics, keyed by the columns'
+/// embedded field id for the bounds evaluator. List columns and nested paths
+/// are skipped (filters only compare scalars); columns without embedded ids
+/// are skipped too — the id-keyed read contract never names them. Inexact
+/// bounds, NaN bounds and non-UTF-8 strings are dropped rather than
+/// approximated, matching the manifest-statistics precedent.
 pub(super) fn row_group_statistics(row_group: &RowGroupMetaData) -> FileStatistics {
     let mut statistics = FileStatistics::default();
     for column in row_group.columns() {
-        let parts = column.column_descr().path().parts();
+        let descr = column.column_descr();
+        let parts = descr.path().parts();
         if parts.len() != 1 {
             continue;
         }
-        let name = parts[0].clone();
+        let basic = descr.self_type().get_basic_info();
+        if !basic.has_id() {
+            continue;
+        }
+        let field = FieldId(basic.id());
         let Some(stats) = column.statistics() else {
             continue;
         };
         if let Some(lower) = statistics_bound(stats, Bound::Min) {
-            statistics.lower_bounds.insert(name.clone(), lower);
+            statistics.lower_bounds.insert(field, lower);
         }
         if let Some(upper) = statistics_bound(stats, Bound::Max) {
-            statistics.upper_bounds.insert(name.clone(), upper);
+            statistics.upper_bounds.insert(field, upper);
         }
         if let Some(null_count) = stats.null_count_opt() {
-            statistics.null_counts.insert(name, null_count);
+            statistics.null_counts.insert(field, null_count);
         }
     }
     statistics

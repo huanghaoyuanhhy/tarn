@@ -13,6 +13,7 @@
 use tarn_core::data::DataFileInfo;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchHit, SearchQuery};
+use tarn_core::schema::{DataType, Field, FieldId};
 use tarn_core::source::SourceSpec;
 use tarn_format_parquet::ParquetScannerFactory;
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
@@ -108,17 +109,20 @@ fn build_world(rng: &mut Rng, file_count: usize, dim: usize) -> World {
         let fixture = ParquetFixture {
             columns: vec![
                 FixtureColumn {
+                    id: 1,
                     name: "n".into(),
                     values: ScalarValues::Int64(ids.clone()),
                     nullable: true,
                 },
                 FixtureColumn {
+                    id: 2,
                     name: "label".into(),
                     values: ScalarValues::String(labels.clone()),
                     nullable: true,
                 },
             ],
             vector: Some(FixtureVector {
+                id: 3,
                 name: "embedding".into(),
                 rows: vectors.clone(),
             }),
@@ -372,7 +376,14 @@ async fn engine_top_k(
     let factory = ParquetScannerFactory::new(
         store.clone(),
         ByteLimiter::new(64 * 1024 * 1024),
-        "embedding".into(),
+        Field {
+            id: FieldId(3),
+            name: "embedding".into(),
+            data_type: DataType::List {
+                element: Box::new(DataType::Float32),
+            },
+            nullable: true,
+        },
     );
     let executor = SearchExecutor::with_limits(factory, SearchLimits::default());
     executor
@@ -401,19 +412,22 @@ fn schema() -> tarn_core::schema::Schema {
     tarn_core::schema::Schema {
         fields: vec![
             tarn_core::schema::Field {
+                id: FieldId(1),
                 name: "n".into(),
-                data_type: tarn_core::schema::DataType::Int64,
+                data_type: DataType::Int64,
                 nullable: true,
             },
             tarn_core::schema::Field {
+                id: FieldId(2),
                 name: "label".into(),
-                data_type: tarn_core::schema::DataType::String,
+                data_type: DataType::String,
                 nullable: true,
             },
             tarn_core::schema::Field {
+                id: FieldId(3),
                 name: "embedding".into(),
-                data_type: tarn_core::schema::DataType::List {
-                    element: Box::new(tarn_core::schema::DataType::Float32),
+                data_type: DataType::List {
+                    element: Box::new(DataType::Float32),
                 },
                 nullable: true,
             },
@@ -537,17 +551,20 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
     let fixture = ParquetFixture {
         columns: vec![
             FixtureColumn {
+                id: 1,
                 name: "n".into(),
                 values: ScalarValues::Int64(ids),
                 nullable: true,
             },
             FixtureColumn {
+                id: 2,
                 name: "label".into(),
                 values: ScalarValues::String(labels),
                 nullable: true,
             },
         ],
         vector: Some(FixtureVector {
+            id: 3,
             name: "embedding".into(),
             rows: vectors,
         }),
@@ -558,8 +575,18 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     store.create_new("part.parquet", &bytes).await.unwrap();
 
-    let factory =
-        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), "embedding".into());
+    let factory = ParquetScannerFactory::new(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        Field {
+            id: FieldId(3),
+            name: "embedding".into(),
+            data_type: DataType::List {
+                element: Box::new(DataType::Float32),
+            },
+            nullable: true,
+        },
+    );
     let mut scanner = factory
         .open(&DataFileInfo {
             path: "part.parquet".into(),
@@ -572,19 +599,31 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
         .unwrap();
     let layout = scanner.metadata().await.unwrap();
     assert_eq!(
-        layout.row_groups[0].statistics.lower_bounds.get("n"),
+        layout.row_groups[0]
+            .statistics
+            .lower_bounds
+            .get(&FieldId(1)),
         Some(&serde_json::json!(0))
     );
     assert_eq!(
-        layout.row_groups[0].statistics.upper_bounds.get("n"),
+        layout.row_groups[0]
+            .statistics
+            .upper_bounds
+            .get(&FieldId(1)),
         Some(&serde_json::json!(3))
     );
     assert_eq!(
-        layout.row_groups[1].statistics.lower_bounds.get("n"),
+        layout.row_groups[1]
+            .statistics
+            .lower_bounds
+            .get(&FieldId(1)),
         Some(&serde_json::json!(4))
     );
     assert_eq!(
-        layout.row_groups[1].statistics.upper_bounds.get("label"),
+        layout.row_groups[1]
+            .statistics
+            .upper_bounds
+            .get(&FieldId(2)),
         Some(&serde_json::json!("apple"))
     );
 }

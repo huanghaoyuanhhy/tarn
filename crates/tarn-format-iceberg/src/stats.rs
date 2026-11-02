@@ -1,15 +1,17 @@
 //! Normalizing Iceberg schemas and manifest statistics into the format-neutral
-//! vocabulary the query layer consumes.
+//! vocabulary the query layer consumes. Field ids carry through untouched:
+//! they are the identity the read contract projects by.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use iceberg::spec::{DataFile, Datum, PrimitiveType, Schema as IcebergSchema, Type};
 use tarn_core::data::FileStatistics;
-use tarn_core::schema::{DataType, Field, Schema};
+use tarn_core::schema::{DataType, Field, FieldId, Schema};
 
 use crate::error::{ReaderError, Result};
 
-/// Map an Iceberg schema onto the format-neutral schema vocabulary.
+/// Map an Iceberg schema onto the format-neutral schema vocabulary, keeping
+/// each field's stable id — the identity files and manifests resolve by.
 ///
 /// Only the primitive types Tarn's search pipeline understands are mapped,
 /// plus `list<T>` for vector columns (the element type recurses, so
@@ -18,7 +20,8 @@ use crate::error::{ReaderError, Result};
 /// instead of being silently mistyped.
 ///
 /// # Errors
-/// `ReaderError::Unsupported` for field types outside the mapped subset.
+/// `ReaderError::Unsupported` for field types outside the mapped subset and
+/// `ReaderError::Corrupt` for a non-positive field id.
 pub fn normalize_schema(schema: &IcebergSchema) -> Result<Schema> {
     let fields = schema
         .as_struct()
@@ -30,8 +33,15 @@ pub fn normalize_schema(schema: &IcebergSchema) -> Result<Schema> {
 }
 
 fn normalize_field(field: &iceberg::spec::NestedFieldRef) -> Result<Field> {
+    if field.id <= 0 {
+        return Err(ReaderError::Corrupt(format!(
+            "field `{}` has id {}; field ids must be positive",
+            field.name, field.id
+        )));
+    }
     let data_type = normalize_type(&field.field_type)?;
     Ok(Field {
+        id: FieldId(field.id),
         name: field.name.clone(),
         data_type,
         nullable: !field.required,
@@ -69,36 +79,39 @@ fn normalize_primitive(primitive: &PrimitiveType) -> Result<DataType> {
 
 /// Extract per-file statistics for the schema's top-level fields.
 ///
-/// Bounds are keyed by field id in the manifest and reported by field name
-/// here. Bounds for fields outside the mapped schema (nested ids, columns the
-/// schema normalization skipped) are dropped: the pruning layer only reasons
-/// over fields it can name.
+/// Bounds are keyed by field id in the manifest and stay keyed by field id
+/// here — the identity that survives renames and same-named re-adds. Bounds
+/// for ids outside the schema's top-level fields (nested element ids, fields
+/// the current schema dropped) are dropped: the pruning layer only reasons
+/// over fields the snapshot schema carries.
 #[must_use]
 pub fn normalize_statistics(data_file: &DataFile, schema: &IcebergSchema) -> FileStatistics {
-    let names: HashMap<i32, String> = schema
+    let ids: HashSet<i32> = schema
         .as_struct()
         .fields()
         .iter()
-        .map(|field| (field.id, field.name.clone()))
+        .map(|field| field.id)
         .collect();
     FileStatistics {
-        lower_bounds: bounds_map(data_file.lower_bounds(), &names),
-        upper_bounds: bounds_map(data_file.upper_bounds(), &names),
+        lower_bounds: bounds_map(data_file.lower_bounds(), &ids),
+        upper_bounds: bounds_map(data_file.upper_bounds(), &ids),
         null_counts: data_file
             .null_value_counts()
             .iter()
-            .filter_map(|(id, count)| Some((names.get(id)?.clone(), *count)))
+            .filter(|(id, _)| ids.contains(id))
+            .map(|(id, count)| (FieldId(*id), *count))
             .collect(),
     }
 }
 
 fn bounds_map(
     bounds: &HashMap<i32, Datum>,
-    names: &HashMap<i32, String>,
-) -> BTreeMap<String, serde_json::Value> {
+    ids: &HashSet<i32>,
+) -> BTreeMap<FieldId, serde_json::Value> {
     bounds
         .iter()
-        .filter_map(|(id, datum)| Some((names.get(id)?.clone(), datum_to_json(datum)?)))
+        .filter(|(id, _)| ids.contains(id))
+        .filter_map(|(id, datum)| datum_to_json(datum).map(|value| (FieldId(*id), value)))
         .collect()
 }
 
@@ -194,13 +207,34 @@ mod tests {
             .expect("data file builds");
         let statistics = normalize_statistics(&data_file, &iceberg_schema);
         assert_eq!(
-            statistics.lower_bounds.get("value"),
+            statistics.lower_bounds.get(&FieldId(1)),
             Some(&serde_json::json!(2))
         );
         assert_eq!(
             statistics.lower_bounds.len(),
             1,
-            "field 99 has no mapped name"
+            "field 99 is outside the schema"
         );
+    }
+
+    #[test]
+    fn schemas_keep_field_ids_and_reject_non_positive_ones() {
+        let iceberg_schema = IcebergSchema::builder()
+            .with_fields([
+                NestedField::optional(7, "value", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("test schema builds");
+        let schema = normalize_schema(&iceberg_schema).expect("mapped schema");
+        assert_eq!(schema.fields[0].id, FieldId(7));
+
+        let zero = IcebergSchema::builder()
+            .with_fields([
+                NestedField::optional(0, "value", Type::Primitive(PrimitiveType::Long)).into(),
+            ])
+            .build()
+            .expect("test schema builds");
+        let error = normalize_schema(&zero).expect_err("non-positive id");
+        assert!(matches!(error, ReaderError::Corrupt(_)), "{error}");
     }
 }

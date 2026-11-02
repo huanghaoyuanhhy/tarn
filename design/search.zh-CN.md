@@ -142,17 +142,27 @@ Mount 以后通过列 key + 读 footer 产出同样的 `Vec<DataFileInfo>` —�
 /// 字节区间（offset/len）与用于 row-group 剪枝的类型化 min/max。
 pub fn metadata(&mut self) -> Result<FileLayout, ScanError>;
 
-/// 扫描趟：一个 row-group 切片作为 RowBatch —— 向量列加上计划点名的过滤列。
+/// 扫描趟：一个 row-group 切片作为 RowBatch —— 向量字段加上计划解析出的过滤字段。
 /// 字典编码还原为普通值；可空性显式表达。
 pub fn scan_batch(&mut self, row_group: usize, rows: Range<usize>,
                   columns: &ScanColumns) -> impl Future<Output = Result<RowBatch, ScanError>>;
 
-/// 投影趟：k 个存活行在 id 与负载列上的值。
+/// 投影趟：k 个存活行在 id 与负载字段上的值。
 pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
-                  columns: &[String]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
+                  fields: &[Field]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
 ```
 
 （确切的 async trait 形态 —— 泛型执行器上的 AFIT —— 实现时定夺；接缝保持静态分派。）
+
+**按字段 ID 投影。** 读取契约的列身份是领域 `Field`（`tarn-core`）携带的稳定字段
+ID：计划把查询里的名字对快照 schema 解析，之后扫描器收到的每个请求 —— 过滤字段、
+向量字段、投影 —— 都带着自己的 ID、当前名字、类型与可空性。这就是 Iceberg 的投影
+规则：字段 ID 在字段加入时分配且永不复用，文件按 footer 里内嵌的 ID 解析列。重命名
+在旧名字时代写下的文件里保持身份；删除后同名新增的字段拿到新 ID，旧文件答不出来 ——
+字段可空时整列返回 null（required 字段则让扫描失败，因为带默认值的加列尚不支持）。
+manifest 与 footer 统计全程按字段 ID 键控。schema 未内嵌 ID 的文件一律拒绝，而不做
+按名字的兜底。唯一的例外是 position-delete 文件：它的两列 schema 由 Iceberg 规范按
+名字固定，不存在演进问题。
 
 要紧的实现注记：
 
@@ -174,7 +184,7 @@ pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
 pub struct RowBatch {
     pub rows: Range<usize>,                // 文件内行号（内存下标）
     pub vector: VectorColumn,              // values: Vec<f32>（扁平）、每行 offsets、validity
-    pub scalars: BTreeMap<String, ScalarColumn>, // 类型化数组：Bool/I32/I64/F32/F64/Str
+    pub scalars: BTreeMap<FieldId, ScalarColumn>, // 类型化数组：Bool/I32/I64/F32/F64/Str
 }
 pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 ```
@@ -195,7 +205,8 @@ pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 - **schema 检查：**`filter` 的每个字段与 `columns` 的每项都必须命名快照 schema 中的
   字段；每个比较的 literal 必须能强转到该字段的 `DataType`（JSON 数值按类型 →
   i64/f64；`null` literal 拒收）。`is_null` / `is_not_null` 不带值，也支持 list 字段。
-  向量列在 mount 观测时已验证为 `list<float32>`。
+  向量列在 mount 观测时已验证为 `list<float32>`。解析出的字段在计划里按稳定字段 ID
+  传递（§4.3）—— 名字面向 API，ID 面向文件。
 - **id 列**解析（§9）。
 - **文件剪枝：**边界求值器（§5.1）拿 filter 对每个文件的 `FileStatistics` 求值；
   certainly-false 的文件在泵启动前丢弃。

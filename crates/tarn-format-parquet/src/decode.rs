@@ -27,10 +27,11 @@ use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescPtr;
 use parquet::util::bit_util::{BitReader, num_required_bits};
 use serde_json::Value;
+use tarn_core::schema::{DataType as DomainDataType, Field};
 use tarn_query::batch::{ScalarColumn, VectorColumn};
 use tarn_query::error::ScanError;
 
-use crate::{ParquetFileScanner, row_count};
+use crate::{ColumnIndex, ParquetFileScanner, row_count};
 
 /// A fetched column chunk masquerading as a whole file: file-absolute reads
 /// translate into the chunk's local bytes, so `SerializedPageReader` works on
@@ -680,49 +681,18 @@ fn align_rows<T: Clone>(
     Ok(rows)
 }
 
-fn find_scalar_column<'a>(
-    key: &str,
-    row_group: &'a RowGroupMetaData,
-    name: &str,
-) -> Result<(usize, &'a ColumnChunkMetaData), ScanError> {
-    row_group
-        .columns()
-        .iter()
-        .enumerate()
-        .find(|(_, column)| column.column_descr().path().parts() == [name])
-        .ok_or_else(|| ScanError::Corrupt {
-            key: key.to_owned(),
-            detail: format!("column `{name}` not found in the row group"),
-        })
-}
-
-fn find_vector_leaf<'a>(
+fn find_named_scalar_column<'a>(
     key: &str,
     row_group: &'a RowGroupMetaData,
     name: &str,
 ) -> Result<&'a ColumnChunkMetaData, ScanError> {
-    fn parts_of(column: &ColumnChunkMetaData) -> &[String] {
-        column.column_descr().path().parts()
-    }
-    if row_group
-        .columns()
-        .iter()
-        .any(|column| parts_of(column) == [name, "element"])
-    {
-        return Err(ScanError::Unsupported {
-            key: key.to_owned(),
-            detail: format!(
-                "column `{name}` uses a legacy 2-level list layout; only the standard 3-level LIST is supported"
-            ),
-        });
-    }
     row_group
         .columns()
         .iter()
-        .find(|column| parts_of(column) == [name, "list", "element"])
+        .find(|column| column.column_descr().path().parts() == [name])
         .ok_or_else(|| ScanError::Corrupt {
             key: key.to_owned(),
-            detail: format!("vector column `{name}` not found in the row group"),
+            detail: format!("column `{name}` not found in the row group"),
         })
 }
 
@@ -733,6 +703,58 @@ async fn fetch_chunk(
     let (start, len) = column.byte_range();
     let chunk = scanner.read_chunk(start, len).await?;
     Ok((chunk, start))
+}
+
+/// Files without embedded field ids cannot be projected by identity: a
+/// rename or a same-named re-add would silently bind the wrong column, so
+/// the read contract refuses them instead of falling back to names.
+fn require_field_ids(key: &str, index: &ColumnIndex) -> Result<(), ScanError> {
+    if index.id_tagged {
+        return Ok(());
+    }
+    Err(ScanError::Unsupported {
+        key: key.to_owned(),
+        detail: "file carries no embedded field ids; Tarn projects columns by field id (the Iceberg projection rule), so only files written with them are supported".into(),
+    })
+}
+
+/// All-null rows for a field a file predates; the variant follows the
+/// field's declared type. All-`None` columns evaluate identically under the
+/// filter's three-valued logic, but the declared type keeps the vocabulary
+/// typed.
+fn null_scalar_column(
+    key: &str,
+    field: &Field,
+    num_rows: usize,
+) -> Result<ScalarColumn, ScanError> {
+    Ok(match &field.data_type {
+        DomainDataType::Boolean => ScalarColumn::Bool(vec![None; num_rows]),
+        DomainDataType::Int32 => ScalarColumn::Int32(vec![None; num_rows]),
+        DomainDataType::Int64 => ScalarColumn::Int64(vec![None; num_rows]),
+        DomainDataType::Float32 => ScalarColumn::Float32(vec![None; num_rows]),
+        DomainDataType::Float64 => ScalarColumn::Float64(vec![None; num_rows]),
+        DomainDataType::String => ScalarColumn::String(vec![None; num_rows]),
+        // The plan never sends a list field to the scalar path.
+        DomainDataType::List { .. } | DomainDataType::FixedSizeList { .. } => {
+            return Err(ScanError::Unsupported {
+                key: key.to_owned(),
+                detail: format!(
+                    "field `{}` is a list field; the scalar path cannot serve it",
+                    field.name
+                ),
+            });
+        }
+    })
+}
+
+/// All-unusable rows for a vector field a file predates: with no vector
+/// present, no row can score.
+fn null_vector_column(num_rows: usize) -> VectorColumn {
+    VectorColumn {
+        offsets: vec![0; num_rows + 1],
+        values: Vec::new(),
+        validity: vec![false; num_rows],
+    }
 }
 
 /// Decode one fetched chunk into row-aligned values, nulls preserved.
@@ -755,16 +777,61 @@ fn decode_typed<T: parquet::data_type::DataType>(
     )
 }
 
-/// Decode a scalar filter column into a typed array, dispatching on the
-/// physical type the footer declares. String fields (`BYTE_ARRAY` under the
-/// Iceberg string mapping) reject non-UTF-8 bytes as corrupt.
+/// Decode one requested field's scalar column, resolving it against the file
+/// by stable field id (the footer's embedded ids). A field the file predates
+/// is served as all-null rows when it is nullable; a required field the file
+/// lacks cannot be served — added-required columns with defaults are not
+/// supported — and fails the scan.
 pub(super) async fn decode_scalar_column(
+    scanner: &ParquetFileScanner,
+    row_group: &RowGroupMetaData,
+    index: &ColumnIndex,
+    field: &Field,
+) -> Result<ScalarColumn, ScanError> {
+    let key = &scanner.key;
+    require_field_ids(key, index)?;
+    let num_rows = row_count(key, row_group.num_rows())?;
+    let column = index
+        .scalars
+        .get(&field.id)
+        .and_then(|ordinal| row_group.columns().get(*ordinal));
+    let Some(column) = column else {
+        if field.nullable {
+            return null_scalar_column(key, field, num_rows);
+        }
+        return Err(ScanError::Unsupported {
+            key: key.clone(),
+            detail: format!(
+                "required field `{}` ({}) is absent from this file; rows written before the field was added cannot serve it",
+                field.name, field.id
+            ),
+        });
+    };
+    decode_typed_column(scanner, row_group, column, field.name.as_str()).await
+}
+
+/// Decode a named scalar column; only position-delete files take this path,
+/// because their two-column schema is pinned by the Iceberg spec and carries
+/// no table evolution.
+pub(super) async fn decode_named_scalar_column(
     scanner: &ParquetFileScanner,
     row_group: &RowGroupMetaData,
     name: &str,
 ) -> Result<ScalarColumn, ScanError> {
+    let column = find_named_scalar_column(&scanner.key, row_group, name)?;
+    decode_typed_column(scanner, row_group, column, name).await
+}
+
+/// Dispatch on the physical type the footer declares. String fields
+/// (`BYTE_ARRAY` under the Iceberg string mapping) reject non-UTF-8 bytes as
+/// corrupt.
+async fn decode_typed_column(
+    scanner: &ParquetFileScanner,
+    row_group: &RowGroupMetaData,
+    column: &ColumnChunkMetaData,
+    name: &str,
+) -> Result<ScalarColumn, ScanError> {
     let key = &scanner.key;
-    let (_, column) = find_scalar_column(key, row_group, name)?;
     let (chunk, chunk_offset) = fetch_chunk(scanner, column).await?;
     let num_rows = row_count(key, row_group.num_rows())?;
 
@@ -854,14 +921,56 @@ pub(super) async fn decode_scalar_column(
     }
 }
 
-/// Reconstruct rows' vectors from the 3-level LIST def/rep structure.
+/// Reconstruct rows' vectors from the 3-level LIST def/rep structure,
+/// resolving the vector field against the file by stable field id. A field
+/// the file predates serves all-unusable rows — no vector can score, which
+/// is exactly those rows' truth; a required field the file lacks fails the
+/// scan.
 pub(super) async fn decode_vector_column(
     scanner: &ParquetFileScanner,
     row_group: &RowGroupMetaData,
-    name: &str,
+    index: &ColumnIndex,
+    vector: &Field,
 ) -> Result<VectorColumn, ScanError> {
     let key = &scanner.key;
-    let column = find_vector_leaf(key, row_group, name)?;
+    require_field_ids(key, index)?;
+    let num_rows = row_count(key, row_group.num_rows())?;
+    let Some(leaf) = index.lists.get(&vector.id) else {
+        if vector.nullable {
+            return Ok(null_vector_column(num_rows));
+        }
+        return Err(ScanError::Unsupported {
+            key: key.clone(),
+            detail: format!(
+                "required field `{}` ({}) is absent from this file; rows written before the field was added cannot serve it",
+                vector.name, vector.id
+            ),
+        });
+    };
+    // The physical name may differ from the schema's current name: files
+    // written before a rename still serve the field by its id.
+    let name = leaf.name.as_str();
+    if row_group
+        .columns()
+        .iter()
+        .any(|column| column.column_descr().path().parts() == [name, "element"])
+    {
+        return Err(ScanError::Unsupported {
+            key: key.clone(),
+            detail: format!(
+                "column `{name}` uses a legacy 2-level list layout; only the standard 3-level LIST is supported"
+            ),
+        });
+    }
+    let Some(column) = row_group.columns().get(leaf.element) else {
+        return Err(ScanError::Corrupt {
+            key: key.clone(),
+            detail: format!(
+                "vector column `{name}` leaf {} outside the row group",
+                leaf.element
+            ),
+        });
+    };
     let descr = column.column_descr_ptr();
     if descr.max_rep_level() != 1 {
         return Err(ScanError::Unsupported {
@@ -883,7 +992,6 @@ pub(super) async fn decode_vector_column(
     }
 
     let (chunk, chunk_offset) = fetch_chunk(scanner, column).await?;
-    let num_rows = row_count(key, row_group.num_rows())?;
     let decoded = read_records::<parquet::data_type::FloatType>(
         key,
         name,
