@@ -14,72 +14,57 @@ use tarn_storage::opendal::ObjectStore;
 /// exact second read keyed by the footer length field.
 const FOOTER_PROBE_BYTES: u64 = 64 * 1024;
 
-/// Read and decode a file's footer: the stored object's real size (stated,
-/// since a table format's declared size is advisory) localizes the tail, whose
-/// last bytes hold the serialized `ParquetMetaData` preceded by its length and
-/// the `PAR1` magic.
+/// Read and decode a file's footer: the object's tail, fetched as one suffix
+/// range GET so no stat precedes the read and a shorter object simply
+/// returns less. The last bytes hold the serialized `ParquetMetaData`
+/// preceded by its length and the `PAR1` magic; every offset is
+/// tail-relative, so the stored object's length is never needed.
 pub(super) async fn read_footer(
     store: &ObjectStore,
     key: &str,
 ) -> Result<ParquetMetaData, ScanError> {
-    let Some(file_size) = store.stat_size(key).await.map_err(|err| ScanError::Store {
-        key: key.to_owned(),
-        detail: err.to_string(),
-    })?
-    else {
-        // A resolved snapshot's data file vanished: external snapshot
-        // expiration deleted it mid-read (search design §4.1).
-        return Err(ScanError::Store {
-            key: key.to_owned(),
-            detail: "data file is missing from the object store".into(),
-        });
-    };
-    if file_size < 12 {
+    let mut tail = read_suffix(store, key, FOOTER_PROBE_BYTES).await?;
+    if tail.len() < 12 {
         return Err(corrupt(key, "file too small to hold a Parquet footer"));
     }
-    let probe_len = FOOTER_PROBE_BYTES.min(file_size);
-    let mut tail = read_range(store, key, file_size - probe_len, file_size).await?;
-
     let magic = tail
         .get(tail.len() - 4..)
         .ok_or_else(|| corrupt(key, "truncated footer tail"))?;
     if magic != b"PAR1" {
         return Err(corrupt(key, "missing trailing PAR1 magic"));
     }
-    let footer_len = u32::from_le_bytes(
+    let raw_len = u32::from_le_bytes(
         tail[tail.len() - 8..tail.len() - 4]
             .try_into()
             .map_err(|_| corrupt(key, "footer length field"))?,
     );
-    let fits_probe =
-        usize::try_from(footer_len).is_ok_and(|len| len.saturating_add(8) <= tail.len());
-    if !fits_probe {
-        // Metadata larger than the probe: re-read the exact span.
-        let start = file_size - 8 - u64::from(footer_len);
-        tail = read_range(store, key, start, file_size).await?;
-    }
-    let footer_len = usize::try_from(footer_len)
+    let footer_len = usize::try_from(raw_len)
         .map_err(|_| corrupt(key, "footer length exceeds the platform's address space"))?;
-    let meta_start = tail.len() - 8 - footer_len;
+    if footer_len.saturating_add(8) > tail.len() {
+        // Metadata larger than the probe: re-read the exact span. A length
+        // field pointing before the object's start is corruption, detected
+        // by the clamped read coming back short.
+        tail = read_suffix(store, key, u64::from(raw_len) + 8).await?;
+    }
+    let meta_start = tail
+        .len()
+        .checked_sub(8 + footer_len)
+        .ok_or_else(|| corrupt(key, "footer length field exceeds the file"))?;
     let bytes = &tail[meta_start..tail.len() - 8];
     ParquetMetaDataReader::decode_metadata(bytes)
         .map_err(|err| corrupt(key, format!("undecodable footer metadata: {err}")))
 }
 
-async fn read_range(
-    store: &ObjectStore,
-    key: &str,
-    start: u64,
-    end: u64,
-) -> Result<Vec<u8>, ScanError> {
-    match store.read_range(key, start, end).await {
+/// The last `len` bytes of an object, classified for the footer probe: a
+/// missing file is a vanished data file (external snapshot expiration,
+/// search design §4.1), not an outage.
+async fn read_suffix(store: &ObjectStore, key: &str, len: u64) -> Result<Vec<u8>, ScanError> {
+    match store.read_suffix(key, len).await {
         Ok(bytes) => Ok(bytes),
-        // The declared file size does not match the stored object: the
-        // manifest entry is wrong or the object was replaced.
-        Err(err) if err.is_range_not_satisfiable() => Err(corrupt(
-            key,
-            format!("declared size {end} does not match the stored object"),
-        )),
+        Err(err) if err.is_not_found() => Err(ScanError::Store {
+            key: key.to_owned(),
+            detail: "data file is missing from the object store".into(),
+        }),
         Err(err) => Err(ScanError::Store {
             key: key.to_owned(),
             detail: err.to_string(),

@@ -107,7 +107,7 @@ Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/
 - `StorageLocation` 从 `SourceSpec` 得到 bucket 和规范化 base path（`fs` 的 root 充当容器；`ram` 没有物理位置）。
 - `ObjectLocation` 表示对象 key，始终使用 `/`，与宿主操作系统无关。
 - 启动配置的 `base_path` 允许首尾 `/` 和冗余 `.` 段；Mount subpath 与对象 key 则采用严格规则，拒绝绝对路径、空段、歧义段、反斜杠、NUL 和 `..` 穿越。
-- `opendal.rs` 承载带条件写语义的 OpenDAL 对象存储，满足 catalog 记录协议的要求：S3 使用服务端 `If-None-Match: *` / `If-Match` 条件写；`ram` 和 `fs` 用锁串行化写入者（分别为进程级互斥锁和主机级文件锁），并以内容哈希 token 做比较。存储只暴露 `read`、`create_new`、`compare_and_swap` 和 `list`，没有无条件的 catalog 写。服务端条件失败会映射为 `StoreError::ConditionNotMatch`，让仓库的重试循环与后端无关。已注册 Source 的数据面 operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
+- `opendal.rs` 承载带条件写语义的 OpenDAL 对象存储，满足 catalog 记录协议的要求：S3 使用服务端 `If-None-Match: *` / `If-Match` 条件写；`ram` 和 `fs` 用锁串行化写入者（分别为进程级互斥锁和主机级文件锁），并以内容哈希 token 做比较。存储暴露读改写链路所需的带 token `read`、纯读路径使用的 `read_plain` / 区间 `read_range` / 后缀 `read_suffix` 变体（任何 GET 之前都不发 stat），以及 `create_new`、`compare_and_swap` 和 `list`；没有无条件的 catalog 写。服务端条件失败会映射为 `StoreError::ConditionNotMatch`，让仓库的重试循环与后端无关。已注册 Source 的数据面 operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
 - 由调用方解析物理位置；查询层不得接收或处理 Source 凭证。
 
 `OpenDAL` SDK 由此处率先引入，背后是真实、经过测试的条件写客户端；数据面读取客户端在实现后再加入。

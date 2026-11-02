@@ -128,10 +128,10 @@ impl IcebergReader {
         let hint = metadata_dir.join(VERSION_HINT_FILE).map_err(|err| {
             ReaderError::Corrupt(format!("invalid `{VERSION_HINT_FILE}` key: {err}"))
         })?;
-        let Some(bytes) = self.store.read(hint.as_str()).await? else {
+        let Some(bytes) = self.store.read_plain(hint.as_str()).await? else {
             return Err(ReaderError::TableNotFound(table_root.to_owned()));
         };
-        let version = std::str::from_utf8(&bytes.bytes)
+        let version = std::str::from_utf8(&bytes)
             .ok()
             .and_then(|text| text.trim().parse::<u64>().ok())
             .ok_or_else(|| ReaderError::Corrupt(format!("unparseable `{VERSION_HINT_FILE}`")))?;
@@ -141,15 +141,15 @@ impl IcebergReader {
 
     /// Read and parse the metadata document.
     async fn load_metadata(&self, key: &ObjectLocation) -> Result<TableMetadata> {
-        let Some(stored) = self.store.read(key.as_str()).await? else {
+        let Some(bytes) = self.store.read_plain(key.as_str()).await? else {
             return Err(ReaderError::TableNotFound(key.as_str().to_owned()));
         };
-        if stored.bytes.len() > 2 && stored.bytes[0] == 0x1F && stored.bytes[1] == 0x8B {
+        if bytes.len() > 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
             return Err(ReaderError::Unsupported(
                 "gzip-compressed metadata documents are not supported yet".into(),
             ));
         }
-        serde_json::from_slice::<TableMetadata>(&stored.bytes).map_err(|err| {
+        serde_json::from_slice::<TableMetadata>(&bytes).map_err(|err| {
             ReaderError::Corrupt(format!("metadata `{}` is not valid: {err}", key.as_str()))
         })
     }
@@ -168,12 +168,12 @@ impl IcebergReader {
             .resolver
             .resolve_uri(snapshot.manifest_list())
             .map_err(|err| corrupt_reference("manifest list", err))?;
-        let stored = self
+        let list_bytes = self
             .store
-            .read(list_key.as_str())
+            .read_plain(list_key.as_str())
             .await?
             .ok_or_else(|| ReaderError::ObjectNotFound(list_key.as_str().to_owned()))?;
-        let list = ManifestList::parse_with_version(&stored.bytes, metadata.format_version())
+        let list = ManifestList::parse_with_version(&list_bytes, metadata.format_version())
             .map_err(|err| ReaderError::from_iceberg(&err))?;
 
         let mut files = Vec::new();
@@ -194,12 +194,12 @@ impl IcebergReader {
                 .resolver
                 .resolve_uri(&manifest_file.manifest_path)
                 .map_err(|err| corrupt_reference("manifest", err))?;
-            let stored = self
+            let manifest_bytes = self
                 .store
-                .read(manifest_key.as_str())
+                .read_plain(manifest_key.as_str())
                 .await?
                 .ok_or_else(|| ReaderError::ObjectNotFound(manifest_key.as_str().to_owned()))?;
-            let manifest = Manifest::parse_avro(&stored.bytes)
+            let manifest = Manifest::parse_avro(&manifest_bytes)
                 .map_err(|err| ReaderError::from_iceberg(&err))?;
             for entry in manifest.entries() {
                 if !entry.is_alive() || entry.data_file().content_type() != DataContentType::Data {
@@ -257,13 +257,13 @@ impl IcebergReader {
             .resolver
             .resolve_uri(manifest_path)
             .map_err(|err| corrupt_reference("manifest", err))?;
-        let stored = self
+        let manifest_bytes = self
             .store
-            .read(manifest_key.as_str())
+            .read_plain(manifest_key.as_str())
             .await?
             .ok_or_else(|| ReaderError::ObjectNotFound(manifest_key.as_str().to_owned()))?;
         let manifest =
-            Manifest::parse_avro(&stored.bytes).map_err(|err| ReaderError::from_iceberg(&err))?;
+            Manifest::parse_avro(&manifest_bytes).map_err(|err| ReaderError::from_iceberg(&err))?;
         let mut deletes = Vec::new();
         for entry in manifest.entries() {
             if !entry.is_alive() {

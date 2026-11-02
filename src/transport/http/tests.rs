@@ -693,7 +693,6 @@ async fn search_returns_ranked_hits_with_payload_columns() {
     // the counters mirror the scan's pruning decisions.
     assert!(body["io"]["object_gets"].as_u64().unwrap() >= 2, "{body}");
     assert!(body["io"]["range_gets"].as_u64().unwrap() >= 2, "{body}");
-    assert!(body["io"]["head_stats"].as_u64().unwrap() >= 1, "{body}");
     assert!(body["io"]["bytes_read"].as_u64().unwrap() > 0, "{body}");
     assert_eq!(body["counters"]["files_total"], 1);
     assert_eq!(body["counters"]["files_scanned"], 1);

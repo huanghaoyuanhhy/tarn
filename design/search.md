@@ -427,9 +427,10 @@ above) and `io` — the object reads the request issued against its Source.
 The meter lives at the storage adapter boundary (`ObjectStore::with_meter`):
 one meter per request covers both the resolution's table-metadata reads and
 the scan's data reads; catalog record reads are fixed per-request overhead
-and stay unmetered. `io` splits whole-object GETs (`object_gets`), byte-range
-GETs (`range_gets`), HEAD requests (`head_stats`, including the ETag-pinning
-stat a native full read issues first) and returned `bytes_read`. Request
+and stay unmetered. `io` splits whole-object GETs (`object_gets`) and
+byte-range GETs (`range_gets`) and carries the returned `bytes_read`. No
+HEAD requests are issued: pure reads take plain GETs, and the Parquet footer
+probe is a suffix range. Request
 counts cover issued requests whether or not they succeeded — a missing
 object still costs a round trip — while bytes accumulate only for returned
 data. `took_ms` rides along.

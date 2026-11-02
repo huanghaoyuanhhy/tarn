@@ -348,10 +348,10 @@ metric，不属于引擎。
 `counters`（上面的剪枝与扫描工作量）和 `io` —— 请求对其 Source 发起的对象读。
 计量器位于存储适配层边界（`ObjectStore::with_meter`）：每请求一个计量器，同时
 覆盖解析阶段的表元数据读取和扫描阶段的数据读取；catalog 记录读取是每请求的固定
-开销，不计量。`io` 区分整对象 GET（`object_gets`）、字节范围 GET
-（`range_gets`）、HEAD 请求（`head_stats`，含原生后端整读先发的 ETag 钉住
-stat）与返回的 `bytes_read`。请求计数覆盖所有已发起的请求（对象缺失也要一次
-往返），字节数只累计实际返回的数据。响应同时带 `took_ms`。
+开销，不计量。`io` 区分整对象 GET（`object_gets`）与字节范围 GET
+（`range_gets`），并携带返回的 `bytes_read`。不发起任何 HEAD：纯读路径直接整
+对象 GET，Parquet footer 探测用后缀 range。请求计数覆盖所有已发起的请求（对象
+缺失也要一次往返），字节数只累计实际返回的数据。响应同时带 `took_ms`。
 
 ## 12. 测试
 

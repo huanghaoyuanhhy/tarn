@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use opendal::BytesRange;
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
 use opendal::{Error, ErrorKind, Operator};
@@ -79,15 +80,15 @@ pub enum StoreError {
 }
 
 impl StoreError {
-    /// Whether the backend rejected the requested byte range because it
-    /// exceeds the object's length. Range readers (the Parquet footer probe)
-    /// use this to classify a declared size that does not match the stored
-    /// object as corrupt data rather than an outage.
+    /// Whether the object does not exist. Range readers classify this as a
+    /// vanished data file rather than an outage: a resolved snapshot promised
+    /// the file, and external snapshot expiration deleted it mid-read
+    /// (search design §4.1).
     #[must_use]
-    pub fn is_range_not_satisfiable(&self) -> bool {
+    pub fn is_not_found(&self) -> bool {
         matches!(
             self,
-            Self::Backend(err) if err.kind() == ErrorKind::RangeNotSatisfied
+            Self::Backend(err) if err.kind() == ErrorKind::NotFound
         )
     }
 }
@@ -157,13 +158,11 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
 ///
 /// Request counters cover issued requests whether or not they succeeded (a
 /// missing object still costs a round trip); bytes accumulate only for
-/// returned data. On native backends a full read issues its ETag-pinning
-/// stat before the GET, so its HEAD lands in `head_stats`.
+/// returned data.
 #[derive(Debug, Default)]
 pub struct ReadMeter {
     object_gets: AtomicUsize,
     range_gets: AtomicUsize,
-    head_stats: AtomicUsize,
     bytes_read: AtomicU64,
 }
 
@@ -174,7 +173,6 @@ impl ReadMeter {
         ObjectReads {
             object_gets: self.object_gets.load(Ordering::Relaxed),
             range_gets: self.range_gets.load(Ordering::Relaxed),
-            head_stats: self.head_stats.load(Ordering::Relaxed),
             bytes_read: self.bytes_read.load(Ordering::Relaxed),
         }
     }
@@ -185,10 +183,6 @@ impl ReadMeter {
 
     fn bump_range_get(&self) {
         self.range_gets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn bump_head(&self) {
-        self.head_stats.fetch_add(1, Ordering::Relaxed);
     }
 
     fn add_bytes(&self, bytes: usize) {
@@ -299,7 +293,11 @@ impl ObjectStore {
         self.meter.as_deref()
     }
 
-    /// Read an object with a token that is guaranteed to match `bytes`.
+    /// Read an object with a token that is guaranteed to match `bytes` — the
+    /// read-modify-write primitive, whose token replays in
+    /// [`Self::compare_and_swap`]. Pure-read paths use [`Self::read_plain`]
+    /// instead: nothing follows them with a conditional write, so pinning an
+    /// `ETag` would only add a round trip.
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
@@ -311,9 +309,6 @@ impl ObjectStore {
                 // state. Pin the read to the stat'ed ETag and retry when a
                 // concurrent commit slips in between the two calls.
                 for _ in 0..READ_RACE_ATTEMPTS {
-                    if let Some(meter) = self.meter() {
-                        meter.bump_head();
-                    }
                     let metadata = match operator.stat(key).await {
                         Ok(metadata) => metadata,
                         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -376,6 +371,43 @@ impl ObjectStore {
         }
     }
 
+    /// Read an object's bytes when nothing follows with a conditional write:
+    /// entity GETs, listings and table-format metadata chains. A plain GET is
+    /// atomic — the backend serves exactly one committed version — so the
+    /// returned bytes are consistent on their own; which committed version a
+    /// read lands on under a concurrent writer is the eventual consistency
+    /// these paths already accept. Native backends issue one GET instead of
+    /// the stat-plus-conditional-GET pair [`Self::read`] needs to bind a
+    /// replayable token.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
+    pub async fn read_plain(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        let _lease = match &*self.inner {
+            StoreInner::Guarded(GuardedStore { guard, .. }) => Some(guard.shared().await?),
+            StoreInner::Native(_) => None,
+        };
+        if let Some(meter) = self.meter() {
+            meter.bump_get();
+        }
+        let read = match &*self.inner {
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator.read(key).await
+            }
+        };
+        match read {
+            Ok(buffer) => {
+                let bytes = buffer.to_vec();
+                if let Some(meter) = self.meter() {
+                    meter.add_bytes(bytes.len());
+                }
+                Ok(Some(bytes))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     /// Read a byte range of an object. The data plane's range-read primitive:
     /// Parquet footers and column chunks are fetched as `read_range` GETs
     /// instead of whole-object reads.
@@ -407,31 +439,35 @@ impl ObjectStore {
         Ok(bytes)
     }
 
-    /// The stored object's length, or `None` when the object is missing.
-    /// Range readers use it instead of trusting a table format's declared
-    /// file size, which is advisory and can drift from the stored bytes.
+    /// Read the last `len` bytes of an object — a suffix range GET, issued as
+    /// one request; a shorter object simply returns all of its bytes. The
+    /// data plane's footer probe fetches a file's tail this way, so locating
+    /// the tail needs no length and no preceding stat.
+    ///
+    /// A missing object is a backend `NotFound` error, since range reads
+    /// target data files that a resolved snapshot already promises to exist.
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures.
-    pub async fn stat_size(&self, key: &str) -> Result<Option<u64>, StoreError> {
+    pub async fn read_suffix(&self, key: &str, len: u64) -> Result<Vec<u8>, StoreError> {
+        let options = ReadOptions {
+            range: BytesRange::suffix(len),
+            ..ReadOptions::default()
+        };
         if let Some(meter) = self.meter() {
-            meter.bump_head();
+            meter.bump_range_get();
         }
-        match &*self.inner {
-            StoreInner::Native(operator) => match operator.stat(key).await {
-                Ok(metadata) => Ok(Some(metadata.content_length())),
-                Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err.into()),
-            },
+        let bytes = match &*self.inner {
+            StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
             StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.shared().await?;
-                match operator.stat(key).await {
-                    Ok(metadata) => Ok(Some(metadata.content_length())),
-                    Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
-                    Err(err) => Err(err.into()),
-                }
+                operator.read_options(key, options).await?.to_vec()
             }
+        };
+        if let Some(meter) = self.meter() {
+            meter.add_bytes(bytes.len());
         }
+        Ok(bytes)
     }
 
     /// List every object key under `prefix`, recursively. Used by catalog
@@ -644,9 +680,32 @@ mod tests {
             store.read_range("data/blob", 254, 256).await.unwrap(),
             [254, 255]
         );
-        // An end beyond the object length is rejected, not clamped; range
-        // callers (the footer probe) stat the object first.
+        // An end beyond the object length is rejected, not clamped; callers
+        // that want the tail regardless of length use `read_suffix`.
         assert!(store.read_range("data/blob", 250, 1000).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn read_suffix_returns_the_tail_clamped_to_the_length() {
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        store
+            .create_new("data/blob", &(0u8..=255).collect::<Vec<u8>>())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store.read_suffix("data/blob", 4).await.unwrap(),
+            [252, 253, 254, 255]
+        );
+        // A suffix beyond the object length returns the whole object, the
+        // clamping the footer probe relies on for small files.
+        assert_eq!(
+            store.read_suffix("data/blob", 1000).await.unwrap().len(),
+            256
+        );
+
+        let err = store.read_suffix("nope", 16).await.unwrap_err();
+        assert!(err.is_not_found(), "{err}");
     }
 
     #[tokio::test]
@@ -673,6 +732,7 @@ mod tests {
             store.read_range("data/blob", 6, 13).await.unwrap(),
             b"parquet".to_vec()
         );
+        assert_eq!(store.read_suffix("data/blob", 5).await.unwrap(), b"world");
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -691,16 +751,17 @@ mod tests {
         metered.create_new("data/blob", &[0u8; 128]).await.unwrap();
 
         metered.read("data/blob").await.unwrap().unwrap();
+        metered.read_plain("data/blob").await.unwrap().unwrap();
         metered.read_range("data/blob", 0, 16).await.unwrap();
-        metered.stat_size("data/blob").await.unwrap();
+        metered.read_suffix("data/blob", 16).await.unwrap();
         // A read of a missing object still issues its request.
         metered.read("nope").await.unwrap();
+        assert!(metered.read_plain("nope").await.unwrap().is_none());
 
         let reads = meter.snapshot();
-        assert_eq!(reads.object_gets, 2);
-        assert_eq!(reads.range_gets, 1);
-        assert_eq!(reads.head_stats, 1);
-        assert_eq!(reads.bytes_read, 128 + 16);
+        assert_eq!(reads.object_gets, 4);
+        assert_eq!(reads.range_gets, 2);
+        assert_eq!(reads.bytes_read, 128 + 128 + 16 + 16);
     }
 
     #[tokio::test]

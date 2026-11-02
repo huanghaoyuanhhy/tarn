@@ -185,14 +185,13 @@ where
             Err(StoreError::ConditionNotMatch) => {
                 let stored = self
                     .store
-                    .read(CATALOG_DESCRIPTOR_KEY)
+                    .read_plain(CATALOG_DESCRIPTOR_KEY)
                     .await?
                     .ok_or_else(|| RepoError::Corrupt {
                         key: CATALOG_DESCRIPTOR_KEY.into(),
                         detail: "descriptor vanished after a create race".into(),
                     })?;
-                let existing: CatalogDescriptor =
-                    decode_json(CATALOG_DESCRIPTOR_KEY, &stored.bytes)?;
+                let existing: CatalogDescriptor = decode_json(CATALOG_DESCRIPTOR_KEY, &stored)?;
                 if existing.schema_version != CATALOG_DESCRIPTOR_SCHEMA_VERSION {
                     return Err(RepoError::UnsupportedSchema(existing.schema_version));
                 }
@@ -207,10 +206,10 @@ where
     /// # Errors
     /// Returns `RepoError::NotFound` for a missing or tombstoned entity.
     pub(crate) async fn get_record(&self, key: &str) -> Result<EntityRecord<K::Spec>, RepoError> {
-        let Some(stored) = self.store.read(key).await? else {
+        let Some(bytes) = self.store.read_plain(key).await? else {
             return Err(RepoError::NotFound);
         };
-        let record = decode_record::<K>(key, &stored.bytes, &self.vault)?;
+        let record = decode_record::<K>(key, &bytes, &self.vault)?;
         if record.is_deleted() {
             return Err(RepoError::NotFound);
         }
@@ -237,10 +236,10 @@ where
                 continue;
             };
             // Re-read the object: it may have changed since the listing.
-            let Some(stored) = self.store.read(&key).await? else {
+            let Some(bytes) = self.store.read_plain(&key).await? else {
                 continue;
             };
-            let record = decode_record::<K>(&key, &stored.bytes, &self.vault)?;
+            let record = decode_record::<K>(&key, &bytes, &self.vault)?;
             if record.is_deleted() {
                 continue;
             }
