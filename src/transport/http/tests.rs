@@ -687,6 +687,21 @@ async fn search_returns_ranked_hits_with_payload_columns() {
     assert!(body["took_ms"].is_number());
     assert_eq!(body["returned_hits"], 2);
 
+    // The response carries the request's loss vector (search design §11):
+    // Iceberg resolution (manifest list, manifest) and the parquet scanner
+    // (footer probe, column chunks) all read through the metered store, and
+    // the counters mirror the scan's pruning decisions.
+    assert!(body["io"]["object_gets"].as_u64().unwrap() >= 2, "{body}");
+    assert!(body["io"]["range_gets"].as_u64().unwrap() >= 2, "{body}");
+    assert!(body["io"]["head_stats"].as_u64().unwrap() >= 1, "{body}");
+    assert!(body["io"]["bytes_read"].as_u64().unwrap() > 0, "{body}");
+    assert_eq!(body["counters"]["files_total"], 1);
+    assert_eq!(body["counters"]["files_scanned"], 1);
+    assert_eq!(body["counters"]["row_groups_total"], 1);
+    assert_eq!(body["counters"]["row_groups_scanned"], 1);
+    assert_eq!(body["counters"]["rows_scanned"], 3);
+    assert_eq!(body["counters"]["rows_selected"], 3);
+
     let hits = body["hits"].as_array().unwrap();
     // No non-nullable string field exists: the id falls back to the locator.
     assert_eq!(hits[0]["id"], "table/data/part-a.parquet#0");

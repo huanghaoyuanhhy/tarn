@@ -6,6 +6,7 @@
 //! failures (a missing record, catalog faults) onto HTTP statuses. This
 //! module moves into the planned namespace crate when routing lands.
 
+use std::sync::Arc;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
@@ -17,7 +18,7 @@ use tarn_format_parquet::ParquetScannerFactory;
 use tarn_query::scan::{ByteLimiter, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
 use tarn_storage::data_plane::DataPlane;
-use tarn_storage::opendal::{ObjectStore, StoreError};
+use tarn_storage::opendal::{ObjectStore, ReadMeter, StoreError};
 
 /// A resolved mount: the published record plus the on-read observation of
 /// the table it names.
@@ -80,6 +81,20 @@ impl MountService {
     /// `NotFound` for missing mounts and `Repo` for catalog failures; these
     /// are request-level and never carry observed state.
     pub async fn view(&self, path: &MountPath) -> Result<MountView, MountError> {
+        // The mount GET does not publish read accounting; observation still
+        // runs through the same metered seam as search.
+        self.view_metered(path, Arc::new(ReadMeter::default()))
+            .await
+    }
+
+    /// [`Self::view`] with the observation's object reads counted into
+    /// `meter` (search design §11). Search resolves through this so one
+    /// request's meter covers its table-metadata reads too.
+    async fn view_metered(
+        &self,
+        path: &MountPath,
+        meter: Arc<ReadMeter>,
+    ) -> Result<MountView, MountError> {
         let entity = self
             .catalog
             .mounts()
@@ -91,8 +106,8 @@ impl MountService {
             })?;
 
         let observation = match entity.spec.format {
-            TableFormat::Iceberg => self.observe(&entity).await.map(Some),
-            TableFormat::Auto => match self.observe(&entity).await {
+            TableFormat::Iceberg => self.observe(&entity, Arc::clone(&meter)).await.map(Some),
+            TableFormat::Auto => match self.observe(&entity, Arc::clone(&meter)).await {
                 // `auto` means "detect": a subpath without Iceberg metadata is
                 // simply not an Iceberg table, not a broken mount.
                 Err(MountError::TableNotFound(_)) => Ok(None),
@@ -124,13 +139,21 @@ impl MountService {
 
     /// Observe the mount's table: resolve the Source record, read the current
     /// snapshot and check the declared vector column against its schema.
-    async fn observe(&self, entity: &MountEntity) -> Result<TableSnapshot, MountError> {
-        let snapshot = self.current_snapshot(entity).await?;
+    async fn observe(
+        &self,
+        entity: &MountEntity,
+        meter: Arc<ReadMeter>,
+    ) -> Result<TableSnapshot, MountError> {
+        let snapshot = self.current_snapshot(entity, meter).await?;
         validate_vector_column(&entity.spec, &snapshot)?;
         Ok(snapshot)
     }
 
-    async fn current_snapshot(&self, entity: &MountEntity) -> Result<TableSnapshot, MountError> {
+    async fn current_snapshot(
+        &self,
+        entity: &MountEntity,
+        meter: Arc<ReadMeter>,
+    ) -> Result<TableSnapshot, MountError> {
         let source = self
             .catalog
             .sources()
@@ -140,7 +163,7 @@ impl MountService {
                 RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
                 other => MountError::Repo(other),
             })?;
-        let store = self.data_plane.store(&source.spec)?;
+        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
         let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let reader = IcebergReader::new(store, resolver);
         reader
@@ -151,14 +174,19 @@ impl MountService {
 
     /// Resolve a mount for search: like [`MountService::view`], but the
     /// observed table state must exist — observed failures fail the request
-    /// instead of riding inside the view (search design §10).
+    /// instead of riding inside the view (search design §10). The
+    /// resolution's table-metadata reads count into `meter`.
     ///
     /// # Errors
     /// Request-level failures (`NotFound`, catalog faults) and every observed
     /// failure: a missing table, a missing Source, an invalid vector column,
     /// corrupt metadata or an unreachable store.
-    pub async fn resolve_search(&self, path: &MountPath) -> Result<ResolvedMount, MountError> {
-        let view = self.view(path).await?;
+    pub async fn resolve_search(
+        &self,
+        path: &MountPath,
+        meter: Arc<ReadMeter>,
+    ) -> Result<ResolvedMount, MountError> {
+        let view = self.view_metered(path, meter).await?;
         let entity = &view.entity;
         let snapshot = match view.observation {
             Ok(Some(snapshot)) => snapshot,
@@ -281,7 +309,11 @@ impl SearchService {
         path: &MountPath,
         query: &SearchQuery,
     ) -> Result<EngineResponse, SearchServiceError> {
-        let mount = self.mounts.resolve_search(path).await?;
+        // One meter per request: the table-metadata reads during resolution
+        // and the data reads during execution both count into it, and the
+        // response publishes the totals (search design §11).
+        let meter = Arc::new(ReadMeter::default());
+        let mount = self.mounts.resolve_search(path, Arc::clone(&meter)).await?;
         let limits = SearchLimits::default();
         // The scanner resolves every column by stable field id; the vector
         // field rides in with its full identity. Resolution already validated
@@ -296,10 +328,15 @@ impl SearchService {
                 ))
             })?
             .clone();
-        let factory =
-            ParquetScannerFactory::new(mount.store.clone(), self.limiter.clone(), vector_field);
+        let scan_source = mount.scan_source();
+        let factory = ParquetScannerFactory::new(
+            mount.store.with_meter(Arc::clone(&meter)),
+            self.limiter.clone(),
+            vector_field,
+        );
         let executor = SearchExecutor::with_limits(factory, limits);
-        let response = executor.search(&mount.scan_source(), query).await?;
+        let mut response = executor.search(&scan_source, query).await?;
+        response.io = meter.snapshot();
         Ok(response)
     }
 }
@@ -448,7 +485,10 @@ mod tests {
         let error = service.view(&path).await.unwrap().observation.unwrap_err();
         assert!(matches!(error, MountError::Unsupported(_)), "{error}");
         // …while search refuses the request instead of returning deleted rows.
-        let Err(error) = service.resolve_search(&path).await else {
+        let Err(error) = service
+            .resolve_search(&path, Arc::new(ReadMeter::default()))
+            .await
+        else {
             panic!("search must refuse tables with equality deletes");
         };
         assert!(matches!(error, MountError::Unsupported(_)), "{error}");
@@ -464,7 +504,10 @@ mod tests {
             .await;
         let path = register_iceberg_mount(&service, "embedding").await;
 
-        let mount = service.resolve_search(&path).await.unwrap();
+        let mount = service
+            .resolve_search(&path, Arc::new(ReadMeter::default()))
+            .await
+            .unwrap();
         assert_eq!(mount.position_deletes.len(), 1);
         assert_eq!(
             mount.position_deletes[0].path,

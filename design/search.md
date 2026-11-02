@@ -417,10 +417,22 @@ shape. Flagged in §15 in case the monitoring argument should win here too.
 ## 11. Observability
 
 One `tracing` span per query with counters: `files_total/files_scanned`,
-`row_groups_scanned`, `rows_scanned/rows_selected`, `bytes_read`, phase
-timings (plan/scan/merge/project), plus `took_ms` in the response. No
-per-request cache state is authoritative, per the architecture doc — counters
-only.
+`row_groups_scanned`, `rows_scanned/rows_selected`, phase timings
+(plan/scan/merge/project). No per-request cache state is authoritative, per
+the architecture doc — counters only.
+
+The response carries the request's loss vector, the input a future
+cost-based optimizer reads back: `counters` (the pruning and scan work
+above) and `io` — the object reads the request issued against its Source.
+The meter lives at the storage adapter boundary (`ObjectStore::with_meter`):
+one meter per request covers both the resolution's table-metadata reads and
+the scan's data reads; catalog record reads are fixed per-request overhead
+and stay unmetered. `io` splits whole-object GETs (`object_gets`), byte-range
+GETs (`range_gets`), HEAD requests (`head_stats`, including the ETag-pinning
+stat a native full read issues first) and returned `bytes_read`. Request
+counts cover issued requests whether or not they succeeded — a missing
+object still costs a round trip — while bytes accumulate only for returned
+data. `took_ms` rides along.
 
 ## 12. Testing
 

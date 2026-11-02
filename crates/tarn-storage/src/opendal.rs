@@ -15,11 +15,13 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
 use opendal::{Error, ErrorKind, Operator};
 use sha2::{Digest, Sha256};
+use tarn_core::io::ObjectReads;
 use tarn_core::source::{Credentials, SourceSpec};
 use tokio::sync::Mutex;
 
@@ -147,6 +149,54 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
     }
 }
 
+/// Counts one request's object-store read traffic at this crate's boundary —
+/// the loss signal a future cost-based optimizer consumes (search design
+/// §11). Attach one meter per request via [`ObjectStore::with_meter`]; every
+/// read through that handle counts into it, while other handles sharing the
+/// same backend stay uncounted.
+///
+/// Request counters cover issued requests whether or not they succeeded (a
+/// missing object still costs a round trip); bytes accumulate only for
+/// returned data. On native backends a full read issues its ETag-pinning
+/// stat before the GET, so its HEAD lands in `head_stats`.
+#[derive(Debug, Default)]
+pub struct ReadMeter {
+    object_gets: AtomicUsize,
+    range_gets: AtomicUsize,
+    head_stats: AtomicUsize,
+    bytes_read: AtomicU64,
+}
+
+impl ReadMeter {
+    /// The totals counted so far.
+    #[must_use]
+    pub fn snapshot(&self) -> ObjectReads {
+        ObjectReads {
+            object_gets: self.object_gets.load(Ordering::Relaxed),
+            range_gets: self.range_gets.load(Ordering::Relaxed),
+            head_stats: self.head_stats.load(Ordering::Relaxed),
+            bytes_read: self.bytes_read.load(Ordering::Relaxed),
+        }
+    }
+
+    fn bump_get(&self) {
+        self.object_gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn bump_range_get(&self) {
+        self.range_gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn bump_head(&self) {
+        self.head_stats.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn add_bytes(&self, bytes: usize) {
+        self.bytes_read
+            .fetch_add(u64::try_from(bytes).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+}
+
 /// Object storage for catalog metadata with conditional-write semantics.
 ///
 /// Cheaply cloneable: clones share one backend and one write guard, so a
@@ -155,6 +205,7 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
 #[derive(Clone)]
 pub struct ObjectStore {
     inner: Arc<StoreInner>,
+    meter: Option<Arc<ReadMeter>>,
 }
 
 enum StoreInner {
@@ -229,7 +280,23 @@ impl ObjectStore {
         };
         Ok(Self {
             inner: Arc::new(inner),
+            meter: None,
         })
+    }
+
+    /// A handle sharing this store's backend whose reads count into `meter`.
+    /// The meter is per handle, so one request attaches its own and reads
+    /// through other handles of the same backend stay uncounted.
+    #[must_use]
+    pub fn with_meter(&self, meter: Arc<ReadMeter>) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            meter: Some(meter),
+        }
+    }
+
+    fn meter(&self) -> Option<&ReadMeter> {
+        self.meter.as_deref()
     }
 
     /// Read an object with a token that is guaranteed to match `bytes`.
@@ -244,6 +311,9 @@ impl ObjectStore {
                 // state. Pin the read to the stat'ed ETag and retry when a
                 // concurrent commit slips in between the two calls.
                 for _ in 0..READ_RACE_ATTEMPTS {
+                    if let Some(meter) = self.meter() {
+                        meter.bump_head();
+                    }
                     let metadata = match operator.stat(key).await {
                         Ok(metadata) => metadata,
                         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
@@ -259,8 +329,14 @@ impl ObjectStore {
                         if_match: Some(etag.clone()),
                         ..ReadOptions::default()
                     };
+                    if let Some(meter) = self.meter() {
+                        meter.bump_get();
+                    }
                     match operator.read_options(key, options).await {
                         Ok(buffer) => {
+                            if let Some(meter) = self.meter() {
+                                meter.add_bytes(buffer.len());
+                            }
                             return Ok(Some(StoredObject {
                                 bytes: buffer.to_vec(),
                                 token: StoreToken::from_etag(etag),
@@ -279,8 +355,16 @@ impl ObjectStore {
             }
             StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.shared().await?;
+                if let Some(meter) = self.meter() {
+                    meter.bump_get();
+                }
                 let bytes = match operator.read(key).await {
-                    Ok(buffer) => buffer.to_vec(),
+                    Ok(buffer) => {
+                        if let Some(meter) = self.meter() {
+                            meter.add_bytes(buffer.len());
+                        }
+                        buffer.to_vec()
+                    }
                     Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
                     Err(err) => return Err(err.into()),
                 };
@@ -307,13 +391,20 @@ impl ObjectStore {
             range: (start..end).into(),
             ..ReadOptions::default()
         };
-        match &*self.inner {
-            StoreInner::Native(operator) => Ok(operator.read_options(key, options).await?.to_vec()),
+        if let Some(meter) = self.meter() {
+            meter.bump_range_get();
+        }
+        let bytes = match &*self.inner {
+            StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
             StoreInner::Guarded(GuardedStore { operator, guard }) => {
                 let _lease = guard.shared().await?;
-                Ok(operator.read_options(key, options).await?.to_vec())
+                operator.read_options(key, options).await?.to_vec()
             }
+        };
+        if let Some(meter) = self.meter() {
+            meter.add_bytes(bytes.len());
         }
+        Ok(bytes)
     }
 
     /// The stored object's length, or `None` when the object is missing.
@@ -323,6 +414,9 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures.
     pub async fn stat_size(&self, key: &str) -> Result<Option<u64>, StoreError> {
+        if let Some(meter) = self.meter() {
+            meter.bump_head();
+        }
         match &*self.inner {
             StoreInner::Native(operator) => match operator.stat(key).await {
                 Ok(metadata) => Ok(Some(metadata.content_length())),
@@ -587,5 +681,44 @@ mod tests {
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
         let err = store.read_range("nope", 0, 10).await.unwrap_err();
         assert!(matches!(err, StoreError::Backend(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn meter_counts_issued_reads_and_returned_bytes() {
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        let meter = Arc::new(ReadMeter::default());
+        let metered = store.with_meter(Arc::clone(&meter));
+        metered.create_new("data/blob", &[0u8; 128]).await.unwrap();
+
+        metered.read("data/blob").await.unwrap().unwrap();
+        metered.read_range("data/blob", 0, 16).await.unwrap();
+        metered.stat_size("data/blob").await.unwrap();
+        // A read of a missing object still issues its request.
+        metered.read("nope").await.unwrap();
+
+        let reads = meter.snapshot();
+        assert_eq!(reads.object_gets, 2);
+        assert_eq!(reads.range_gets, 1);
+        assert_eq!(reads.head_stats, 1);
+        assert_eq!(reads.bytes_read, 128 + 16);
+    }
+
+    #[tokio::test]
+    async fn meters_are_per_handle() {
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        let first = Arc::new(ReadMeter::default());
+        let second = Arc::new(ReadMeter::default());
+        let metered = store.with_meter(Arc::clone(&first));
+        let other = store.with_meter(Arc::clone(&second));
+
+        metered.read("nothing").await.unwrap();
+        other.read("nothing").await.unwrap();
+
+        assert_eq!(first.snapshot().object_gets, 1);
+        assert_eq!(second.snapshot().object_gets, 1);
+        // The plain handle shares the backend but counts nowhere.
+        store.read("nothing").await.unwrap();
+        assert_eq!(first.snapshot().object_gets, 1);
+        assert_eq!(second.snapshot().object_gets, 1);
     }
 }

@@ -6,6 +6,7 @@
 
 use serde::Serialize;
 use tarn_catalog::repository::{MountEntity, SourceEntity};
+use tarn_core::io::ObjectReads;
 use tarn_core::mount::{CachePolicy, TableFormat, VectorSchema};
 use tarn_core::schema::DataType;
 
@@ -224,12 +225,27 @@ pub struct TableStatsResponse {
 
 /// The search response (MVP design §3.3): native-metric scores, hits ordered
 /// best first. `returned_hits` is the length of `hits` (at most `top_k`), not
-/// the number of matching rows.
+/// the number of matching rows. `counters` and `io` are the request's loss
+/// vector (search design §11) — pruning and scan work on one side, the
+/// object-store reads the scan cost on the other — for load analysis today
+/// and a cost-based optimizer later.
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
     pub took_ms: u64,
     pub returned_hits: usize,
+    pub io: ObjectReads,
+    pub counters: CountersResponse,
     pub hits: Vec<SearchHitResponse>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CountersResponse {
+    pub files_total: usize,
+    pub files_scanned: usize,
+    pub row_groups_total: usize,
+    pub row_groups_scanned: usize,
+    pub rows_scanned: usize,
+    pub rows_selected: usize,
 }
 
 /// One hit: the id column's value (or the row locator), the metric's native
@@ -247,6 +263,15 @@ impl SearchResponse {
         Self {
             took_ms: response.took_ms,
             returned_hits: response.returned_hits,
+            io: response.io,
+            counters: CountersResponse {
+                files_total: response.counters.files_total,
+                files_scanned: response.counters.files_scanned,
+                row_groups_total: response.counters.row_groups_total,
+                row_groups_scanned: response.counters.row_groups_scanned,
+                rows_scanned: response.counters.rows_scanned,
+                rows_selected: response.counters.rows_selected,
+            },
             hits: response
                 .hits
                 .into_iter()

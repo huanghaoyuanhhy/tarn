@@ -340,9 +340,18 @@ metric，不属于引擎。
 ## 11. 可观测性
 
 每查询一个 `tracing` span 带计数：`files_total/files_scanned`、
-`row_groups_scanned`、`rows_scanned/rows_selected`、`bytes_read`、阶段耗时
-（plan/scan/merge/project），响应带 `took_ms`。按架构文档，任何每请求缓存状态都
-不是权威态 —— 只做计数。
+`row_groups_scanned`、`rows_scanned/rows_selected`、阶段耗时
+（plan/scan/merge/project）。按架构文档，任何每请求缓存状态都不是权威态 ——
+只做计数。
+
+响应携带本次请求的 loss 向量，即未来基于代价的优化器（CBO）读回的输入：
+`counters`（上面的剪枝与扫描工作量）和 `io` —— 请求对其 Source 发起的对象读。
+计量器位于存储适配层边界（`ObjectStore::with_meter`）：每请求一个计量器，同时
+覆盖解析阶段的表元数据读取和扫描阶段的数据读取；catalog 记录读取是每请求的固定
+开销，不计量。`io` 区分整对象 GET（`object_gets`）、字节范围 GET
+（`range_gets`）、HEAD 请求（`head_stats`，含原生后端整读先发的 ETag 钉住
+stat）与返回的 `bytes_read`。请求计数覆盖所有已发起的请求（对象缺失也要一次
+往返），字节数只累计实际返回的数据。响应同时带 `took_ms`。
 
 ## 12. 测试
 

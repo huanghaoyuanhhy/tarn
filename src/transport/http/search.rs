@@ -40,6 +40,10 @@ pub async fn post_search(
         mount = %path,
         took_ms = response.took_ms,
         hits = response.returned_hits,
+        object_gets = response.io.object_gets,
+        range_gets = response.io.range_gets,
+        head_stats = response.io.head_stats,
+        bytes_read = response.io.bytes_read,
         "search request served"
     );
     Ok(Json(SearchResponse::of(response)))

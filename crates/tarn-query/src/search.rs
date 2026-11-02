@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 use tarn_core::data::DataFileInfo;
+use tarn_core::io::ObjectReads;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{SearchHit, SearchQuery};
 use tarn_core::schema::Field;
@@ -27,12 +28,18 @@ use crate::topk::TopK;
 /// A search response: native-metric scores (L2 distances are reported as
 /// positive, lower-is-better values), hits ordered best first. `returned_hits`
 /// is the number of hits in this response (at most `top_k`), not the number of
-/// rows that matched the filter.
+/// rows that matched the filter. `counters` and `io` are the request's loss
+/// vector (search design §11): pruning and scan work, and the object-store
+/// reads the scan cost — what a future cost-based optimizer reads back.
 #[derive(Debug)]
 pub struct SearchResponse {
     pub took_ms: u64,
     pub returned_hits: usize,
     pub hits: Vec<SearchHit>,
+    pub counters: Counters,
+    /// Object-store read traffic. Execution never sees storage: the
+    /// composition site that owns the metered store fills this in.
+    pub io: ObjectReads,
 }
 
 /// The brute-force vector scan executor, generic over the scanner factory so
@@ -158,28 +165,13 @@ where
 
         let hits = self.project(source, &plan, top).await?;
         let took_ms = elapsed_ms(started);
-        span.record("took_ms", took_ms);
-        span.record("files_total", counters.files_total);
-        span.record("files_scanned", counters.files_scanned);
-        span.record("row_groups_scanned", counters.row_groups_scanned);
-        span.record("rows_scanned", counters.rows_scanned);
-        span.record("rows_selected", counters.rows_selected);
-        span.record("hits", hits.len());
-        tracing::info!(
-            parent: &span,
-            took_ms,
-            files_total = counters.files_total,
-            files_scanned = counters.files_scanned,
-            row_groups_scanned = counters.row_groups_scanned,
-            rows_scanned = counters.rows_scanned,
-            rows_selected = counters.rows_selected,
-            hits = hits.len(),
-            "search completed"
-        );
+        summarize(&span, &counters, took_ms, hits.len());
         Ok(SearchResponse {
             took_ms,
             returned_hits: hits.len(),
             hits,
+            counters,
+            io: ObjectReads::default(),
         })
     }
 
@@ -312,6 +304,28 @@ where
 
 fn locator_id(path: &str, row: usize) -> String {
     format!("{path}#{row}")
+}
+
+/// Record the finished query's counters onto its span and log the summary.
+fn summarize(span: &tracing::Span, counters: &Counters, took_ms: u64, hits: usize) {
+    span.record("took_ms", took_ms);
+    span.record("files_total", counters.files_total);
+    span.record("files_scanned", counters.files_scanned);
+    span.record("row_groups_scanned", counters.row_groups_scanned);
+    span.record("rows_scanned", counters.rows_scanned);
+    span.record("rows_selected", counters.rows_selected);
+    span.record("hits", hits);
+    tracing::info!(
+        parent: span,
+        took_ms,
+        files_total = counters.files_total,
+        files_scanned = counters.files_scanned,
+        row_groups_scanned = counters.row_groups_scanned,
+        rows_scanned = counters.rows_scanned,
+        rows_selected = counters.rows_selected,
+        hits,
+        "search completed"
+    );
 }
 
 /// One data file's position-deleted rows, ascending and deduped: the entries

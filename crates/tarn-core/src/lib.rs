@@ -4,6 +4,7 @@
 //! HTTP frameworks, or async runtimes.
 
 pub mod data;
+pub mod io;
 pub mod mount;
 pub mod query;
 pub mod schema;
