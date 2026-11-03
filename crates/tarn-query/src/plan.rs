@@ -328,6 +328,7 @@ mod tests {
                 vector_schema: VectorSchema {
                     column: "embedding".into(),
                     metric: DistanceMetric::Cosine,
+                    dimension: 3,
                 },
                 id_column: id_column.map(str::to_owned),
                 cache_policy: CachePolicy {

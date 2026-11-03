@@ -37,11 +37,15 @@ impl MountSpec {
     ///
     /// # Errors
     /// Returns `InvalidMountSpec` for a malformed subpath, an empty vector
-    /// column or id column, or an out-of-range cache TTL.
+    /// column or id column, a non-positive dimension, or an out-of-range
+    /// cache TTL.
     pub fn validate(&self) -> Result<(), InvalidMountSpec> {
         validate_subpath(&self.subpath)?;
         if self.vector_schema.column.trim().is_empty() {
             return Err(InvalidMountSpec::VectorColumn);
+        }
+        if self.vector_schema.dimension == 0 {
+            return Err(InvalidMountSpec::Dimension);
         }
         if self
             .id_column
@@ -85,6 +89,8 @@ pub enum InvalidMountSpec {
     Subpath,
     #[error("vector_schema.column must be a non-empty field name")]
     VectorColumn,
+    #[error("vector_schema.dimension must be a positive dimension count")]
+    Dimension,
     #[error("id_column must be a non-empty field name")]
     IdColumn,
     #[error(
@@ -109,6 +115,10 @@ pub struct VectorSchema {
     pub column: String,
     #[serde(default)]
     pub metric: DistanceMetric,
+    /// The dimension every stored vector and every query vector must carry.
+    /// Search rejects a wrong-length query at resolution time, before the
+    /// Source or table metadata is read.
+    pub dimension: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -310,6 +320,7 @@ mod tests {
             vector_schema: VectorSchema {
                 column: "embedding".into(),
                 metric: DistanceMetric::Cosine,
+                dimension: 3,
             },
             id_column: None,
             cache_policy: CachePolicy {
@@ -350,10 +361,21 @@ mod tests {
             vector_schema: VectorSchema {
                 column: "  ".into(),
                 metric: DistanceMetric::Cosine,
+                dimension: 3,
             },
             ..spec("a")
         };
         assert_eq!(no_column.validate(), Err(InvalidMountSpec::VectorColumn));
+
+        let zero_dimension = MountSpec {
+            vector_schema: VectorSchema {
+                column: "embedding".into(),
+                metric: DistanceMetric::Cosine,
+                dimension: 0,
+            },
+            ..spec("a")
+        };
+        assert_eq!(zero_dimension.validate(), Err(InvalidMountSpec::Dimension));
 
         let bad_ttl = MountSpec {
             cache_policy: CachePolicy {

@@ -347,6 +347,7 @@ fn source(store: &FakeStore, metric: DistanceMetric) -> ScanSource {
             vector_schema: VectorSchema {
                 column: "embedding".into(),
                 metric,
+                dimension: 3,
             },
             id_column: Some("label".into()),
             cache_policy: CachePolicy {

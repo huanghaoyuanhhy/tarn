@@ -35,6 +35,7 @@ fn mount_spec(subpath: &str) -> MountSpec {
         vector_schema: VectorSchema {
             column: "embedding".into(),
             metric: DistanceMetric::Cosine,
+            dimension: 3,
         },
         id_column: None,
         cache_policy: CachePolicy {

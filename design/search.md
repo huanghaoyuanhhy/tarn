@@ -13,8 +13,8 @@ Inputs that already exist:
 
 - `SearchQuery { vector, top_k, filter, columns }` and the `Filter` AST
   (`tarn-core/query.rs`), plus `SearchHit { id, score, fields }`.
-- `MountSpec.vector_schema` (`VectorSchema { column, metric }`, metric = cosine
-  default, l2, ip) and `CachePolicy` (`tarn-core/mount.rs`).
+- `MountSpec.vector_schema` (`VectorSchema { column, metric, dimension }`,
+  metric = cosine default, l2, ip) and `CachePolicy` (`tarn-core/mount.rs`).
 - `IcebergReader::current_snapshot` → `TableSnapshot { schema, data_files }`
   with per-file `FileStatistics` (min/max bounds, null counts) — the pruning
   substrate.
@@ -256,8 +256,11 @@ every failure here is request-level (400):
   file's `FileStatistics`; certainly-false files are dropped before the pump.
 - **Row-group pruning:** the same evaluator over footer min/max inside the
   per-file task.
-- **Dimension check** happens on the first decoded batch (an Iceberg
-  `list<float32>` carries no length): query length ≠ row dimension → 400.
+- **Dimension check:** the query's length is checked against the mount's
+  declared `vector_schema.dimension` at resolution time, before any table
+  metadata is read (§4.1). The scan additionally checks each decoded row
+  against the same declaration (an Iceberg `list<float32>` carries no length):
+  query length ≠ declared dimension → 400, row dimension ≠ declared → 400.
 
 ### 5.1 Bounds evaluator (one evaluator, two granularities)
 
@@ -465,12 +468,14 @@ data. `took_ms` rides along.
 
 ## 14. Index plane integration
 
-The seam is chosen so the future index plane changes the source, not the
-engine: an immutable segment (vectors + precomputed norms + per-segment
-manifest) implements the same scanner contract; segment selection replaces
-file pruning; the `current` pointer CAS provides freshness the way snapshot
-resolution does here. Brute force remains the fallback engine and the
-correctness oracle for index-backed serving. Detailed in a future document.
+The index plane plugs into candidate generation and reuses filter semantics,
+exact distance kernels, Top-K and late projection. `FileScanner` continues to
+serve Parquet scans and source-row fetching. Each query pins a source snapshot
+and the mount's index manifest, partitions its search scope by coverage, and
+merges refined ANN candidates with exact scans over uncovered data. Validated
+immutable artifacts are published through mount-record CAS. Brute force remains
+the fallback and correctness oracle. See the [index implementation plan](index.md)
+for field hints, publication and delivery phases.
 
 ## 15. Open questions
 

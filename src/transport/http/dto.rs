@@ -188,11 +188,13 @@ fn observation_phase(err: &MountError) -> &'static str {
         MountError::InvalidMount(_) => "invalid",
         MountError::Store(_) => "unreachable",
         // Request-level failures never reach the status channel (`view`
-        // fails the request for a missing record and catalog faults), so
-        // they can only land here as a bug; classify them as `error` too.
+        // fails the request for a missing record and catalog faults, search
+        // rejects a dimension mismatch before observing anything), so they
+        // can only land here as a bug; classify them as `error` too.
         MountError::Corrupt(_)
         | MountError::Unsupported(_)
         | MountError::NotFound
+        | MountError::DimensionMismatch { .. }
         | MountError::Repo(_) => "error",
     }
 }

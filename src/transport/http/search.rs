@@ -55,6 +55,11 @@ fn search_error(err: SearchServiceError) -> ApiError {
             crate::service::MountError::NotFound | crate::service::MountError::TableNotFound(_) => {
                 ApiError::NotFound(mount_err.to_string())
             }
+            // The query, not the mount, is at fault: a wrong-length vector is
+            // rejected before the Source or table metadata is read.
+            crate::service::MountError::DimensionMismatch { .. } => {
+                ApiError::InvalidInput(mount_err.to_string())
+            }
             crate::service::MountError::SourceMissing(_) | crate::service::MountError::Store(_) => {
                 ApiError::Unavailable(mount_err.to_string())
             }

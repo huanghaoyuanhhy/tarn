@@ -367,7 +367,7 @@ async fn engine_top_k(
         })
         .collect();
     let source = ScanSource {
-        spec: spec(metric),
+        spec: spec(metric, query.vector.len() as u32),
         snapshot_id: Some(1),
         schema: schema(),
         files,
@@ -392,7 +392,7 @@ async fn engine_top_k(
         .map(|response| response.hits)
 }
 
-fn spec(metric: DistanceMetric) -> tarn_core::mount::MountSpec {
+fn spec(metric: DistanceMetric, dimension: u32) -> tarn_core::mount::MountSpec {
     tarn_core::mount::MountSpec {
         source: tarn_core::source::SourceName::new("lake").unwrap(),
         subpath: String::new(),
@@ -400,6 +400,7 @@ fn spec(metric: DistanceMetric) -> tarn_core::mount::MountSpec {
         vector_schema: tarn_core::mount::VectorSchema {
             column: "embedding".into(),
             metric,
+            dimension,
         },
         id_column: None,
         cache_policy: tarn_core::mount::CachePolicy {

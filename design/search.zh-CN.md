@@ -12,8 +12,8 @@
 
 - `SearchQuery { vector, top_k, filter, columns }` 与 `Filter` AST
   （`tarn-core/query.rs`），以及 `SearchHit { id, score, fields }`。
-- `MountSpec.vector_schema`（`VectorSchema { column, metric }`，metric =
-  cosine 默认、l2、ip）与 `CachePolicy`（`tarn-core/mount.rs`）。
+- `MountSpec.vector_schema`（`VectorSchema { column, metric, dimension }`，
+  metric = cosine 默认、l2、ip）与 `CachePolicy`（`tarn-core/mount.rs`）。
 - `IcebergReader::current_snapshot` → `TableSnapshot { schema, data_files }`
   附带文件级 `FileStatistics`（min/max 边界、null 计数）—— 剪枝的原料。
 
@@ -211,8 +211,9 @@ pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 - **文件剪枝：**边界求值器（§5.1）拿 filter 对每个文件的 `FileStatistics` 求值；
   certainly-false 的文件在泵启动前丢弃。
 - **row-group 剪枝：**同一求值器在文件任务内对 footer min/max 求值。
-- **维度检查**发生在首个解码批次（Iceberg 的 `list<float32>` 不携带长度）：查询长度
-  ≠ 行维度 → 400。
+- **维度检查**：查询长度在解析期即与 mount 声明的 `vector_schema.dimension`
+  比对，先于任何表元数据读取（§4.1）；扫描期再对每个解码行检查同一声明（Iceberg
+  的 `list<float32>` 不携带长度）：查询长度 ≠ 声明维度 → 400，行维度 ≠ 声明 → 400。
 
 ### 5.1 边界求值器（一个求值器，两种粒度）
 
@@ -377,10 +378,11 @@ metric，不属于引擎。
 
 ## 14. 索引平面接入
 
-接缝的选法让未来的索引平面只换源头、不换引擎：不可变 segment（向量 + 预计算范数 +
-每 segment manifest）实现同一个扫描器契约；segment 选择取代文件剪枝；`current`
-指针 CAS 提供新鲜度，正如本设计的快照解析。暴力扫描留作回退引擎与索引服务的正确性
-oracle。细节见未来文档。
+索引平面通过候选生成接口接入，复用过滤语义、精确距离、Top-K 和延迟投影。
+`FileScanner` 继续负责 Parquet 扫描和回表。查询固定源快照与 mount 引用的索引
+manifest，根据 coverage 划分索引搜索与补扫范围；ANN 候选精排后与扫描结果合并。
+不可变产物经验证后，通过 mount 记录 CAS 发布。暴力扫描保留为回退路径与正确性
+oracle。字段提示、发布协议及分阶段交付见[索引实现计划](index.zh-CN.md)。
 
 ## 15. 存疑项
 

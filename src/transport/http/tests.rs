@@ -239,7 +239,7 @@ fn mount_body(source: &str) -> Value {
         "source": source,
         "subpath": "finance/quarterly_reports",
         "format": "parquet",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     })
 }
@@ -360,6 +360,7 @@ async fn mount_crud_round_trip_over_http() {
     );
     assert_eq!(body["vector_schema"]["column"], "embedding");
     assert_eq!(body["vector_schema"]["metric"], "cosine");
+    assert_eq!(body["vector_schema"]["dimension"], 3);
     assert_eq!(body["cache_policy"]["metadata_ttl_seconds"], 300);
 
     let (status, body) = send(&app, "GET", "/v1/mounts/finance/reports", None).await;
@@ -375,7 +376,7 @@ async fn mount_crud_round_trip_over_http() {
     let update = json!({
         "source": "s3-prod",
         "subpath": "finance/other",
-        "vector_schema": { "column": "embedding", "metric": "l2" },
+        "vector_schema": { "column": "embedding", "metric": "l2", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": -1 }
     });
     let (status, body) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(update)).await;
@@ -456,32 +457,44 @@ async fn invalid_mount_requests_map_to_400() {
         // Unknown fields are rejected.
         json!({
             "source": "s3-prod", "subpath": "x",
-            "vector_schema": { "column": "v" },
+            "vector_schema": { "column": "v", "dimension": 3 },
             "cache_policy": { "metadata_ttl_seconds": 1 },
             "unknown": true
         }),
         // TTL below -1 is out of range.
         json!({
             "source": "s3-prod",
-            "vector_schema": { "column": "v" },
+            "vector_schema": { "column": "v", "dimension": 3 },
             "cache_policy": { "metadata_ttl_seconds": -2 }
         }),
         // Blank vector column.
         json!({
             "source": "s3-prod",
-            "vector_schema": { "column": " " },
+            "vector_schema": { "column": " ", "dimension": 3 },
             "cache_policy": { "metadata_ttl_seconds": 1 }
         }),
         // Absolute subpath.
         json!({
             "source": "s3-prod", "subpath": "/abs",
-            "vector_schema": { "column": "v" },
+            "vector_schema": { "column": "v", "dimension": 3 },
             "cache_policy": { "metadata_ttl_seconds": 1 }
         }),
         // Traversal subpath.
         json!({
             "source": "s3-prod", "subpath": "a/../b",
-            "vector_schema": { "column": "v" },
+            "vector_schema": { "column": "v", "dimension": 3 },
+            "cache_policy": { "metadata_ttl_seconds": 1 }
+        }),
+        // The declared dimension is required.
+        json!({
+            "source": "s3-prod",
+            "vector_schema": { "column": "v", "metric": "cosine" },
+            "cache_policy": { "metadata_ttl_seconds": 1 }
+        }),
+        // …and must be positive.
+        json!({
+            "source": "s3-prod",
+            "vector_schema": { "column": "v", "dimension": 0 },
             "cache_policy": { "metadata_ttl_seconds": 1 }
         }),
     ] {
@@ -509,7 +522,7 @@ async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
         "source": "lake",
         "subpath": "table",
         "format": "iceberg",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     let (status, _) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
@@ -546,7 +559,7 @@ async fn iceberg_mount_get_publishes_resolution_failures_under_status() {
             "source": "lake",
             "subpath": "table",
             "format": format,
-            "vector_schema": { "column": column, "metric": "cosine" },
+            "vector_schema": { "column": column, "metric": "cosine", "dimension": 3 },
             "cache_policy": { "metadata_ttl_seconds": 300 }
         })
     };
@@ -671,7 +684,7 @@ async fn search_returns_ranked_hits_with_payload_columns() {
         "source": "lake",
         "subpath": "table",
         "format": "iceberg",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     let (status, _) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
@@ -781,7 +794,7 @@ async fn search_filters_rows_and_uses_the_id_column() {
         "source": "lake",
         "subpath": "table",
         "format": "iceberg",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "id_column": "label",
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
@@ -807,7 +820,7 @@ async fn search_filters_rows_and_uses_the_id_column() {
         "source": "lake",
         "subpath": "table",
         "format": "iceberg",
-        "vector_schema": { "column": "embedding", "metric": "l2" },
+        "vector_schema": { "column": "embedding", "metric": "l2", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     send(&app, "PUT", "/v1/mounts/l2", Some(mount_l2)).await;
@@ -838,7 +851,7 @@ async fn search_errors_follow_the_design_categories() {
         "source": "lake",
         "subpath": "table",
         "format": "iceberg",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
@@ -847,7 +860,7 @@ async fn search_errors_follow_the_design_categories() {
         "source": "lake",
         "subpath": "elsewhere",
         "format": "auto",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     send(&app, "PUT", "/v1/mounts/pending", Some(mount)).await;
@@ -856,7 +869,7 @@ async fn search_errors_follow_the_design_categories() {
         "source": "lake",
         "subpath": "table",
         "format": "parquet",
-        "vector_schema": { "column": "embedding", "metric": "cosine" },
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
         "cache_policy": { "metadata_ttl_seconds": 300 }
     });
     send(&app, "PUT", "/v1/mounts/raw", Some(mount)).await;
@@ -922,14 +935,14 @@ async fn search_errors_follow_the_design_categories() {
     let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(bad_null)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    // Dimension mismatch → 400.
+    // Dimension mismatch → 400, at resolution time: the wrong-length query is
+    // checked against the mount's declaration before any table metadata read.
     let wrong_dim = json!({ "vector": [1.0, 0.0], "top_k": 1 });
     let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(wrong_dim)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert!(
-        body["message"].as_str().unwrap().contains("dimensions"),
-        "{body}"
-    );
+    let message = body["message"].as_str().unwrap();
+    assert!(message.contains("2 dimensions"), "{body}");
+    assert!(message.contains("declares 3"), "{body}");
 
     // top_k must be positive.
     let zero_k = json!({ "vector": [1.0, 0.0, 0.0], "top_k": 0 });

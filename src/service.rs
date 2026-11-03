@@ -44,6 +44,8 @@ pub enum MountError {
     TableNotFound(String),
     #[error("invalid mount: {0}")]
     InvalidMount(String),
+    #[error("query vector has {query} dimensions but the mount declares {declared}")]
+    DimensionMismatch { declared: u32, query: usize },
     #[error("corrupt table metadata: {0}")]
     Corrupt(String),
     #[error("{0}")]
@@ -203,17 +205,22 @@ impl MountService {
     /// built here, and execution scans data through the same handle, which
     /// [`ResolvedMount`] carries. Nothing downstream re-resolves the Source,
     /// so a re-registration mid-request cannot make one request read metadata
-    /// through one Source configuration and data through another. Observed
-    /// failures fail the request instead of riding inside a view (§10). The
-    /// resolution's object reads count into `meter`.
+    /// through one Source configuration and data through another. The query's
+    /// dimension is checked against the mount's declaration right after the
+    /// record read, so a wrong-length query costs one catalog read and never
+    /// touches the Source or table metadata. Observed failures fail the
+    /// request instead of riding inside a view (§10). The resolution's object
+    /// reads count into `meter`.
     ///
     /// # Errors
-    /// Request-level failures (`NotFound`, catalog faults) and every observed
+    /// Request-level failures (`NotFound`, catalog faults, a query whose
+    /// dimension contradicts the mount's declaration) and every observed
     /// failure: a missing table, a missing Source, an invalid vector column,
     /// corrupt metadata or an unreachable store.
     pub async fn resolve_search(
         &self,
         path: &MountPath,
+        query: &SearchQuery,
         meter: Arc<ReadMeter>,
     ) -> Result<ResolvedMount, MountError> {
         let entity = self
@@ -225,6 +232,13 @@ impl MountService {
                 RepoError::NotFound => MountError::NotFound,
                 other => MountError::Repo(other),
             })?;
+        let declared = entity.spec.vector_schema.dimension;
+        if declared as usize != query.vector.len() {
+            return Err(MountError::DimensionMismatch {
+                declared,
+                query: query.vector.len(),
+            });
+        }
         // Formats with no reader are refused before the Source is touched,
         // matching `view`, which has nothing to observe for them.
         if matches!(
@@ -341,7 +355,10 @@ impl SearchService {
         // and the data reads during execution both count into it, and the
         // response publishes the totals (search design §11).
         let meter = Arc::new(ReadMeter::default());
-        let mount = self.mounts.resolve_search(path, Arc::clone(&meter)).await?;
+        let mount = self
+            .mounts
+            .resolve_search(path, query, Arc::clone(&meter))
+            .await?;
         let limits = SearchLimits::default();
         // The scanner resolves every column by stable field id; the vector
         // field rides in with its full identity. Resolution already validated
@@ -418,6 +435,7 @@ mod tests {
             vector_schema: VectorSchema {
                 column: column.into(),
                 metric: DistanceMetric::Cosine,
+                dimension: 3,
             },
             id_column: None,
             cache_policy: CachePolicy {
@@ -442,6 +460,15 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|duration| duration.as_secs())
             .unwrap_or_default()
+    }
+
+    fn query(vector: &[f32]) -> SearchQuery {
+        SearchQuery {
+            vector: vector.to_vec(),
+            top_k: std::num::NonZeroUsize::new(1).unwrap(),
+            filter: None,
+            columns: Vec::new(),
+        }
     }
 
     #[tokio::test]
@@ -498,6 +525,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_dimension_queries_fail_before_the_source_is_touched() {
+        let service = ram_service();
+        // The table is deliberately never seeded: a resolution that reached
+        // the store would fail with TableNotFound first, so DimensionMismatch
+        // proves the check runs right after the mount-record read.
+        let path = register_iceberg_mount(&service, "embedding").await;
+
+        let Err(error) = service
+            .resolve_search(&path, &query(&[0.1, 0.2]), Arc::new(ReadMeter::default()))
+            .await
+        else {
+            panic!("a wrong-length query must fail resolution");
+        };
+        assert!(
+            matches!(
+                error,
+                MountError::DimensionMismatch {
+                    declared: 3,
+                    query: 2
+                }
+            ),
+            "{error}"
+        );
+        // An empty vector is a dimension mismatch too, not a scan-time fault.
+        let Err(error) = service
+            .resolve_search(&path, &query(&[]), Arc::new(ReadMeter::default()))
+            .await
+        else {
+            panic!("an empty query vector must fail resolution");
+        };
+        assert!(
+            matches!(
+                error,
+                MountError::DimensionMismatch {
+                    declared: 3,
+                    query: 0
+                }
+            ),
+            "{error}"
+        );
+    }
+
+    #[tokio::test]
     async fn tables_with_equality_deletes_fail_search_resolution() {
         let service = ram_service();
         let store = service.test_store(&SourceSpec::Ram).unwrap();
@@ -512,7 +582,11 @@ mod tests {
         assert!(matches!(error, MountError::Unsupported(_)), "{error}");
         // …while search refuses the request instead of returning deleted rows.
         let Err(error) = service
-            .resolve_search(&path, Arc::new(ReadMeter::default()))
+            .resolve_search(
+                &path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::new(ReadMeter::default()),
+            )
             .await
         else {
             panic!("search must refuse tables with equality deletes");
@@ -531,7 +605,11 @@ mod tests {
         let path = register_iceberg_mount(&service, "embedding").await;
 
         let mount = service
-            .resolve_search(&path, Arc::new(ReadMeter::default()))
+            .resolve_search(
+                &path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::new(ReadMeter::default()),
+            )
             .await
             .unwrap();
         assert_eq!(mount.position_deletes.len(), 1);

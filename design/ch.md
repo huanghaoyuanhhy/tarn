@@ -153,7 +153,8 @@ PUT /v1/mounts/finance/reports
   "format": "iceberg",
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": {
     "metadata_ttl_seconds": 300
@@ -168,6 +169,7 @@ PUT /v1/mounts/finance/reports
 - `format`（可选）：`iceberg`、`parquet`、`milvus_backup` 或 `auto`。
 - `vector_schema.column`：目标向量列的名称。
 - `vector_schema.metric`：`cosine`（默认）、`l2` 或 `ip`（Inner Product，内积）。
+- `vector_schema.dimension`：向量列承载的维度；必填且为正数。查询向量长度与之不符时在解析期立即拒绝，不会读取任何表元数据。
 - `cache_policy.metadata_ttl_seconds`：元数据缓存 TTL，单位为秒；`-1` 表示静态固定，不自动过期。
 
 响应（`201 Created`）：
@@ -181,7 +183,8 @@ PUT /v1/mounts/finance/reports
   "status": { "phase": "published" },
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
@@ -223,7 +226,8 @@ GET /v1/mounts/{*path}
   },
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
@@ -248,7 +252,7 @@ GET /v1/mounts
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
     "status": { "phase": "published" },
-    "vector_schema": { "column": "embedding", "metric": "cosine" },
+    "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,

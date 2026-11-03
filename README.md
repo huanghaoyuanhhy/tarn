@@ -181,7 +181,8 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
     "format": "iceberg",
     "vector_schema": {
       "column": "embedding",
-      "metric": "cosine"
+      "metric": "cosine",
+      "dimension": 3
     },
     "cache_policy": {
       "metadata_ttl_seconds": 300
@@ -198,7 +199,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   "subpath": "finance/quarterly_reports",
   "format": "iceberg",
   "status": { "phase": "ready" },
-  "vector_schema": { "column": "embedding", "metric": "cosine" },
+  "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
@@ -206,7 +207,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 }
 ```
 
-`subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
+`subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. `vector_schema.dimension` declares the vector length the column carries; it is required, and a query whose vector has a different length is rejected with `400 Bad Request` at resolution time, before any table metadata is read. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
 
 `GET /v1/mounts/{*path}` keeps the published mapping at the top level and puts the observed table state under `status` (the Kubernetes status analogue), computed on read from object storage and never persisted: `status.phase` is always present, while `status.snapshot_id`, `status.schema` (rendered field types such as `list[float32]`), and `status.stats` (`total_data_files`, `total_records`) appear for formats with a reader. An `iceberg` mount whose subpath holds no table answers `404 Not Found`, and a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`. `DELETE` answers `204 No Content` and replaces the record with a tombstone. Re-mounting a deleted path replaces the tombstone with a new revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
 

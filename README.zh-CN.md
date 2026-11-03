@@ -180,7 +180,8 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
     "format": "iceberg",
     "vector_schema": {
       "column": "embedding",
-      "metric": "cosine"
+      "metric": "cosine",
+      "dimension": 3
     },
     "cache_policy": {
       "metadata_ttl_seconds": 300
@@ -197,7 +198,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   "subpath": "finance/quarterly_reports",
   "format": "iceberg",
   "status": { "phase": "ready" },
-  "vector_schema": { "column": "embedding", "metric": "cosine" },
+  "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
@@ -205,7 +206,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 }
 ```
 
-`subpath` 可省略，默认为 Source 根路径；必须是相对路径，且不含空段、`.` 或 `..`。`format` 支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`（默认）；距离度量支持 `cosine`（默认）、`l2` 和 `ip`。`metadata_ttl_seconds` 为 `-1` 表示元数据固定缓存、不过期。逻辑路径必须规范：不含空段、`.` 或 `..`，也不允许尾部斜杠。
+`subpath` 可省略，默认为 Source 根路径；必须是相对路径，且不含空段、`.` 或 `..`。`format` 支持 `iceberg`、`parquet`、`milvus_backup` 和 `auto`（默认）；距离度量支持 `cosine`（默认）、`l2` 和 `ip`。`vector_schema.dimension` 声明向量列的维度：必填，查询向量长度与之不符时在解析期立即返回 `400 Bad Request`，不会读取任何表元数据。`metadata_ttl_seconds` 为 `-1` 表示元数据固定缓存、不过期。逻辑路径必须规范：不含空段、`.` 或 `..`，也不允许尾部斜杠。
 
 `GET /v1/mounts/{*path}` 把已发布的映射信息留在顶层，观测到的表状态放进 `status` 子对象（对应 Kubernetes 的 status）：读取时从对象存储现算、不落盘。`status.phase` 始终存在；`status.snapshot_id`、`status.schema`（渲染后的字段类型，如 `list[float32]`）和 `status.stats`（`total_data_files`、`total_records`）只在有读取器的格式上出现。`iceberg` mount 的 subpath 下没有表时返回 `404 Not Found`，向量列不是表 schema 中的 `list<float32>` 字段时返回 `400 Bad Request`。`DELETE` 返回 `204 No Content` 并用 tombstone 替换记录。重新挂载已删除的路径会用新 revision 替换 tombstone；Mount 只保存 Source 的逻辑名称——之后删除 Source 并不会事务性地删除其 Mount（见 [Catalog 设计](design/catalog.zh-CN.md)）。
 

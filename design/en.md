@@ -153,7 +153,8 @@ Request body:
   "format": "iceberg",
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": {
     "metadata_ttl_seconds": 300
@@ -168,6 +169,7 @@ Field definitions:
 - `format` (optional): `iceberg`, `parquet`, `milvus_backup`, or `auto`.
 - `vector_schema.column`: name of the target vector column.
 - `vector_schema.metric`: `cosine` (default), `l2`, or `ip` (inner product).
+- `vector_schema.dimension`: the vector length the column carries; required and positive. A query whose vector has a different length is rejected at resolution time, before any table metadata is read.
 - `cache_policy.metadata_ttl_seconds`: metadata cache TTL in seconds; `-1` pins the metadata statically without automatic expiration.
 
 Response (`201 Created`):
@@ -181,7 +183,8 @@ Response (`201 Created`):
   "status": { "phase": "published" },
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
@@ -223,7 +226,8 @@ Returns `200 OK` with the published mapping plus, under `status`, the observed t
   },
   "vector_schema": {
     "column": "embedding",
-    "metric": "cosine"
+    "metric": "cosine",
+    "dimension": 3
   },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
@@ -248,7 +252,7 @@ Returns `200 OK` with a JSON array of every active mount, ordered by logical pat
     "subpath": "finance/quarterly_reports",
     "format": "iceberg",
     "status": { "phase": "published" },
-    "vector_schema": { "column": "embedding", "metric": "cosine" },
+    "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
     "cache_policy": { "metadata_ttl_seconds": 300 },
     "revision": "8f14e45fceea167a5a36dedd4bea2543",
     "created_at": 1793404800,
