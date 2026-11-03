@@ -149,21 +149,32 @@ where
                 let mut counters = Counters::default();
                 let top = scan::scan_file(&mut task, &mut counters).await;
                 drop(permit);
-                (top, counters)
+                (top, counters, file_idx, task.scanner)
             });
         }
 
         let mut top = TopK::new(plan.top_k);
+        // The pump hands each finished file's scanner back instead of dropping
+        // it: the footer and the field-id index stay cached, so the projection
+        // fetches payload chunks without a second open or footer read (search
+        // design §9). Only files named by the running Top-K can still reach
+        // the final hits — a rejected candidate never re-enters — so retaining
+        // exactly those keeps at most `top_k` scanners alive, not one per file.
+        let mut scanners: BTreeMap<usize, F::Scanner> = BTreeMap::new();
         while let Some(joined) = tasks.join_next().await {
-            let (result, task_counters) =
+            let (result, task_counters, file_idx, scanner) =
                 joined.map_err(|err| SearchError::Internal(format!("scan task failed: {err}")))?;
             counters.merge(&task_counters);
             // Any per-file failure fails the whole query (no partial results
             // for the MVP, search design §6).
-            top.merge(&result?);
+            let result = result?;
+            top.merge(&result);
+            scanners.insert(file_idx, scanner);
+            let live = top.file_indices();
+            scanners.retain(|file_idx, _| live.contains(file_idx));
         }
 
-        let hits = self.project(source, &plan, top).await?;
+        let hits = self.project(source, &plan, top, scanners).await?;
         let took_ms = elapsed_ms(started);
         summarize(&span, &counters, took_ms, hits.len());
         Ok(SearchResponse {
@@ -205,13 +216,15 @@ where
     }
 
     /// Late projection (search design §9): fetch id and payload columns for
-    /// exactly the surviving k rows, re-reading column chunks per hit group.
+    /// exactly the surviving k rows, re-reading column chunks per hit group
+    /// through the scanners the pump handed back (footer cached, no re-open).
     /// Hits stay in the merged Top-K's order: best first, ties by locator.
     async fn project(
         &self,
         source: &ScanSource,
         plan: &crate::plan::SearchPlan,
         top: TopK,
+        mut scanners: BTreeMap<usize, F::Scanner>,
     ) -> Result<Vec<SearchHit>, SearchError> {
         let candidates = top.into_sorted();
         let native_score = |metric: DistanceMetric, score: f32| match metric {
@@ -241,23 +254,31 @@ where
         }
 
         let mut fetched: BTreeMap<(usize, usize), crate::batch::ProjectionBatch> = BTreeMap::new();
-        for (file_idx, row_groups) in &by_file {
-            let file = source.files.get(*file_idx).ok_or_else(|| {
-                SearchError::Internal(format!("hit locator names unknown file {file_idx}"))
-            })?;
-            let mut scanner = self.factory.open(file).map_err(SearchError::from)?;
-            for (row_group, rows) in row_groups {
-                let mut rows = rows.clone();
-                rows.sort_unstable();
-                rows.dedup();
-                if wanted.is_empty() {
-                    continue;
+        // Locator ids with no requested columns need no reads at all; only a
+        // field id adds a column to `wanted`.
+        if !wanted.is_empty() {
+            for (file_idx, row_groups) in &by_file {
+                // A hit file was necessarily scanned, so its scanner is here
+                // with the footer already parsed; the fallback keeps the
+                // projection independent of pump bookkeeping.
+                let mut scanner = if let Some(scanner) = scanners.remove(file_idx) {
+                    scanner
+                } else {
+                    let file = source.files.get(*file_idx).ok_or_else(|| {
+                        SearchError::Internal(format!("hit locator names unknown file {file_idx}"))
+                    })?;
+                    self.factory.open(file).map_err(SearchError::from)?
+                };
+                for (row_group, rows) in row_groups {
+                    let mut rows = rows.clone();
+                    rows.sort_unstable();
+                    rows.dedup();
+                    let batch = scanner
+                        .fetch_rows(*row_group, &rows, &wanted)
+                        .await
+                        .map_err(SearchError::from)?;
+                    fetched.insert((*file_idx, *row_group), batch);
                 }
-                let batch = scanner
-                    .fetch_rows(*row_group, &rows, &wanted)
-                    .await
-                    .map_err(SearchError::from)?;
-                fetched.insert((*file_idx, *row_group), batch);
             }
         }
 

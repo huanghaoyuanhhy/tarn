@@ -4,7 +4,7 @@
 //! by `(file_idx, row_idx)` so identical queries return stable results.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeSet, BinaryHeap};
 
 /// A candidate hit before projection: its score and its locator. Indices are
 /// memory indices: the plan's file list and the scanner's batch vocabulary are
@@ -68,6 +68,18 @@ impl TopK {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.heap.is_empty()
+    }
+
+    /// The distinct files the admitted candidates name. A candidate the heap
+    /// rejected never re-enters — later merges only offer better ones — so
+    /// these are the only files that can still reach the final hits, and a
+    /// caller may release per-file scan state for every other file.
+    #[must_use]
+    pub fn file_indices(&self) -> BTreeSet<usize> {
+        self.heap
+            .iter()
+            .map(|Reverse(candidate)| candidate.file_idx)
+            .collect()
     }
 
     /// Offer a candidate; a full heap admits only candidates strictly better
@@ -156,6 +168,15 @@ mod tests {
             best.iter().map(|c| c.score).collect::<Vec<_>>(),
             vec![3.0, 2.0]
         );
+    }
+
+    #[test]
+    fn file_indices_name_only_the_admitted_files() {
+        let mut top = TopK::new(1);
+        top.offer(candidate(1.0, 3, 0));
+        // A better candidate evicts file 3; only file 4 remains reachable.
+        top.offer(candidate(2.0, 4, 0));
+        assert_eq!(top.file_indices(), BTreeSet::from([4]));
     }
 
     #[test]

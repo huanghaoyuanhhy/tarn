@@ -64,6 +64,10 @@ struct FakeStore {
     files: Vec<FakeFile>,
     /// `(file index, row group)` of every `scan_batch` call, in order.
     scans: Mutex<Vec<(usize, usize)>>,
+    /// The file index of every `FileScannerFactory::open` call, in order: the
+    /// pump opens one scanner per scanned file, and the projection must reuse
+    /// it instead of opening the file again.
+    opens: Mutex<Vec<usize>>,
     /// The entries `read_position_deletes` serves per delete-file path.
     deletes: BTreeMap<String, Vec<PositionDelete>>,
 }
@@ -285,6 +289,7 @@ impl FileScannerFactory for FakeFactory {
                 key: file.path.clone(),
                 detail: "file not seeded in the fake store".into(),
             })?;
+        self.store.opens.lock().unwrap().push(index);
         Ok(FakeScanner {
             store: Arc::clone(&self.store),
             file: index,
@@ -406,6 +411,7 @@ fn store_fixture() -> Arc<FakeStore> {
             },
         ],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     })
 }
@@ -447,6 +453,52 @@ async fn merges_files_ranks_by_cosine_and_projects_payload() {
     // Payload columns come through the late projection.
     assert_eq!(response.hits[0].fields["id"], 5);
     assert_eq!(response.hits[2].fields["id"], 9);
+}
+
+#[tokio::test]
+async fn projection_reuses_the_scan_scanner() {
+    let store = store_fixture();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 3, None, &["label"]),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(response.returned_hits, 3);
+    // Both files contribute a hit, and each was opened exactly once: the
+    // projection fetched through the scanner the scan task handed back rather
+    // than opening the file again (one open per scanned file, no more).
+    let mut opens = store.opens.lock().unwrap().clone();
+    opens.sort_unstable();
+    assert_eq!(opens, vec![0, 1]);
+}
+
+#[tokio::test]
+async fn locator_ids_without_payload_skip_the_projection_reads() {
+    let store = store_fixture();
+    let mut source = source(&store, DistanceMetric::Cosine);
+    // No non-nullable string field and no requested columns: hit ids are
+    // locators and there is nothing to project.
+    source.spec.id_column = None;
+    let executor = SearchExecutor::with_limits(
+        FakeFactory {
+            store: Arc::clone(&store),
+        },
+        SearchLimits::default(),
+    );
+    let response = executor
+        .search(&source, &query(vec![1.0, 0.0, 0.0], 3, None, &[]))
+        .await
+        .unwrap();
+
+    assert_eq!(response.returned_hits, 3);
+    assert!(response.hits.iter().all(|hit| hit.fields.is_empty()));
+    assert!(response.hits.iter().all(|hit| hit.id.contains('#')));
+    // The scan's two opens are all the query makes; the projection opens
+    // nothing when it has no columns to fetch.
+    assert_eq!(store.opens.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -500,6 +552,7 @@ async fn file_statistics_prune_the_whole_file() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let filter = Filter::Comparison(Comparison {
@@ -538,6 +591,7 @@ async fn null_semantics_match_file_pruning_and_null_checks() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let not_eq = Filter::Not {
@@ -616,6 +670,7 @@ async fn l2_reports_squared_distances_without_collapsing_near_duplicates() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let response = run(
@@ -649,6 +704,7 @@ async fn ragged_vectors_fail_the_query_as_corrupt_data() {
             )],
         }],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let err = run(
@@ -707,6 +763,7 @@ fn deleted_rows_store() -> Arc<FakeStore> {
             ],
         }],
         scans: Mutex::new(Vec::new()),
+        opens: Mutex::new(Vec::new()),
         deletes: BTreeMap::from([(
             "deletes.parquet".into(),
             vec![
