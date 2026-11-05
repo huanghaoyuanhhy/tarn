@@ -358,6 +358,151 @@ async fn scalar_only_scan_skips_the_vector_column() {
 }
 
 #[tokio::test]
+async fn recycled_vectors_reuse_capacity_without_retaining_previous_rows() {
+    for dictionary in [false, true] {
+        let mut rows = vec![Some(vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0)]); 6];
+        rows.extend([
+            None,
+            Some(vec![]),
+            Some(vec![Some(8.0), None, Some(-8.0)]),
+            Some(vec![Some(3.0), Some(4.0)]),
+        ]);
+        rows.extend(vec![
+            Some(vec![
+                Some(20.0),
+                Some(21.0),
+                Some(22.0),
+                Some(23.0)
+            ]);
+            8
+        ]);
+        let fixture = ParquetFixture {
+            vector: Some(FixtureVector {
+                id: 3,
+                name: "embedding".into(),
+                rows,
+            }),
+            row_groups: vec![6, 4, 8],
+            dictionary,
+            ..ParquetFixture::default()
+        };
+        let store = ram_store();
+        let size = seed_fixture(&store, "reuse.parquet", &fixture).await;
+        let factory =
+            ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+        let mut scanner = factory.open(&file_info("reuse.parquet", size, 18)).unwrap();
+        let columns = tarn_query::batch::ScanColumns {
+            vector: true,
+            scalars: vec![],
+        };
+
+        let first = scanner.scan_batch(0, 0..6, &columns).await.unwrap();
+        let allocations = (
+            first.vector.values.as_ptr(),
+            first.vector.offsets.as_ptr(),
+            first.vector.validity.as_ptr(),
+        );
+        let capacities = (
+            first.vector.values.capacity(),
+            first.vector.offsets.capacity(),
+            first.vector.validity.capacity(),
+        );
+        scanner.recycle_batch(first);
+
+        // Fewer rows and values must reuse the allocation while clearing the
+        // old values, row boundaries and validity bits. Null elements retain
+        // their physical values but make the whole row unusable.
+        let second = scanner.scan_batch(1, 6..10, &columns).await.unwrap();
+        assert_eq!(second.vector.values, vec![8.0, -8.0, 3.0, 4.0]);
+        assert_eq!(second.vector.offsets, vec![0, 0, 0, 2, 4]);
+        assert_eq!(second.vector.validity, vec![false, false, false, true]);
+        assert_eq!(
+            (
+                second.vector.values.as_ptr(),
+                second.vector.offsets.as_ptr(),
+                second.vector.validity.as_ptr(),
+            ),
+            allocations,
+            "dictionary: {dictionary}"
+        );
+        assert_eq!(
+            (
+                second.vector.values.capacity(),
+                second.vector.offsets.capacity(),
+                second.vector.validity.capacity(),
+            ),
+            capacities
+        );
+        scanner.recycle_batch(second);
+
+        // A subsequent larger group must grow cleanly and reset the invalid
+        // flags from the smaller group, with no stale prefix or trailing rows.
+        let third = scanner.scan_batch(2, 10..18, &columns).await.unwrap();
+        assert_eq!(third.vector.values, [20.0, 21.0, 22.0, 23.0].repeat(8));
+        assert_eq!(
+            third.vector.offsets,
+            (0..=8).map(|row| row * 4).collect::<Vec<_>>()
+        );
+        assert_eq!(third.vector.validity, vec![true; 8]);
+    }
+}
+
+#[tokio::test]
+async fn unrecycled_batches_keep_their_owned_vectors_across_later_reads() {
+    let store = ram_store();
+    let fixture = fixture(vec![2, 3]);
+    let size = seed_fixture(&store, "owned.parquet", &fixture).await;
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+    let mut scanner = factory.open(&file_info("owned.parquet", size, 5)).unwrap();
+    let columns = tarn_query::batch::ScanColumns {
+        vector: true,
+        scalars: vec![],
+    };
+
+    let first = scanner.scan_batch(0, 0..2, &columns).await.unwrap();
+    let second = scanner.scan_batch(1, 2..5, &columns).await.unwrap();
+    assert_eq!(second.vector.values, vec![0.5, -0.5]);
+    scanner.recycle_batch(second);
+    scanner.finish_scan();
+
+    // Releasing the scanner's scratch buffers must not affect a batch whose
+    // ownership was never returned, nor prevent another read on this scanner.
+    let again = scanner.scan_batch(1, 2..5, &columns).await.unwrap();
+    assert_eq!(again.vector.values, vec![0.5, -0.5]);
+    assert_eq!(again.vector.offsets, vec![0, 0, 2, 2]);
+    assert_eq!(again.vector.validity, vec![false, true, false]);
+    assert_eq!(first.vector.values, vec![1.0, 0.0]);
+    assert_eq!(first.vector.offsets, vec![0, 2, 2]);
+    assert_eq!(first.vector.validity, vec![true, false]);
+}
+
+#[tokio::test]
+async fn recycled_partial_vector_slice_does_not_shift_the_next_full_group() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "slice.parquet", &fixture).await;
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+    let mut scanner = factory.open(&file_info("slice.parquet", size, 5)).unwrap();
+    let columns = tarn_query::batch::ScanColumns {
+        vector: true,
+        scalars: vec![],
+    };
+
+    let slice = scanner.scan_batch(0, 2..5, &columns).await.unwrap();
+    assert_eq!(slice.vector.values, vec![0.5, -0.5]);
+    assert_eq!(slice.vector.offsets, vec![0, 0, 2, 2]);
+    scanner.recycle_batch(slice);
+
+    let full = scanner.scan_batch(0, 0..5, &columns).await.unwrap();
+    assert_eq!(full.rows, 0..5);
+    assert_eq!(full.vector.values, vec![1.0, 0.0, 0.5, -0.5]);
+    assert_eq!(full.vector.offsets, vec![0, 2, 2, 2, 4, 4]);
+    assert_eq!(full.vector.validity, vec![true, false, false, true, false]);
+}
+
+#[tokio::test]
 async fn fetch_rows_projects_requested_columns() {
     let store = ram_store();
     let fixture = fixture(vec![5]);

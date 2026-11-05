@@ -148,6 +148,7 @@ where
             tasks.spawn(async move {
                 let mut counters = Counters::default();
                 let top = scan::scan_file(&mut task, &mut counters).await;
+                task.scanner.finish_scan();
                 drop(permit);
                 (top, counters, file_idx, task.scanner)
             });

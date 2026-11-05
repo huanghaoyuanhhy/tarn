@@ -122,6 +122,16 @@ pub trait FileScanner {
         columns: &ScanColumns,
     ) -> impl Future<Output = Result<RowBatch, ScanError>> + Send;
 
+    /// Return a consumed vector batch so its buffers can serve the next row
+    /// group. The caller gives up ownership; scanners without reusable
+    /// buffers can simply let the batch drop.
+    fn recycle_batch(&mut self, _batch: RowBatch) {}
+
+    /// Release scan scratch before retaining this scanner for late
+    /// projection. Metadata may remain cached, but large decode buffers
+    /// must not accumulate across every completed file.
+    fn finish_scan(&mut self) {}
+
     fn fetch_rows(
         &mut self,
         row_group: usize,
@@ -209,8 +219,6 @@ pub async fn scan_file<S: FileScanner>(
     task: &mut FileTask<S>,
     counters: &mut Counters,
 ) -> Result<TopK, SearchError> {
-    let key = task.file.path.clone();
-
     let layout = task.scanner.metadata().await.map_err(SearchError::from)?;
     counters.row_groups_total += layout.row_groups.len();
 
@@ -226,7 +234,7 @@ pub async fn scan_file<S: FileScanner>(
             rows_start
                 .checked_add(row_group.num_rows)
                 .ok_or_else(|| ScanError::Corrupt {
-                    key: key.clone(),
+                    key: task.file.path.clone(),
                     detail: format!("row group {rg_idx} overflows the file's row count"),
                 })?;
         let rows = rows_start..rows_end;
@@ -290,7 +298,7 @@ pub async fn scan_file<S: FileScanner>(
             )
             .await
             .map_err(SearchError::from)?;
-        check_dimension(&batch.vector, &task.query, &key)?;
+        check_dimension(&batch.vector, &task.query, &task.file.path)?;
         counters.rows_scanned += batch.vector.row_count();
 
         let scan = RowScan {
@@ -301,7 +309,7 @@ pub async fn scan_file<S: FileScanner>(
             file_idx: task.file_idx,
             row_group: rg_idx,
             morsel_rows: task.limits.morsel_rows,
-            key: &key,
+            key: &task.file.path,
         };
         let query = task.query.vector.as_slice();
         let query_sqnorm = task.query.query_sqnorm;
@@ -322,6 +330,7 @@ pub async fn scan_file<S: FileScanner>(
                 })?;
             }
         }
+        task.scanner.recycle_batch(batch);
     }
     Ok(top)
 }

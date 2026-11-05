@@ -68,6 +68,8 @@ struct FakeStore {
     /// pump opens one scanner per scanned file, and the projection must reuse
     /// it instead of opening the file again.
     opens: Mutex<Vec<usize>>,
+    /// Buffer handoffs and scan completion, in order per file.
+    lifecycle: Mutex<Vec<(usize, &'static str)>>,
     /// The entries `read_position_deletes` serves per delete-file path.
     deletes: BTreeMap<String, Vec<PositionDelete>>,
 }
@@ -219,6 +221,14 @@ impl FileScanner for FakeScanner {
         let rows = rows.to_vec();
         let fields = fields.to_vec();
         async move {
+            assert!(
+                store
+                    .lifecycle
+                    .lock()
+                    .unwrap()
+                    .contains(&(file, "finished")),
+                "scan scratch must be released before projection"
+            );
             let group =
                 store.files[file]
                     .groups
@@ -248,6 +258,23 @@ impl FileScanner for FakeScanner {
                 columns: rendered,
             })
         }
+    }
+
+    fn recycle_batch(&mut self, batch: RowBatch) {
+        assert_eq!(batch.rows.len(), batch.vector.row_count());
+        self.store
+            .lifecycle
+            .lock()
+            .unwrap()
+            .push((self.file, "recycled"));
+    }
+
+    fn finish_scan(&mut self) {
+        self.store
+            .lifecycle
+            .lock()
+            .unwrap()
+            .push((self.file, "finished"));
     }
 }
 
@@ -413,6 +440,7 @@ fn store_fixture() -> Arc<FakeStore> {
         ],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     })
 }
@@ -474,6 +502,17 @@ async fn projection_reuses_the_scan_scanner() {
     let mut opens = store.opens.lock().unwrap().clone();
     opens.sort_unstable();
     assert_eq!(opens, vec![0, 1]);
+    let events = store.lifecycle.lock().unwrap();
+    for (file, expected) in [
+        (0, vec!["recycled", "recycled", "finished"]),
+        (1, vec!["recycled", "finished"]),
+    ] {
+        let actual: Vec<_> = events
+            .iter()
+            .filter_map(|(index, event)| (*index == file).then_some(*event))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[tokio::test]
@@ -554,6 +593,7 @@ async fn file_statistics_prune_the_whole_file() {
         }],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let filter = Filter::Comparison(Comparison {
@@ -593,6 +633,7 @@ async fn null_semantics_match_file_pruning_and_null_checks() {
         }],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let not_eq = Filter::Not {
@@ -672,6 +713,7 @@ async fn l2_reports_squared_distances_without_collapsing_near_duplicates() {
         }],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let response = run(
@@ -706,6 +748,7 @@ async fn ragged_vectors_fail_the_query_as_corrupt_data() {
         }],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::new(),
     });
     let err = run(
@@ -720,6 +763,9 @@ async fn ragged_vectors_fail_the_query_as_corrupt_data() {
         matches!(&err, SearchError::Internal(detail) if detail.contains("dimensional")),
         "{err}"
     );
+    // Errors also release scratch before the completed task returns its
+    // scanner; the bad batch itself is dropped while unwinding scan_file.
+    assert_eq!(*store.lifecycle.lock().unwrap(), vec![(0, "finished")]);
 }
 
 #[tokio::test]
@@ -765,6 +811,7 @@ fn deleted_rows_store() -> Arc<FakeStore> {
         }],
         scans: Mutex::new(Vec::new()),
         opens: Mutex::new(Vec::new()),
+        lifecycle: Mutex::new(Vec::new()),
         deletes: BTreeMap::from([(
             "deletes.parquet".into(),
             vec![

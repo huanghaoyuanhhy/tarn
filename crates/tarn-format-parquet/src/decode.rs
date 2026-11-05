@@ -91,6 +91,36 @@ struct DecodedChunk<T: DataType> {
     values: Vec<T::T>,
 }
 
+impl<T: DataType> Default for DecodedChunk<T> {
+    fn default() -> Self {
+        Self {
+            defs: Vec::new(),
+            reps: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+/// Scratch owned by one file scanner. Levels stay here between row groups;
+/// vector buffers travel with each batch and return after scoring completes.
+#[derive(Default)]
+pub(super) struct VectorDecodeBuffers {
+    decoded: DecodedChunk<parquet::data_type::FloatType>,
+    offsets: Vec<usize>,
+    validity: Vec<bool>,
+}
+
+impl VectorDecodeBuffers {
+    pub(super) fn recycle(&mut self, mut vector: VectorColumn) {
+        vector.values.clear();
+        vector.offsets.clear();
+        vector.validity.clear();
+        self.decoded.values = vector.values;
+        self.offsets = vector.offsets;
+        self.validity = vector.validity;
+    }
+}
+
 fn read_vlq(data: &[u8], cursor: &mut usize) -> Option<u64> {
     let mut value = 0_u64;
     let mut shift = 0_u32;
@@ -180,7 +210,8 @@ fn decode_levels(
     bytes: Bytes,
     count: usize,
     max_level: i16,
-) -> parquet::errors::Result<Vec<i16>> {
+    levels: &mut Vec<i16>,
+) -> parquet::errors::Result<()> {
     let width = num_required_bits(u64::try_from(max_level)?);
     match encoding {
         Encoding::RLE => validate_level_runs(&bytes, count, width)?,
@@ -205,31 +236,30 @@ fn decode_levels(
             )));
         }
     }
-    let mut levels = Vec::with_capacity(count);
-    match encoding {
+    let start = levels.len();
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
+    levels.resize(end, 0);
+    let read = match encoding {
         Encoding::RLE => {
             let mut decoder = RleDecoder::new(width);
             decoder.set_data(bytes)?;
-            levels.resize(count, 0);
-            let read = decoder.get_batch(&mut levels)?;
-            levels.truncate(read);
+            decoder.get_batch(&mut levels[start..])?
         }
         #[allow(deprecated)]
         Encoding::BIT_PACKED => {
             let mut reader = BitReader::new(bytes);
-            levels.resize(count, 0);
-            let read = reader.get_batch(&mut levels, usize::from(width));
-            levels.truncate(read);
+            reader.get_batch(&mut levels[start..], usize::from(width))
         }
         _ => unreachable!("level encoding validated above"),
-    }
-    if levels.len() != count {
+    };
+    if read != count {
         return Err(parquet::errors::ParquetError::General(format!(
-            "decoded {} of {count} levels",
-            levels.len()
+            "decoded {read} of {count} levels"
         )));
     }
-    if let Some(level) = levels
+    if let Some(level) = levels[start..]
         .iter()
         .find(|level| **level < 0 || **level > max_level)
     {
@@ -237,7 +267,7 @@ fn decode_levels(
             "level {level} exceeds maximum {max_level}"
         )));
     }
-    Ok(levels)
+    Ok(())
 }
 
 /// Locate the three buffers in a V1 page without interpreting the values.
@@ -299,7 +329,8 @@ fn decode_values<T: DataType>(
     encoding: Encoding,
     data: &Bytes,
     expected: usize,
-) -> parquet::errors::Result<Vec<T::T>> {
+    values: &mut Vec<T::T>,
+) -> parquet::errors::Result<()> {
     let mut decoder: Box<dyn Decoder<T>> = if matches!(
         encoding,
         Encoding::PLAIN_DICTIONARY | Encoding::RLE_DICTIONARY
@@ -316,8 +347,12 @@ fn decode_values<T: DataType>(
         get_decoder::<T>(descr.clone(), encoding)?
     };
     decoder.set_data(data.clone(), expected)?;
-    let mut values = vec![T::T::default(); expected];
-    let read = decoder.get(&mut values)?;
+    let start = values.len();
+    let end = start
+        .checked_add(expected)
+        .ok_or_else(|| parquet::errors::ParquetError::General("value count overflow".into()))?;
+    values.resize(end, T::T::default());
+    let read = decoder.get(&mut values[start..])?;
     if read != expected {
         return Err(parquet::errors::ParquetError::General(format!(
             "decoded {read} of {expected} values"
@@ -369,30 +404,53 @@ fn decode_values<T: DataType>(
             )));
         }
     }
-    Ok(values)
+    Ok(())
 }
 
-type PageLevels = (Vec<i16>, Vec<i16>);
-
-fn decode_page_levels(
+fn decode_page_levels<T: DataType>(
     descr: &ColumnDescPtr,
     count: usize,
     rep_encoding: Encoding,
     def_encoding: Encoding,
     rep: Bytes,
     def: Bytes,
-) -> parquet::errors::Result<PageLevels> {
-    let defs = if descr.max_def_level() > 0 {
-        decode_levels(def_encoding, def, count, descr.max_def_level())?
+    decoded: &mut DecodedChunk<T>,
+) -> parquet::errors::Result<std::ops::Range<usize>> {
+    let start = decoded.defs.len();
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
+    if descr.max_def_level() > 0 {
+        decode_levels(
+            def_encoding,
+            def,
+            count,
+            descr.max_def_level(),
+            &mut decoded.defs,
+        )?;
     } else {
-        vec![0; count]
-    };
-    let reps = if descr.max_rep_level() > 0 {
-        decode_levels(rep_encoding, rep, count, descr.max_rep_level())?
+        decoded.defs.resize(end, 0);
+    }
+    if descr.max_rep_level() > 0 {
+        decode_levels(
+            rep_encoding,
+            rep,
+            count,
+            descr.max_rep_level(),
+            &mut decoded.reps,
+        )?;
     } else {
-        vec![0; count]
-    };
-    Ok((defs, reps))
+        decoded.reps.resize(end, 0);
+    }
+    Ok(start..end)
+}
+
+struct V1Page {
+    buf: Bytes,
+    num_values: u32,
+    encoding: Encoding,
+    def_encoding: Encoding,
+    rep_encoding: Encoding,
 }
 
 struct V2Page {
@@ -408,28 +466,39 @@ struct V2Page {
 fn decode_v1<T: DataType>(
     descr: &ColumnDescPtr,
     dictionary: Option<&(Bytes, usize)>,
-    buf: &Bytes,
-    num_values: u32,
-    encoding: Encoding,
-    def_encoding: Encoding,
-    rep_encoding: Encoding,
-) -> parquet::errors::Result<(PageLevels, Vec<T::T>)> {
+    page: V1Page,
+    decoded: &mut DecodedChunk<T>,
+) -> parquet::errors::Result<()> {
+    let V1Page {
+        buf,
+        num_values,
+        encoding,
+        def_encoding,
+        rep_encoding,
+    } = page;
     let count = usize::try_from(num_values)?;
-    let (rep, def, data) = v1_buffers(buf, rep_encoding, def_encoding, descr, count)?;
-    let (defs, reps) = decode_page_levels(descr, count, rep_encoding, def_encoding, rep, def)?;
-    let expected = defs
+    let (rep, def, data) = v1_buffers(&buf, rep_encoding, def_encoding, descr, count)?;
+    let range = decode_page_levels(descr, count, rep_encoding, def_encoding, rep, def, decoded)?;
+    let expected = decoded.defs[range]
         .iter()
         .filter(|level| **level == descr.max_def_level())
         .count();
-    let values = decode_values::<T>(descr, dictionary, encoding, &data, expected)?;
-    Ok(((defs, reps), values))
+    decode_values::<T>(
+        descr,
+        dictionary,
+        encoding,
+        &data,
+        expected,
+        &mut decoded.values,
+    )
 }
 
 fn decode_v2<T: DataType>(
     descr: &ColumnDescPtr,
     dictionary: Option<&(Bytes, usize)>,
     page: V2Page,
-) -> parquet::errors::Result<(PageLevels, Vec<T::T>)> {
+    decoded: &mut DecodedChunk<T>,
+) -> parquet::errors::Result<()> {
     let V2Page {
         buf,
         num_values,
@@ -448,15 +517,17 @@ fn decode_v2<T: DataType>(
         .ok_or_else(|| {
             parquet::errors::ParquetError::General("level lengths exceed its page".into())
         })?;
-    let (defs, reps) = decode_page_levels(
+    let range = decode_page_levels(
         descr,
         count,
         Encoding::RLE,
         Encoding::RLE,
         buf.slice(..rep_len),
         buf.slice(rep_len..value_start),
+        decoded,
     )?;
     let page_rows = usize::try_from(num_rows)?;
+    let reps = &decoded.reps[range.clone()];
     let starts = reps.iter().filter(|rep| **rep == 0).count();
     // V2 pages start at record boundaries. A continuation here would shift
     // the row count without declaring a new row.
@@ -465,23 +536,24 @@ fn decode_v2<T: DataType>(
             "V2 page has {starts} row starts, header declares {page_rows}"
         )));
     }
-    let expected = defs
+    let expected = decoded.defs[range]
         .iter()
         .filter(|level| **level == descr.max_def_level())
         .count();
-    let values = decode_values::<T>(
+    decode_values::<T>(
         descr,
         dictionary,
         encoding,
         &buf.slice(value_start..),
         expected,
+        &mut decoded.values,
     )?;
     if usize::try_from(num_nulls)? != count.saturating_sub(expected) {
         return Err(parquet::errors::ParquetError::General(
             "V2 page null count does not match definition levels".into(),
         ));
     }
-    Ok(((defs, reps), values))
+    Ok(())
 }
 
 fn decode_dictionary<T: DataType>(
@@ -519,7 +591,13 @@ fn read_records<T: DataType>(
     chunk_offset: u64,
     meta: &ColumnChunkMetaData,
     num_rows: usize,
-) -> Result<DecodedChunk<T>, ScanError> {
+    decoded: &mut DecodedChunk<T>,
+) -> Result<(), ScanError> {
+    // Retain capacities while making every decode independent of the previous
+    // row group's values, including after a failed decode.
+    decoded.defs.clear();
+    decoded.reps.clear();
+    decoded.values.clear();
     let corrupt = |detail: String| ScanError::Corrupt {
         key: key.to_owned(),
         detail,
@@ -532,21 +610,14 @@ fn read_records<T: DataType>(
     let mut pages = SerializedPageReader::new(reader, meta, num_rows, None)
         .map_err(|err| corrupt(format!("page reader: {err}")))?;
     let mut dictionary = None;
-    let mut decoded = DecodedChunk {
-        defs: Vec::new(),
-        reps: Vec::new(),
-        values: Vec::new(),
-    };
-    let mut declared_levels = 0usize;
-
     while let Some(page) = pages
         .get_next_page()
         .map_err(|err| corrupt(format!("column `{name}` page decode: {err}")))?
     {
-        let result = match page {
+        match page {
             Page::DictionaryPage {
                 buf, num_values, ..
-            } => decode_dictionary::<T>(&descr, &mut dictionary, buf, num_values).map(|()| None),
+            } => decode_dictionary::<T>(&descr, &mut dictionary, buf, num_values),
             Page::DataPage {
                 buf,
                 num_values,
@@ -557,13 +628,15 @@ fn read_records<T: DataType>(
             } => decode_v1::<T>(
                 &descr,
                 dictionary.as_ref(),
-                &buf,
-                num_values,
-                encoding,
-                def_level_encoding,
-                rep_level_encoding,
-            )
-            .map(Some),
+                V1Page {
+                    buf,
+                    num_values,
+                    encoding,
+                    def_encoding: def_level_encoding,
+                    rep_encoding: rep_level_encoding,
+                },
+                decoded,
+            ),
             Page::DataPageV2 {
                 buf,
                 num_values,
@@ -585,28 +658,17 @@ fn read_records<T: DataType>(
                     def_len: def_levels_byte_len,
                     rep_len: rep_levels_byte_len,
                 },
-            )
-            .map(Some),
+                decoded,
+            ),
         }
         .map_err(|err| corrupt(format!("column `{name}` decode: {err}")))?;
-        let Some(((defs, reps), values)) = result else {
-            continue;
-        };
-        let count = reps.len();
-        declared_levels = declared_levels.checked_add(count).ok_or_else(|| {
-            corrupt(format!(
-                "column `{name}` level count overflows the address space"
-            ))
-        })?;
-        decoded.defs.extend(defs);
-        decoded.reps.extend(reps);
-        decoded.values.extend(values);
     }
     let expected = usize::try_from(meta.num_values())
         .map_err(|_| corrupt(format!("column `{name}` has a negative level count")))?;
-    if declared_levels != expected {
+    if decoded.reps.len() != expected {
         return Err(corrupt(format!(
-            "column `{name}` has {declared_levels} levels, footer declares {expected}"
+            "column `{name}` has {} levels, footer declares {expected}",
+            decoded.reps.len()
         )));
     }
     if descr.max_rep_level() == 0 && decoded.reps.len() != num_rows {
@@ -615,7 +677,7 @@ fn read_records<T: DataType>(
             decoded.reps.len()
         )));
     }
-    Ok(decoded)
+    Ok(())
 }
 
 /// Align a decoded values buffer with rows: rows at the max definition level
@@ -749,11 +811,16 @@ fn null_scalar_column(
 
 /// All-unusable rows for a vector field a file predates: with no vector
 /// present, no row can score.
-fn null_vector_column(num_rows: usize) -> VectorColumn {
+fn null_vector_column(num_rows: usize, buffers: &mut VectorDecodeBuffers) -> VectorColumn {
+    buffers.decoded.values.clear();
+    buffers.offsets.clear();
+    buffers.offsets.resize(num_rows + 1, 0);
+    buffers.validity.clear();
+    buffers.validity.resize(num_rows, false);
     VectorColumn {
-        offsets: vec![0; num_rows + 1],
-        values: Vec::new(),
-        validity: vec![false; num_rows],
+        offsets: std::mem::take(&mut buffers.offsets),
+        values: std::mem::take(&mut buffers.decoded.values),
+        validity: std::mem::take(&mut buffers.validity),
     }
 }
 
@@ -766,7 +833,16 @@ fn decode_typed<T: parquet::data_type::DataType>(
     column: &ColumnChunkMetaData,
     num_rows: usize,
 ) -> Result<Vec<Option<T::T>>, ScanError> {
-    let decoded = read_records::<T>(key, name, chunk, chunk_offset, column, num_rows)?;
+    let mut decoded = DecodedChunk::<T>::default();
+    read_records(
+        key,
+        name,
+        chunk,
+        chunk_offset,
+        column,
+        num_rows,
+        &mut decoded,
+    )?;
     align_rows(
         key,
         name,
@@ -931,13 +1007,14 @@ pub(super) async fn decode_vector_column(
     row_group: &RowGroupMetaData,
     index: &ColumnIndex,
     vector: &Field,
+    buffers: &mut VectorDecodeBuffers,
 ) -> Result<VectorColumn, ScanError> {
     let key = &scanner.key;
     require_field_ids(key, index)?;
     let num_rows = row_count(key, row_group.num_rows())?;
     let Some(leaf) = index.lists.get(&vector.id) else {
         if vector.nullable {
-            return Ok(null_vector_column(num_rows));
+            return Ok(null_vector_column(num_rows, buffers));
         }
         return Err(ScanError::Unsupported {
             key: key.clone(),
@@ -992,36 +1069,34 @@ pub(super) async fn decode_vector_column(
     }
 
     let (chunk, chunk_offset) = fetch_chunk(scanner, column).await?;
-    let decoded = read_records::<parquet::data_type::FloatType>(
+    read_records(
         key,
         name,
         chunk,
         chunk_offset,
         column,
         num_rows,
+        &mut buffers.decoded,
     )?;
     let max_def = descr.max_def_level();
     let corrupt = |detail: String| ScanError::Corrupt {
         key: key.clone(),
         detail,
     };
-    reconstruct_vectors(
-        &decoded.defs,
-        &decoded.reps,
-        &decoded.values,
-        max_def,
-        num_rows,
-    )
-    .map_err(|detail| corrupt(format!("vector column `{name}` {detail}")))
+    reconstruct_vectors(buffers, max_def, num_rows)
+        .map_err(|detail| corrupt(format!("vector column `{name}` {detail}")))
 }
 
 fn reconstruct_vectors(
-    defs: &[i16],
-    reps: &[i16],
-    values: &[f32],
+    buffers: &mut VectorDecodeBuffers,
     max_def: i16,
     num_rows: usize,
 ) -> Result<VectorColumn, String> {
+    let DecodedChunk { defs, reps, values } = &buffers.decoded;
+    let offsets = &mut buffers.offsets;
+    let validity = &mut buffers.validity;
+    offsets.clear();
+    validity.clear();
     if defs.len() != reps.len() {
         return Err(format!(
             "has {} definition levels but {} repetition levels",
@@ -1031,18 +1106,13 @@ fn reconstruct_vectors(
     }
     if defs.is_empty() {
         return if num_rows == 0 && values.is_empty() {
-            Ok(VectorColumn {
-                offsets: vec![0],
-                values: Vec::new(),
-                validity: Vec::new(),
-            })
+            Ok(null_vector_column(0, buffers))
         } else {
             Err(format!("has no levels for {num_rows} rows"))
         };
     }
-    let mut offsets = Vec::with_capacity(num_rows + 1);
-    let mut validity = Vec::with_capacity(num_rows);
-    let mut flat = Vec::with_capacity(values.len());
+    offsets.reserve(num_rows + 1);
+    validity.reserve(num_rows);
     let mut cursor = 0usize;
     let mut row_all_values = true;
     let mut row_has_values = false;
@@ -1064,24 +1134,22 @@ fn reconstruct_vectors(
             return Err(format!("has definition level {def} at level {index}"));
         }
         if index > 0 && rep == 0 {
-            offsets.push(flat.len());
+            offsets.push(cursor);
             validity.push(row_has_values && row_all_values);
             row_all_values = true;
             row_has_values = false;
         }
         if def == max_def {
-            let value = values
-                .get(cursor)
-                .copied()
-                .ok_or_else(|| format!("values exhausted at level {index}"))?;
+            if cursor >= values.len() {
+                return Err(format!("values exhausted at level {index}"));
+            }
             cursor += 1;
-            flat.push(value);
             row_has_values = true;
         } else {
             row_all_values = false;
         }
     }
-    offsets.push(flat.len());
+    offsets.push(cursor);
     validity.push(row_has_values && row_all_values);
 
     if validity.len() != num_rows {
@@ -1092,9 +1160,9 @@ fn reconstruct_vectors(
     }
 
     Ok(VectorColumn {
-        offsets,
-        values: flat,
-        validity,
+        offsets: std::mem::take(offsets),
+        values: std::mem::take(&mut buffers.decoded.values),
+        validity: std::mem::take(validity),
     })
 }
 
@@ -1182,4 +1250,142 @@ pub(super) fn scalar_json_at(column: &ScalarColumn, index: usize) -> serde_json:
         ScalarColumn::String(cells) => cells.get(index).cloned().flatten().map(Value::String),
     };
     value.unwrap_or(Value::Null)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixtures::{FixtureVector, ParquetFixture};
+    use parquet::file::reader::FileReader;
+    use parquet::file::serialized_reader::SerializedFileReader;
+    use parquet::schema::parser::parse_message_type;
+    use parquet::schema::types::SchemaDescriptor;
+
+    #[test]
+    fn reconstruction_moves_values_and_preserves_null_row_boundaries() {
+        let mut buffers = VectorDecodeBuffers::default();
+        buffers.decoded.defs = vec![3, 3, 0, 1, 3, 2, 3];
+        buffers.decoded.reps = vec![0, 1, 0, 0, 0, 1, 1];
+        buffers.decoded.values = vec![1.0, 2.0, 3.0, 4.0];
+        let pointer = buffers.decoded.values.as_ptr();
+        let capacity = buffers.decoded.values.capacity();
+
+        let vector = reconstruct_vectors(&mut buffers, 3, 4).unwrap();
+        assert_eq!(vector.values.as_ptr(), pointer);
+        assert_eq!(vector.values.capacity(), capacity);
+        assert_eq!(vector.values, [1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(vector.offsets, [0, 2, 2, 2, 4]);
+        assert_eq!(vector.validity, [true, false, false, false]);
+        assert_eq!(buffers.decoded.values.capacity(), 0);
+    }
+
+    #[test]
+    fn row_groups_reuse_buffers_without_retaining_previous_values() {
+        let mut rows = vec![Some(vec![Some(1.0), Some(2.0)]); 64];
+        rows.extend([None, Some(Vec::new())]);
+        rows.extend(vec![Some(vec![Some(3.0); 3]); 32]);
+        let bytes = Bytes::from(
+            ParquetFixture {
+                vector: Some(FixtureVector {
+                    id: 1,
+                    name: "embedding".into(),
+                    rows,
+                }),
+                row_groups: vec![64, 2, 32],
+                ..ParquetFixture::default()
+            }
+            .write(),
+        );
+        let reader = SerializedFileReader::new(bytes.clone()).unwrap();
+        let mut buffers = VectorDecodeBuffers::default();
+        buffers.decoded.defs.reserve(128);
+        buffers.decoded.reps.reserve(128);
+        buffers.decoded.values.reserve(128);
+        buffers.offsets.reserve(65);
+        buffers.validity.reserve(64);
+        let defs_pointer = buffers.decoded.defs.as_ptr();
+        let reps_pointer = buffers.decoded.reps.as_ptr();
+        let values_pointer = buffers.decoded.values.as_ptr();
+        let offsets_pointer = buffers.offsets.as_ptr();
+        let validity_pointer = buffers.validity.as_ptr();
+        for (group, (rows, values)) in [(64, 128), (2, 0), (32, 96)].into_iter().enumerate() {
+            let column = reader.metadata().row_group(group).column(0);
+            let (start, len) = column.byte_range();
+            let range = usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap();
+            read_records(
+                "test",
+                "embedding",
+                bytes.slice(range),
+                start,
+                column,
+                rows,
+                &mut buffers.decoded,
+            )
+            .unwrap();
+            assert_eq!(buffers.decoded.defs.as_ptr(), defs_pointer);
+            assert_eq!(buffers.decoded.reps.as_ptr(), reps_pointer);
+            assert_eq!(buffers.decoded.values.len(), values);
+            let vector =
+                reconstruct_vectors(&mut buffers, column.column_descr().max_def_level(), rows)
+                    .unwrap();
+            assert_eq!(vector.values.as_ptr(), values_pointer);
+            assert_eq!(vector.offsets.as_ptr(), offsets_pointer);
+            assert_eq!(vector.validity.as_ptr(), validity_pointer);
+            assert_eq!(vector.offsets.len(), rows + 1);
+            assert_eq!(vector.validity.len(), rows);
+            match group {
+                0 => assert_eq!(vector.slice(63), [1.0, 2.0]),
+                1 => {
+                    assert_eq!(vector.offsets, [0, 0, 0]);
+                    assert_eq!(vector.validity, [false, false]);
+                }
+                _ => assert_eq!(vector.slice(31), [3.0, 3.0, 3.0]),
+            }
+            buffers.recycle(vector);
+        }
+    }
+
+    #[test]
+    fn page_append_validates_only_the_current_page() {
+        let schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type("message test { REQUIRED FLOAT value; }").unwrap(),
+        ));
+        let descr = schema.column(0);
+        let mut decoded = DecodedChunk::<parquet::data_type::FloatType>::default();
+        for value in [1.0_f32, 2.0] {
+            decode_v2(
+                &descr,
+                None,
+                V2Page {
+                    buf: Bytes::copy_from_slice(&value.to_le_bytes()),
+                    num_values: 1,
+                    encoding: Encoding::PLAIN,
+                    num_nulls: 0,
+                    num_rows: 1,
+                    def_len: 0,
+                    rep_len: 0,
+                },
+                &mut decoded,
+            )
+            .unwrap();
+        }
+        assert_eq!(decoded.values, [1.0, 2.0]);
+        assert_eq!(decoded.defs, [0, 0]);
+        assert_eq!(decoded.reps, [0, 0]);
+
+        // A page cannot borrow a physical value from the accumulated buffer.
+        let result = decode_v1(
+            &descr,
+            None,
+            V1Page {
+                buf: Bytes::new(),
+                num_values: 1,
+                encoding: Encoding::PLAIN,
+                def_encoding: Encoding::RLE,
+                rep_encoding: Encoding::RLE,
+            },
+            &mut decoded,
+        );
+        assert!(result.is_err());
+    }
 }

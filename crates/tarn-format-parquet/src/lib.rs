@@ -77,6 +77,7 @@ impl ParquetScannerFactory {
             vector: self.vector.clone(),
             key: key.to_owned(),
             resolved: None,
+            vector_buffers: decode::VectorDecodeBuffers::default(),
         }
     }
 }
@@ -158,13 +159,15 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
 
 /// One opened Parquet data file. The footer and the field-id index are read
 /// at most once per file's task; column chunks are fetched per pass as byte
-/// ranges.
+/// ranges. Consumed vector batches return their buffers for the next row
+/// group; scan completion releases these buffers before late projection.
 pub struct ParquetFileScanner {
     store: ObjectStore,
     limiter: ByteLimiter,
     vector: Field,
     key: String,
     resolved: Option<(Arc<ParquetMetaData>, Arc<ColumnIndex>)>,
+    vector_buffers: decode::VectorDecodeBuffers,
 }
 
 /// A file's columns resolved by stable field id — the physical column mapping
@@ -317,7 +320,11 @@ impl FileScanner for ParquetFileScanner {
         };
 
         if columns.vector {
-            let vector = decode::decode_vector_column(self, rg, &index, &self.vector).await?;
+            let mut buffers = std::mem::take(&mut self.vector_buffers);
+            let decoded =
+                decode::decode_vector_column(self, rg, &index, &self.vector, &mut buffers).await;
+            self.vector_buffers = buffers;
+            let vector = decoded?;
             batch.vector = decode::slice_vector(vector, rows.start - group.start, &rows);
         }
         for field in &columns.scalars {
@@ -328,6 +335,14 @@ impl FileScanner for ParquetFileScanner {
             );
         }
         Ok(batch)
+    }
+
+    fn recycle_batch(&mut self, batch: RowBatch) {
+        self.vector_buffers.recycle(batch.vector);
+    }
+
+    fn finish_scan(&mut self) {
+        self.vector_buffers = decode::VectorDecodeBuffers::default();
     }
 
     async fn fetch_rows(
