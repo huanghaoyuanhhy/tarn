@@ -1,0 +1,17 @@
+[package]
+name = "tarn-index"
+description = "Vector index algorithms for Tarn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[[bench]]
+name = "rabitq"
+harness = false
+
+[lints]
+workspace = true

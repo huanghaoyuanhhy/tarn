@@ -239,6 +239,7 @@ Filters use a JSON AST with `and`, `or`, and `not` logical branches, together wi
 ├── crates/
 │   ├── tarn-core/         # Domain types: Source, Mount, query and schema
 │   ├── tarn-catalog/      # Object layout, record schema, atomic Source/Mount repositories
+│   ├── tarn-index/        # Vector index algorithms: one-bit RaBitQ quantization
 │   └── tarn-storage/      # Object locations + OpenDAL store (conditional writes)
 ├── design/
 │   ├── en.md / ch.md      # Product and API design

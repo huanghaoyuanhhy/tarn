@@ -238,6 +238,7 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
 ├── crates/
 │   ├── tarn-core/         # 领域类型：Source、Mount、查询与 schema
 │   ├── tarn-catalog/      # 对象布局、记录结构、原子 Source/Mount 仓库
+│   ├── tarn-index/        # 向量索引算法：1-bit RaBitQ 量化
 │   └── tarn-storage/      # 对象位置 + 带条件写语义的 OpenDAL 存储
 ├── design/
 │   ├── en.md / ch.md      # 产品与 API 设计
