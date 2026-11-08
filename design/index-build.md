@@ -5,8 +5,14 @@
 This document defines how Tarn constructs an index generation from a fixed source
 snapshot. [TIDX](tidx.md) defines the persistent objects and reader checks;
 [Search](search.md) defines the existing scan path and its index integration.
-These are design contracts: `tarn-index` currently implements the RaBitQ
-quantization primitive, not this builder, training, or TIDX persistence.
+These are design contracts. Phase 1 of §15 is implemented in
+`tarn-index`: capacity planning (`N_plan`/`N_indexed`, `K`/`S`),
+`RANGE_UNIFORM` routing, immutable identities, the frozen training-artifact
+and spill encodings, and the minimal pure-vector TIDX writer/reader with
+fixed-format fixtures and the phase-1 feasibility experiment. The sampled
+trainer, Map/Reduce orchestration, acceptance manifests, CAS publication,
+and the query path remain future phases; the phase-1 table below marks what
+landed.
 
 ## 1. Scope and decisions
 
@@ -304,7 +310,43 @@ or reject an explicit incompatible configuration. Empty clusters remain legal.
 
 Persist the training artifact and finalized build plan, including actual `K`, `S`
 and routing version, before Map starts. Workers verify these bindings and use the
-same bytes. Each TIDX retains the actual rotation and its assigned centroid range,
+same bytes.
+
+Phase 1 froze the immutable training artifact (version 1, little-endian;
+the `crc32c` trailer covers all preceding bytes and the object length is
+exactly `header_len + (D*D + K*D)*4 + 16`):
+
+```text
+Header
+  0  magic u8[4] = "TTRN"
+  4  artifact_version u16 = 1
+  6  reserved u16 = 0
+  8  header_len u32               // offset of the rotation matrix
+ 12  index_generation u8[16]
+ 28  training_id u8[16]
+ 44  vector_field_id i32
+ 48  dimension u32
+ 52  global_num_clusters u32
+ 56  metric u8                    // 0=SquaredL2 1=InnerProduct
+ 57  normalization u8             // 0=none 1=unit_l2
+ 58  zero_vector_policy u8        // 0=RAW_SCAN_FALLBACK
+ 59  assignment_rule u8           // 0=LOWEST_CLUSTER_ID
+ 60  selection_rule u16           // 1=METRIC_SPECIFIC_V1
+ 62  bits_per_dim u8              // 1
+ 63  transform_kind u8            // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
+ 64  quantizer_version u16        // 1
+ 66  reserved u16 = 0
+ 68  diagnostics_len u32
+ 72  diagnostics UTF-8 bytes      // ends exactly at header_len
+Rotation  f32[D * D] row-major, y[i] = sum_j R[i][j] * v[j]
+Centroids f32[K * D] in global_cluster_id order
+Trailer (16 B): crc32c u32 | reserved u32=0 | magic "TTRN" | version u32=1
+```
+
+Restored parameters rebuild validated RaBitQ contexts per centroid; the
+encoder's `Arc` identity is never serialized, and codes restored from
+storage re-attach through the validated `RaBitQ::restore_code` constructor.
+The layout is pinned by `tarn-index` fixtures. Each TIDX retains the actual rotation and its assigned centroid range,
 including empty clusters, for independent decoding. Replacing parameters or static
 partitioning after encoding begins requires a new generation and re-encoding.
 
@@ -342,6 +384,39 @@ The fixed 16-byte little-endian trailer is:
 ```text
 record_count:u32 | crc32c:u32 | magic:"SPL0" (4 B) | reserved:u32=0
 ```
+
+Phase 1 froze the header (version 1, little-endian; `crc32c` covers header +
+records but not the trailer):
+
+```text
+  0  magic u8[4] = "TSPL"
+  4  header_version u16 = 1
+  6  reserved u16 = 0
+  8  header_len u32               // through the input-file mapping
+ 12  index_generation u8[16]
+ 28  training_id u8[16]
+ 44  plan_id u8[16]
+ 60  task_id u32
+ 64  attempt_id u32
+ 68  part_id u32
+ 72  target_ordinal u32
+ 76  dimension u32
+ 80  global_num_clusters u32
+ 84  num_segments u32
+ 88  record_version u16 = 1
+ 90  scalar_field_count u16       // 0 in phase 1; nonzero is rejected
+ 92  bits_per_dim u8              // 1
+ 93  reserved u8[3] = 0
+ 96  input_file_count u32
+100  reserved u64 = 0
+108  input-file entries, each { input_file_id u32, identity_len u32, identity }
+```
+
+The phase-1 record layout (version 1, pure vector, fixed length
+`20 + ceil(D/8)`) is `{ global_cluster_id u32, input_file_id u32,
+physical_row_offset u32, bias f32, multiplier f32, code bytes }`. The object
+length is exactly `header_len + record_count * record_len + 16`. These
+layouts are pinned by `tarn-index` fixtures.
 
 CRC32C covers every preceding header/record byte, excluding the trailer. Readers
 validate magic, reserved bytes, supported version, object length, complete record
@@ -704,7 +779,7 @@ model, not a weaker file-acceptance or durability model.
 
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
-| 1. Planning and format | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
+| 1. Planning and format (implemented 2026-11) | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader — delivered in `tarn-index` (`plan`, `routing`, `identity`, `training`, `spill`, `tidx` modules) with committed fixtures under `tests/fixtures/` and the phase-1 experiment results in `crates/tarn-index/docs/feasibility.md` | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
 | 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
 | 3. ANN query integration | Meta binding, centroid selection, arithmetic routing, Chunk loading/cache, RaBitQ candidate generation, Parquet refinement and supplemental scan merge | Compare row identities, exact refinement and fallback with the scan oracle; report recall separately; corruption/stale bindings/unsupported predicates discard all ANN contributions and scan the complete pinned snapshot |
 | 4. Scalar filtering | Complete dictionaries, dense postings, NULL/NaN masks, three-valued predicate execution and optional cluster pruning | Differential tests for full predicates before candidate truncation; high-cardinality workloads respect actual payload and memory budgets, with explicit capability fallback |

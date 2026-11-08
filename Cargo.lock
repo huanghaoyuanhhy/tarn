@@ -3690,7 +3690,14 @@ dependencies = [
 name = "tarn-index"
 version = "0.1.0"
 dependencies = [
+ "crc",
+ "parquet",
+ "tarn-core",
+ "tarn-format-parquet",
+ "tarn-storage",
  "thiserror",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

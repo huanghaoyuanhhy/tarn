@@ -1,14 +1,39 @@
 # tarn-index
 
-One-bit `RaBitQ` encoding and distance estimation for squared L2 and
-inner product. This crate provides the quantization primitive; it does not
-build an IVF index or implement the proposed
+Vector index building blocks for Tarn. The crate provides the one-bit
+`RaBitQ` quantization primitive plus the phase-1 slice of the index build
+plan ([Index build design](../../design/index-build.md)
+([简体中文](../../design/index-build.zh-CN.md)), §15): capacity planning,
+static cluster routing, immutable identities, the frozen training-artifact
+and spill encodings, and the minimal pure-vector
 [`.tidx` storage format](../../design/tidx.md)
-([简体中文](../../design/tidx.zh-CN.md)).
-Sampled training, a single normal-path scan with durable spill, static cluster
-routing, bounded segment construction, and publication are specified in the
-[Index build design](../../design/index-build.md)
-([简体中文](../../design/index-build.zh-CN.md)); they are not implemented by this crate.
+([简体中文](../../design/tidx.zh-CN.md)) writer/reader, pinned by committed
+fixed-format fixtures. The sampled trainer, Map/Reduce orchestration,
+acceptance manifests, CAS publication, and the query path are future
+phases.
+
+## Modules
+
+| module | contents |
+| --- | --- |
+| `rabitq` | One-bit `RaBitQ` encoding, query preparation and estimation |
+| `plan` | `N_plan`/`N_indexed` capacity planning: dimension, bit width, row base, `K`/`S` with overflow checks and empty-plan/sample outcomes |
+| `routing` | `RANGE_UNIFORM` static cluster→partition routing and the empty/non-empty ordinal partition contract |
+| `identity` | UUID identities (generation, training, segment, plan) and the id vocabulary (`segment_ordinal` vs `segment_id`, plan `input_file_id` vs segment-local `file_id`) |
+| `training` | Immutable training artifact (rotation, centroids, algorithm contract) with validated `RaBitQ` context restore |
+| `spill` | Versioned Map-stage spill parts: streaming writer, binding-checked reader, 16-byte `SPL0` trailer |
+| `tidx` | Minimal pure-vector `.tidx`: streaming segment writer and fully validating reader (tail anchors, section catalog, chunk topology, resource limits) |
+| `bitset` | `PLAIN_DENSE_LSB` dense bitsets and the scalar-bitmap cost model |
+| `config` | The frozen logical-configuration vocabulary shared by the training artifact and `VectorConfig` |
+| `crc32c` | CRC-32C over the `crc` crate |
+
+The phase-1 feasibility experiment (sampling I/O metering, estimator
+accuracy vs the exact oracle, dense-bitset growth) lives in
+[`examples/index_feasibility.rs`](examples/index_feasibility.rs) with
+results and limitations in [`docs/feasibility.md`](docs/feasibility.md).
+Scalar index sections (kinds 5–7) are deliberately not written and not
+faked: this release declares no scalar coverage, and readers must fall
+back to scan for scalar-filtered queries.
 
 ```rust
 use tarn_index::rabitq::{Metric, RaBitQ};

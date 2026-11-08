@@ -4,8 +4,11 @@
 
 本文定义 Tarn 如何从固定源快照构建一代索引。[TIDX](tidx.zh-CN.md) 定义持久对象
 与读取校验，[Search](search.zh-CN.md) 定义现有扫描路径及其索引接入。这些是设计
-契约：当前 `tarn-index` 只有 RaBitQ 量化原语，尚未实现本文的构建器、训练和 TIDX
-持久化。
+契约。§15 的第一期已在 `tarn-index` 实现：容量规划（`N_plan`/`N_indexed`、
+`K`/`S`）、`RANGE_UNIFORM` 路由、不可变身份、冻结的训练产物与 spill 编码、
+最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。抽样训练器、
+Map/Reduce 编排、接受清单、CAS 发布与查询路径属于后续阶段；下表分期标注了
+已落地内容。
 
 ## 1 范围与决策
 
@@ -251,7 +254,41 @@ embedding 模型。编码前冻结实际 f32 参数，并明确确定性并列�
 仅保存 seed 不能跨库版本恢复同一变换。样本不足时按 §4.2 降低 `K`，或拒绝显式
 不兼容配置；空簇仍合法。
 
-Map 前持久化训练产物和最终计划，包括实际 `K/S` 与路由版本。worker 核对绑定并
+Map 前持久化训练产物和最终计划，包括实际 `K/S` 与路由版本。
+
+第一期冻结了不可变训练产物（version 1，小端；`crc32c` Trailer 覆盖其前全部
+字节，对象长度恰为 `header_len + (D*D + K*D)*4 + 16`）：
+
+```text
+Header
+  0  magic u8[4] = "TTRN"
+  4  artifact_version u16 = 1
+  6  reserved u16 = 0
+  8  header_len u32               // 旋转矩阵的起点
+ 12  index_generation u8[16]
+ 28  training_id u8[16]
+ 44  vector_field_id i32
+ 48  dimension u32
+ 52  global_num_clusters u32
+ 56  metric u8                    // 0=SquaredL2 1=InnerProduct
+ 57  normalization u8             // 0=none 1=unit_l2
+ 58  zero_vector_policy u8        // 0=RAW_SCAN_FALLBACK
+ 59  assignment_rule u8           // 0=LOWEST_CLUSTER_ID
+ 60  selection_rule u16           // 1=METRIC_SPECIFIC_V1
+ 62  bits_per_dim u8              // 1
+ 63  transform_kind u8            // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
+ 64  quantizer_version u16        // 1
+ 66  reserved u16 = 0
+ 68  diagnostics_len u32
+ 72  diagnostics UTF-8 bytes      // 恰好结束于 header_len
+Rotation  f32[D * D] 行优先，y[i] = sum_j R[i][j] * v[j]
+Centroids f32[K * D] 按 global_cluster_id 排列
+Trailer (16 B): crc32c u32 | reserved u32=0 | magic "TTRN" | version u32=1
+```
+
+恢复的参数按质心重建经过校验的 RaBitQ 上下文；编码期的 `Arc` 身份从不被
+序列化，从存储恢复的 codes 通过经过校验的 `RaBitQ::restore_code` 构造器
+重新挂接。该布局由 `tarn-index` 的固定格式测试样本钉住。worker 核对绑定并
 使用相同参数字节。每个 TIDX 保留实际旋转和所属范围的全部质心，包含空簇，以支持
 独立解码。编码开始后替换参数或静态分区，必须新建 generation 并重新编码。
 
@@ -286,6 +323,39 @@ fixtures 冻结精确 header/record 字节布局，不直接序列化 Rust 原�
 ```text
 record_count:u32 | crc32c:u32 | magic:"SPL0" (4 B) | reserved:u32=0
 ```
+
+第一期冻结的 header（version 1，小端；`crc32c` 覆盖 header + records，
+不含 Trailer）：
+
+```text
+  0  magic u8[4] = "TSPL"
+  4  header_version u16 = 1
+  6  reserved u16 = 0
+  8  header_len u32               // 到输入文件映射末尾
+ 12  index_generation u8[16]
+ 28  training_id u8[16]
+ 44  plan_id u8[16]
+ 60  task_id u32
+ 64  attempt_id u32
+ 68  part_id u32
+ 72  target_ordinal u32
+ 76  dimension u32
+ 80  global_num_clusters u32
+ 84  num_segments u32
+ 88  record_version u16 = 1
+ 90  scalar_field_count u16       // 第一期为 0；非零显式拒绝
+ 92  bits_per_dim u8              // 1
+ 93  reserved u8[3] = 0
+ 96  input_file_count u32
+100  reserved u64 = 0
+108  输入文件条目，每条 { input_file_id u32, identity_len u32, identity }
+```
+
+第一期 record 布局（version 1，纯向量，定长 `20 + ceil(D/8)`）为
+`{ global_cluster_id u32, input_file_id u32, physical_row_offset u32,
+bias f32, multiplier f32, code bytes }`。对象长度恰为
+`header_len + record_count * record_len + 16`。以上布局由 `tarn-index`
+的固定格式测试样本钉住。
 
 CRC32C 覆盖前面的全部 header/record 字节，不含 Trailer。reader 校验魔数、保留
 字节、版本、对象长度、完整记录边界、解析条数、参数绑定和 CRC。接受清单记录对象
@@ -571,7 +641,7 @@ meta，已固定的在途查询可完成。无 catalog 变更的快照推进保�
 
 | 阶段 | 交付内容 | 验收条件 |
 | --- | --- | --- |
-| 1. 规划与格式 | 参数规划、不可变身份、静态路由、训练/spill 编码，以及最小纯向量 TIDX 读写 | 读写 fixtures、损坏/截断检查；覆盖任意支持维度、溢出、空代/分区/簇；明确标量能力声明与未知版本处理 |
+| 1. 规划与格式（2026-11 已实现） | 参数规划、不可变身份、静态路由、训练/spill 编码，以及最小纯向量 TIDX 读写 —— 已在 `tarn-index` 交付（`plan`、`routing`、`identity`、`training`、`spill`、`tidx` 模块），fixtures 提交于 `tests/fixtures/`，第一期实验结果见 `crates/tarn-index/docs/feasibility.md` | 读写 fixtures、损坏/截断检查；覆盖任意支持维度、溢出、空代/分区/簇；明确标量能力声明与未知版本处理 |
 | 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
 | 3. ANN 查询接入 | Meta 绑定、选簇、算术路由、Chunk 读取/缓存、RaBitQ 候选、Parquet 精排与补扫合并 | 与扫描 oracle 比较行身份、精排与回退；召回单独报告；产物损坏、绑定过期或不支持谓词时丢弃全部 ANN 并完整扫描固定快照 |
 | 4. 标量过滤 | 完整字典、Dense postings、NULL/NaN 掩码、三值谓词执行和可选簇剪枝 | 候选截断前执行完整谓词并做差分验收；高基数数据按实际 payload 和内存预算处理，能力降级显式声明 |

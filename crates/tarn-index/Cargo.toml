@@ -8,6 +8,15 @@ license.workspace = true
 
 [dependencies]
 thiserror = "2"
+crc = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+parquet = { version = "58.4", features = ["experimental"] }
+tarn-core = { path = "../tarn-core" }
+tarn-format-parquet = { path = "../tarn-format-parquet", features = ["test-fixtures"] }
+tarn-storage = { path = "../tarn-storage" }
+tokio = { version = "1", features = ["rt"] }
 
 [[bench]]
 name = "rabitq"

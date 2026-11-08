@@ -48,6 +48,8 @@ pub enum Error {
     NonFiniteInput { index: usize },
     #[error("RaBitQ factors or estimate exceed the finite f32 range")]
     NumericOverflow,
+    #[error("RaBitQ code does not satisfy the encoding invariants")]
+    InvalidCode,
     #[error("RaBitQ query and code were prepared by different quantizers")]
     ContextMismatch,
 }
@@ -122,6 +124,62 @@ impl RaBitQ {
     #[must_use]
     pub fn code_size(&self) -> usize {
         self.dimension().div_ceil(8) + 2 * size_of::<f32>()
+    }
+
+    /// Re-attach code bytes restored from a persisted format to this
+    /// quantizer's context.
+    ///
+    /// Persistence restores parameters and codes as bytes; the restored
+    /// quantizer is a *fresh* context — an `Arc` identity is never
+    /// serialized — so codes read back from disk must be attached through
+    /// this constructor instead of deserializing Rust objects. It performs
+    /// the same validation [`RaBitQ::encode`] outputs satisfy: the byte
+    /// length is exactly `ceil(d / 8)`, the last byte's unused high bits
+    /// are clear, the multiplier is finite and nonnegative (it is a
+    /// product of nonnegative terms), and the bias is finite and, for
+    /// squared L2, nonnegative (`||x-c||²`). The inner-product bias may be
+    /// negative. Scoring a restored code through
+    /// [`PreparedQuery::estimate`] keeps the existing context-mismatch and
+    /// numeric checks; a code attached to a different quantizer instance
+    /// still fails with [`Error::ContextMismatch`].
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidCode`] for wrong lengths, set tail bits or
+    /// invalid factor values.
+    pub fn restore_code(
+        &self,
+        sign_bits: &[u8],
+        bias: f32,
+        multiplier: f32,
+    ) -> Result<EncodedVector, Error> {
+        let code_len = self.dimension().div_ceil(8);
+        if sign_bits.len() != code_len {
+            return Err(Error::InvalidCode);
+        }
+        let used = self.dimension() % 8;
+        if used != 0 {
+            let keep = (1u16 << used) - 1;
+            if u16::from(sign_bits[code_len - 1]) & !keep != 0 {
+                return Err(Error::InvalidCode);
+            }
+        }
+        if !bias.is_finite() || !multiplier.is_finite() || multiplier < 0.0 {
+            return Err(Error::InvalidCode);
+        }
+        // A zero multiplier identifies an exactly-zero residual, whose
+        // sign bits are all clear; anything else would corrupt the
+        // inner product's zero-residual special case.
+        if multiplier == 0.0 && sign_bits.iter().any(|&byte| byte != 0) {
+            return Err(Error::InvalidCode);
+        }
+        if self.metric() == Metric::SquaredL2 && bias < 0.0 {
+            return Err(Error::InvalidCode);
+        }
+        Ok(EncodedVector {
+            parameters: Arc::clone(&self.parameters),
+            sign_bits: sign_bits.into(),
+            factors: [bias, multiplier],
+        })
     }
 
     /// Encode an already-rotated vector relative to this centroid.

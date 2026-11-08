@@ -11,13 +11,15 @@ caches; object storage holds the authoritative index.
 This document defines TIDX's persistent format and reading contract. Fixed
 structures have exact byte layouts; variable-length components have logical fields
 and encoding constraints. Concrete record encodings are fixed by component version
-and verified with fixed-format test fixtures. The existing
-[tarn-index](../crates/tarn-index/README.md) implements only quantization primitives.
-The persistent readers, writers, and cache integration described here remain a
-design. The [Index build design](index-build.md) specifies shared sampled training,
-a single full source scan, durable spill, static segment assembly, resource
-management, and recovery. This document and its version-1 structures are unimplemented designs;
-these changes do not describe a migration from deployed TIDX files.
+and verified with fixed-format test fixtures. Phase 1 of the
+[index build plan](index-build.md) (§15) implemented the pure-vector slice of
+this format in [tarn-index](../crates/tarn-index/README.md): the tail anchors
+(§3), the pure-vector chunk layout (§4), `VectorConfig`, `FileManifest`,
+`Centroids`, `Transform`, `ClusterDirectory` and `ChunkDirectory` (§6.4, §5,
+§8), a streaming segment writer and a fully validating reader, pinned by
+committed fixed-format fixtures. The scalar sections (§7), the cache
+integration (§9) and the query path remain a design. There are no deployed
+TIDX files to migrate.
 
 ## 1 Core design principles and specification boundaries
 
@@ -915,6 +917,45 @@ cannot be bypassed by directly deserializing Rust objects. A batch interface may
 check context at the validated batch entry point to avoid per-vector allocations.
 Faiss also supports storing sign codes and factors separately; see the
 [RaBitQUtils definitions](https://raw.githubusercontent.com/facebookresearch/faiss/v1.15.1/faiss/impl/RaBitQUtils.h).
+
+Phase 1 froze `VectorConfig` (kind=1, version=1) as a fixed 72-byte
+little-endian layout:
+
+~~~text
+  0  training_id u8[16]
+ 16  vector_field_id i32
+ 20  dimension u32
+ 24  metric u8                     // 0=SquaredL2 1=InnerProduct
+ 25  normalization u8              // 0=none 1=unit_l2
+ 26  zero_vector_policy u8         // 0=RAW_SCAN_FALLBACK
+ 27  quantizer_kind u8             // 0=RaBitQ 1-bit
+ 28  quantizer_version u16         // 1
+ 30  code_layout u8                // 0=ROW_MAJOR_LSB
+ 31  bits_per_dim u8               // 1
+ 32  code_layout_version u16       // 1
+ 34  factor_codec u16              // 0=F32_BIAS_MULTIPLIER_SOA
+ 36  locator_codec u16             // 0=FILE_U32_ROW_U32
+ 38  transform_kind u8             // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
+ 39  reserved_0 u8 = 0
+ 40  transform_version u16         // 1
+ 42  reserved_1 u16 = 0
+ 44  global_num_clusters u32
+ 48  num_segments u32
+ 52  segment_ordinal u32
+ 56  num_clusters u32              // local count = end(j)-start(j)
+ 60  reserved_2 u32 = 0
+ 64  total_vectors u64
+~~~
+
+`FileManifest` (kind=2, version=1) froze as `file_count u32`,
+`reserved u32=0`, then one entry per file: `uri_len u32` + UTF-8 bytes,
+`object_identity_len u32` + UTF-8 bytes, `byte_len u64`,
+`physical_row_count u64`, `sequence_number i64`. A `ClusterDirectory`
+entry is `global_cluster_id u32`, `first_chunk_id u32`, `chunk_count u32`,
+`reserved u32=0`, `vector_count u64` (24 B, section 8.1); directory
+sections open with `count u32` + `reserved u32=0`. `ChunkDirectory`
+entries keep the 64-byte layout of section 8.2 unchanged. The
+`tarn-index` fixed-format fixtures pin all of these layouts.
 
 ## 7 Scalar Filtering Semantics (Three-Valued Logic)
 

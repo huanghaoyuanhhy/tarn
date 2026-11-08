@@ -9,11 +9,12 @@ NVMe 保存可丢弃缓存，对象存储保存权威索引。
 
 本文定义 TIDX 的持久格式和读取契约。固定结构给出精确字节布局，变长组件给出逻辑
 字段和编码约束，具体 record 编码随组件 version 冻结并用固定格式测试样本验证。
-现有 [tarn-index](../crates/tarn-index/README.md) 仅实现量化原语，本文所述持久化
-读写与缓存接入仍是设计。[索引构建设计](index-build.zh-CN.md) 定义共享训练、
-抽样训练、一次源文件全量扫描、持久 spill、静态 segment 装配、资源管理与恢复流程。
-本文的第一版结构尚未
-实现；本次修订不表示已有部署文件需要迁移。
+[索引构建设计](index-build.zh-CN.md) §15 的第一期已在
+[tarn-index](../crates/tarn-index/README.md) 实现本文的纯向量切片：尾部双锚点
+（§3）、纯向量 Chunk 布局（§4）、`VectorConfig`/`FileManifest`/`Centroids`/
+`Transform`/`ClusterDirectory`/`ChunkDirectory`（§6.4、§5、§8）、流式 segment
+writer 与完整校验 reader，并由已提交的固定格式测试样本钉住。标量 section（§7）、
+缓存接入（§9）与查询路径仍是设计。当前没有已部署 TIDX 文件需要迁移。
 
 ## 1 核心设计原则与规格边界
 
@@ -128,7 +129,8 @@ index_generation 和 training_id，使用前与 meta 核对。training payload �
 向量逻辑配置、分配/数值约定、全局簇数、实际质心和旋转（第 6.4 节）。内联
 cluster_routing 见第 8.4 节，不再生成独立路由产物。解析元数据和 training 产物前
 检查边界和资源上限。CRC 只用于完整性
-校验，不充当身份。具体字节编码和固定格式测试样本随第一份 writer/reader 实现冻结。
+校验，不充当身份。第一期实现冻结了 `VectorConfig` 与 `FileManifest` 的精确
+字节布局（见 §6.4 与 §5 的布局表），固定格式测试样本随其落地。
 
 整代绑定由 index meta 保存。孤立 .tidx 可检查结构和解码，但查询表时还须验证外部
 源绑定、共享参数、路由与覆盖。本节仍是尚未实现的第一版设计，不表示现有 reader
@@ -758,6 +760,42 @@ Reader 为每簇恢复共享的量化上下文，查询与 codes 必须使用同
 可在已验证的批次入口做上下文校验，避免逐向量分配。
 Faiss 也支持分离保存符号码与因子，见
 [RaBitQUtils 定义](https://raw.githubusercontent.com/facebookresearch/faiss/v1.15.1/faiss/impl/RaBitQUtils.h)。
+
+第一期实现冻结了 `VectorConfig`（kind=1, version=1）为固定 72 字节小端布局：
+
+~~~text
+  0  training_id u8[16]
+ 16  vector_field_id i32
+ 20  dimension u32
+ 24  metric u8                     // 0=SquaredL2 1=InnerProduct
+ 25  normalization u8              // 0=none 1=unit_l2
+ 26  zero_vector_policy u8         // 0=RAW_SCAN_FALLBACK
+ 27  quantizer_kind u8             // 0=RaBitQ 1-bit
+ 28  quantizer_version u16         // 1
+ 30  code_layout u8                // 0=ROW_MAJOR_LSB
+ 31  bits_per_dim u8               // 1
+ 32  code_layout_version u16       // 1
+ 34  factor_codec u16              // 0=F32_BIAS_MULTIPLIER_SOA
+ 36  locator_codec u16             // 0=FILE_U32_ROW_U32
+ 38  transform_kind u8             // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
+ 39  reserved_0 u8 = 0
+ 40  transform_version u16         // 1
+ 42  reserved_1 u16 = 0
+ 44  global_num_clusters u32
+ 48  num_segments u32
+ 52  segment_ordinal u32
+ 56  num_clusters u32              // 本地簇数 = end(j)-start(j)
+ 60  reserved_2 u32 = 0
+ 64  total_vectors u64
+~~~
+
+`FileManifest`（kind=2, version=1）冻结为 `file_count u32`、`reserved u32=0`，
+之后每文件一条：`uri_len u32` + UTF-8 bytes、`object_identity_len u32` +
+UTF-8 bytes、`byte_len u64`、`physical_row_count u64`、`sequence_number i64`。
+`ClusterDirectory` 条目为 `global_cluster_id u32`、`first_chunk_id u32`、
+`chunk_count u32`、`reserved u32=0`、`vector_count u64`（24 B，§8.1）；目录
+节以 `count u32` + `reserved u32=0` 开头。`ChunkDirectory` 条目保持 §8.2 的
+64 B 布局不变。上述布局由 `tarn-index` 的固定格式测试样本冻结。
 
 ## 7 标量过滤语义（三值逻辑）
 
