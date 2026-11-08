@@ -25,6 +25,8 @@ MVP **不提供**：
 - tombstone 的自动垃圾回收；
 - 在未经验证的后端上安全的条件写（见 §7）。
 
+计划中的索引构建契约复用这些当前记录：任一配置 revision 变化就使构建失效，不引入 Source/Mount MVCC，也不保留旧配置。见 §12.1 和[索引构建设计](index-build.zh-CN.md)。这部分索引构建集成尚未实现。
+
 ## 2. 每个实体一个对象
 
 ```text
@@ -249,7 +251,7 @@ Mount 只保存 Source 的逻辑名称，不保存引用计数或钉住的 incar
 
 ## 12. 数据面是另一份契约
 
-Catalog 给读者一份完整的 Mount/Source 配置；快照引用来自表格式自身的提交元数据。Catalog 不保证数据文件仍然存在。查询必须：
+Catalog 对每个 Mount 或 Source 返回一份完整的当前记录。分别读取 Mount、Source 和表格式元数据，并不构成跨这些对象的原子快照。数据快照引用来自表格式自身的提交元数据；Catalog 不保证其中的数据文件仍然存在。查询必须：
 
 - 在开始时解析一次 Mount、Source 和表快照，然后在查询生命周期内钉住；
 - 缺失、损坏或无权限的数据文件是明确错误，不能当成空文件；
@@ -257,7 +259,26 @@ Catalog 给读者一份完整的 Mount/Source 配置；快照引用来自表格�
 - 统计信息不可读时选择“不裁剪、多读”，绝不能“跳过文件”；
 - 给整个查询设置 deadline。
 
-Catalog 的条件写不能替代这份契约；它只保证配置和快照引用是原子的。
+Catalog 的条件写不能替代这份契约；它只原子替换一个实体记录，不会原子绑定 Mount、其 Source 和表快照。
+
+### 12.1 索引构建的配置 revision 失效规则
+
+这是计划中的契约，Catalog 与索引的集成尚未实现。[索引构建设计](index-build.zh-CN.md)定义构建状态和发布协议。Catalog 仍然只保存当前记录，不引入 Source/Mount MVCC，也不提供历史 spec 查询。
+
+Map-Spill-Reduce 构建无需常驻 coordinator，但会在对象存储中持久化计划、冻结的文件/attempt 接受清单、spill 描述符与完成产物记录。这些构建记录用于恢复，不是 Catalog 历史，也不是第二个发布权威；稳定的 `index-meta.json` 仍是唯一发布入口。
+
+`BuildPlan` 除了数据快照和索引输入，还从已解析的当前记录中捕获 `mount_path`、`mount_revision`、`source_name` 和 `source_revision`。在阶段边界、恢复时以及发布前，构建器绕过过期配置缓存，重新读取权威的当前 Catalog 记录，确认两份记录都为 active、revision 与计划相同，并且 Mount 仍引用捕获的 Source。这是逐对象核对，不是跨对象事务。
+
+- revision 变化、删除或重建都会使构建进入终态 `invalidated`。停止调度工作，尽可能取消在途任务，并忽略迟到的结果。重新构建必须捕获新计划；在旧构建里刷新预期 revision 不属于恢复。
+- 所有实际配置 revision 变化都算变更，包括凭证轮换和 `cache_policy` 变化。同 spec 的 PUT 若为 no-op，revision 不变，也不会使构建失效。删除后重建即使最终 spec 相同，也会获得新的 revision。
+- Catalog 读取错误不证明配置发生变化，不归为 `invalidated`。按错误策略重试或失败；读不到记录不能视为校验通过，也不能放行发布。
+- 只有捕获的 revision 仍匹配时才允许恢复。这并不保证固定的数据快照或文件仍可用；构建仍须独立校验快照、schema 和文件身份。
+
+发布的 `index-meta.json` binding 保存相同的四个字段。查询将它与本次请求新鲜解析的 Source/Mount revisions 核对；不匹配则不能使用该索引，可对本次解析的数据快照走 scan。Source/Mount 缺失或不可读仍按原有契约报错。因此，即使只轮换凭证，带旧 binding 的已发布索引也不能服务解析到新配置的请求。已经固定旧配置和索引的在途查询，可以按原有在途查询契约完成。
+
+发布前校验与 `index-meta.json` 条件写针对不同对象。Source 或 Mount 可能在校验后、索引写入前改变；只要 index meta 的 token 尚未变化，带旧 binding 的迟到写入仍可能成功。单对象 CAS **不能**关闭这个竞态。保证的是：检测到变化就使构建失效，解析到新 revision 的请求拒绝旧 binding；迟到的元数据写入不等于旧索引在新配置下可用。这里不保证 worker 即刻停止，也不保证完全没有过期元数据写入。发布必须使用之前捕获的 index meta token；发生冲突不能让旧构建换用新 token 覆盖较新的发布。
+
+未来的集成测试须覆盖 revision 变化（含凭证和缓存策略）、同 spec no-op、删除/重建、读取错误、恢复、校验与发布之间的竞态，以及已经使用旧 binding 的查询。下述 Catalog 测试只覆盖其依赖的单记录保证。
 
 ## 13. 测试
 

@@ -1,0 +1,739 @@
+# Index Construction Design
+
+[简体中文](index-build.zh-CN.md)
+
+This document defines how Tarn constructs an index generation from a fixed source
+snapshot. [TIDX](tidx.md) defines the persistent objects and reader checks;
+[Search](search.md) defines the existing scan path and its index integration.
+These are design contracts: `tarn-index` currently implements the RaBitQ
+quantization primitive, not this builder, training, or TIDX persistence.
+
+## 1. Scope and decisions
+
+The first construction path reads an Iceberg snapshot backed by Parquet, applies
+supported position deletes, and builds IVF, one-bit RaBitQ, and configured scalar
+indexes. A lightweight sample freezes shared parameters; parallel Map tasks scan
+and encode source files once, persist partitioned spills, and independent Reduce
+tasks assemble immutable TIDX objects. One CAS publishes the complete generation.
+
+- Source Parquet files define Map inputs and whole-file eligibility, not segment
+  boundaries. Every indexed source row belongs to exactly one global cluster.
+- Before Map starts, freeze the cluster count `K` and logical segment count `S`.
+  Cluster `c` belongs to ordinal `floor(c*S/K)`. Clusters never span segments and
+  are never moved to rebalance outputs after encoding.
+- `S` counts logical partitions, not necessarily physical files. Nonempty
+  partitions each produce one segment; empty partitions are explicitly declared.
+  The byte target estimates capacity, not a hard segment-size or memory limit.
+- Whole-file coverage belongs to the generation. A source file may be referenced
+  by several segments, but each indexed row occurs exactly once.
+- The failure-free path has one full sequential scan of projected source columns,
+  in addition to bounded sampling. Retries may repeat source reads and report that
+  I/O separately. Reduce reads durable staging, never source Parquet.
+- Workers use bounded memory, local temporary disk, and persistent object-store
+  spills. An on-demand Driver advances durable stage boundaries; no continuously
+  running coordinator is required. Stateless workers do not mean missing recovery
+  manifests or missing selection of successful attempts.
+- Rebuilds create a new generation. Cross-snapshot reuse and incremental cluster
+  maintenance are outside the first version.
+- A build remains valid only while captured Source and Mount revisions match
+  current records. A detected change ends it as `invalidated`; restart uses a new
+  plan and generation without requiring Source/Mount history or MVCC.
+
+The resolver does not yet expose bare-Parquet table discovery. Such a future input
+must supply immutable file identities or verifiable object versions; path-plus-size
+is not a content identity. This entire builder remains a design, not implemented
+behavior of the existing RaBitQ primitive.
+
+## 2. Units and identities
+
+| Unit | Purpose and identity |
+| --- | --- |
+| Logical index | Stable `index_id` and `index-meta.json` publication key |
+| Build | Saved plan, accepted manifests, completion records, and progress |
+| Generation | `index_generation`: one fixed input, configuration, and publication |
+| Index parameters | `training_id`: immutable actual centroids, rotation, preprocessing, and algorithm contracts |
+| Global cluster | `global_cluster_id:u32` in the frozen training artifact |
+| Source row | Immutable source-file identity plus original physical row offset |
+| Map task | A disjoint set of whole source files; `task_id` with distinct retry `attempt_id` |
+| Input file | Build-local `input_file_id:u32` mapped to a pinned source-file descriptor |
+| Segment partition | `segment_ordinal:u32` in `[0,S)`, fixed before Map |
+| Segment object | One immutable `.tidx` with UUID `segment_id`, assigned to a nonempty ordinal |
+| Chunk | A bounded I/O and checksum unit containing rows from one cluster |
+
+An ordinal is a routing coordinate, not an immutable object identity. Reduce retries
+allocate different segment UUIDs and keys; completion records select one output per
+nonempty ordinal. Source-file IDs in spills are not the final segment-local
+`file_id`, and scalar values are not final segment-local `term_id` values.
+
+Training organizes existing vectors; it does not train an embedding neural network.
+Centroids are learned, the orthogonal rotation is generated, and metric/preprocessing
+come from configuration. Workers use identical frozen parameter bytes. Equal vector
+values in different source rows remain distinct records; uniqueness uses source-row
+identity, not vector equality.
+
+## 3. Pipeline and artifacts
+
+```text
+Stage 0  pin input; estimate capacity; partition source files into M Map tasks
+Stage 1  sample selected pages; train; freeze actual parameters and K/S
+Stage 2  scan/project/encode once; spill by static segment ordinal
+         -> accept complete files and exactly one attempt per Map task
+         -> freeze accepted manifest
+Stage 3  S logical Reduce tasks read accepted spills
+         -> bounded merge by cluster; build dictionaries and Chunks
+         -> validate/upload one immutable TIDX per nonempty partition
+Stage 4  validate complete coverage and outputs; CAS index-meta.json
+         -> reclaim staging only after consumers no longer need it
+```
+
+Illustrative object layout; these paths are not a frozen key API:
+
+```text
+indexes/<index_id>/
+  index-meta.json
+  builds/<build_id>/
+    plan.json
+    status.json
+    map-results/<task_id>/<attempt_id>.json
+    accepted/<manifest_id>.json
+    completed-outputs.json
+  generations/<index_generation>/
+    training/<training_id>
+    segments/<segment_id>.tidx
+tidx_staging/<index_generation>/
+  seg_<segment_ordinal>/from_task_<task_id>_<attempt_id>_<part_id>.spill
+```
+
+Each attempt owns immutable output keys; `part_id` supports bounded spill objects.
+The Driver freezes an accepted manifest after all file decisions and successful
+attempt selections. Reducers consume its exact descriptors, including explicit
+empty contributions, without listing prefixes or guessing retry keys. They do not
+need `M*S` empty objects. A completed task without a descriptor or explicit empty
+result is incomplete, not implicitly empty.
+
+Plan and manifests support restart without a daemon. Status is not a second
+publication authority. Local samples, sorting runs, and temporary TIDX files are
+disposable; accepted object-store spills are durable until safe reclamation. No
+separate binary cluster-route artifact is produced.
+
+## 4. Resolve once and save the plan
+
+If first-time index setup updates the Mount to reference a stable `index_id` or
+meta key, complete that update before capturing the plan's `mount_revision`.
+The binding can point to an index with no published generation yet; queries use
+the scan path until one is available. Building and publishing must not update
+the Mount to attach or switch generations, which would invalidate the saved
+binding immediately.
+
+Resolve Mount, Source, table metadata, and the target snapshot once for the input
+plan. Save:
+
+- `mount_path`, `mount_revision`, `source_name`, and `source_revision` from the
+  resolved live catalog records;
+- source storage identity and table identity, metadata/snapshot identity, schema
+  identity, stable field IDs and types;
+- the exact data-file and delete-file lists, immutable file identities, physical
+  row counts, and sequence information needed to apply deletes;
+- vector dimension, metric, preprocessing, zero-vector policy, scalar fields,
+  algorithm versions, training inputs, seeds, and resource limits;
+- the generation identity and the index meta's storage precondition captured
+  before construction, or an explicit first-publication absence condition.
+
+Store no credentials in build manifests. A running task retains its resolved
+storage handle. A resumed task reads the current catalog records, requires both
+saved revisions to match, and reacquires access from those records. It does not
+retrieve historical configuration or continue under replacement credentials after
+a Source revision change. The catalog only needs its current-record protocol.
+
+Configuration revisions are eligibility checks, not physical data identities.
+Keep the source/table, snapshot, schema, and file identity checks independently:
+lake updates do not necessarily change either catalog record. Independent catalog
+reads also do not provide an atomic snapshot across Mount, Source, and the table.
+
+Do not resolve `current_snapshot` again to resume a saved plan. Pinning is a
+logical read contract, not a lease preventing the lake from expiring source
+objects. Missing pinned data fails construction. Unsupported equality deletes or
+deletion vectors retain the reader's explicit error behavior.
+
+The existing request resolver supplies the once-only resolution pattern, but its
+`ResolvedMount` does not yet retain the two catalog revisions or all physical
+identities needed by a durable plan.
+
+### 4.1. Revision validation and invalidation
+
+Read the current Source and Mount from authoritative catalog storage when starting
+or resuming work, at stage boundaries, before accepting worker output, and
+immediately before publication. Long-running stages also need bounded periodic
+checks or equivalent change notification backed by authoritative validation.
+Neither a saved spec nor a stale catalog cache proves that revisions still match.
+
+| Current catalog observation | Build action |
+| --- | --- |
+| Both live records match the saved names/path and revisions | Continue with the original plan |
+| Either revision differs, either record is missing/deleted, or a name/path was deleted and recreated | End as `invalidated` |
+| A read fails or its result is uncertain | Retry under the error policy or fail; do not advance past the gate |
+
+Every actual revision change counts, including Source credential rotation and
+Mount cache-policy changes. A same-spec no-op PUT retains its revision and does
+not invalidate work. Changing a spec and then restoring it still changes its
+revision. Iceberg snapshot advancement alone is not a catalog revision change;
+the saved snapshot remains fixed.
+
+`invalidated` is terminal for this build. Stop scheduling work and accepting late
+results, request cancellation of running tasks, and do not initiate publication.
+It is not a per-file eligibility failure and must not turn into `scan_files`.
+In-flight computation, I/O, or publication may finish before invalidation is
+observed; this is cooperative cancellation, not an instantaneous stop guarantee.
+Discard the build logically and leave its artifacts for safe reclamation. A new
+build gets a new plan and generation; never rewrite saved revisions to resume it.
+The publication race and query guard are defined in §11.
+
+### 4.2. Parameterized capacity planning
+
+`N_plan` is the checked sum of planned data-file physical row counts, used as a
+conservative capacity input. It is not a promise about visible or encodable rows.
+`N_indexed` is audited after complete-file acceptance. Nulls, deletes and late
+fallback may make these counts very different. Dimension `D>0` comes from the
+resolved schema/configuration and is checked against vectors during reads.
+
+```text
+B = 1
+code_len(D) = ceil(D*B/8)
+row_base_bytes(D) = ceil(D/8) + 4 + 4 + 8
+K_recommended = clamp(next_power_of_two(ceil(4*sqrt(N_plan))), 256, 16384)
+K = min(K_recommended, floor_power_of_two(N_sample_accepted))
+S = clamp(ceil(N_plan*row_base_bytes(D)/T_seg), 1, min(S_max,K))
+target_segment_ordinal(c) = floor(c*S/K), 0 <= c < K
+```
+
+This default `K` heuristic preserves powers of two; the reader does not require
+that property for other supported explicit configurations. The formula applies only
+with a positive accepted sample and positive planning input. An explicit incompatible `K` may instead be rejected; record the actual
+choice. Handle empty input/sample under §5, never evaluate `log2(0)`. Stage 0 can
+estimate `K/S`, but Stage 1 freezes their actual values after sample eligibility is
+known. Bounds, multiplication and alignment use checked arithmetic; all budgets
+and `S_max` must be positive. Each nonempty plan satisfies `1<=S<=K`.
+
+`T_seg` has a recommended tuning range of 256–512 MiB; the baseline estimate omits
+scalar payload, directories, repeated transforms and alignment. It cannot promise
+a byte bound or balanced partitions. `P_target` is a separate Chunk payload target
+(512 KiB–2 MiB, initially 2 MiB). Vector-only row capacity is roughly
+`floor(P_target/row_base_bytes(D))`; actual formation uses scalar cardinalities and
+all payload overhead (§9). Readers derive lengths from VectorConfig and directories,
+never compiler constants. The centroid table occupies `K*D*4` bytes, and a dense
+rotation adds `D*D*4`; `K_max` does not imply a hardware-cache residency guarantee.
+
+At 10 million planned rows and `T_seg=256 MiB`, ignoring the `S_max/K` cap and all
+non-base overhead:
+
+| D | Code bytes/row | Base bytes/row | Estimated S |
+| --- | --- | --- | --- |
+| 384 | 48 | 64 | 3 |
+| 768 | 96 | 112 | 5 |
+| 1024 | 128 | 144 | 6 |
+| 1536 | 192 | 208 | 8 |
+
+Save `N_plan`, budgets, actual `K/S`, `RANGE_UNIFORM` routing version, `M` task
+assignments and the input-ID mapping in the finalized plan. File assignments are
+disjoint and exhaustive; Map workers may not change this plan independently.
+
+## 5. Stage 1: lightweight sampling and early eligibility
+
+Use Parquet metadata to choose a bounded sample of files, row groups, or pages and
+read only their required vector data. Sampling must use decodable page boundaries,
+account for nested vector representation and dictionaries, and measure physical
+bytes read rather than equate selected rows with I/O. If a reader cannot perform
+bounded page sampling, use explicitly budgeted row-group sampling or fail the
+sampling policy; do not silently replace it with a first full scan.
+
+Apply the same position-delete URI matching, sequence rules, and physical-row
+semantics as search. Preserve row weights across differently sized files and record
+the selection algorithm, seed, probabilities/weights, sample size, and reproducible
+input order. A 256K–1M-vector sample and under 5% source I/O are tuning goals for
+large inputs, not universal guarantees; small inputs and page granularity require
+explicit limits and reporting. Budget decoded sample bytes as well as row counts.
+
+NULL vectors are non-searchable as in the scan path. Wrong dimensions, corrupt
+files, and unsupported source semantics fail explicitly. Unencodable vectors that
+the scan path can still handle require whole-file fallback, including cosine zero
+vectors under TIDX policy. Equality deletes and unsupported deletion vectors remain
+errors because the current scan reader cannot apply them either. The locator codec
+permits at most `2^32` physical rows per file; the largest zero-based offset is
+`2^32-1`, independent of deletes.
+
+Sampling is not a complete eligibility proof. Exclude known fallback files from
+training where possible, but a later failure may remove a file's entire output
+without retraining. This changes representativeness, not coverage correctness.
+
+An empty sample does not prove zero searchable rows. Retry sampling within an
+explicit budget, fail with a diagnostic, or publish a declared scan-only generation
+with all unproven files in `scan_files`. Never invent centroids or claim indexed
+coverage from an empty sample. A final generation with no indexed vectors uses
+`segments=[]`, `training=null`, and `cluster_routing=null`; files actually proven
+to contain no indexable rows may appear in `indexed_files` with count zero. Build
+artifacts may retain a training result even when the published generation omits it.
+
+## 6. Train and freeze index parameters
+
+The immutable training artifact records at least:
+
+```text
+training_id, artifact_version, index_generation
+vector_field_id, dimension D, metric, bit width B=1
+normalization, zero_vector_policy
+training/assignment/query-selection algorithm versions and settings
+actual f32 rotation R and its application convention
+actual f32 centroids indexed by global_cluster_id; actual K
+quantizer version, bit ordering, tie-breaking and numerical conventions
+sampling provenance and training diagnostics
+```
+
+A mini-batch K-Means trainer is a candidate, not a frozen library dependency. For
+L2, assignment and query selection minimize `||x-c||^2`, equivalently maximize
+`2*dot(x,c)-||c||^2`; a dot product alone is not nearest-centroid selection. Cosine
+normalizes vectors before rotation and specifies its centroid/training convention;
+normalizing inputs does not make ordinary mean centroids equal-length. Ordinary
+IP retains vector norms and requires its own evaluated assignment/selection rules.
+
+Generate the orthogonal rotation and train in a consistently defined coordinate
+space; do not describe the RaBitQ rotation as an embedding model being trained.
+Freeze actual f32 parameters before encoding, with deterministic tie-breaking such
+as smallest cluster ID. Saving only a seed cannot reconstruct the same transform
+across library versions. Reduce `K` for insufficient accepted samples under §4.2
+or reject an explicit incompatible configuration. Empty clusters remain legal.
+
+Persist the training artifact and finalized build plan, including actual `K`, `S`
+and routing version, before Map starts. Workers verify these bindings and use the
+same bytes. Each TIDX retains the actual rotation and its assigned centroid range,
+including empty clusters, for independent decoding. Replacing parameters or static
+partitioning after encoding begins requires a new generation and re-encoding.
+
+## 7. Stage 2: one full scan, Spill, and file acceptance
+
+Each of `M` Map tasks owns a disjoint set of whole files. Read vector and configured
+scalar columns under the pinned schema and visibility. For each indexable row:
+
+```text
+original vector -> preprocessing -> rotation -> one global cluster
+  -> residual -> RaBitQ codes, bias, multiplier
+  -> segment_ordinal = floor(global_cluster_id*S/K)
+  -> bounded spill buffer for that ordinal
+```
+
+Temporary records logically contain `global_cluster_id:u32`, `input_file_id:u32`,
+`physical_row_offset:u32`, `bias:f32`, `multiplier:f32`, `ceil(D/8)` code bytes, and
+typed scalar values with NULL/NaN state. Input IDs resolve through the saved plan;
+Reduce later assigns segment-local file and term IDs. Strings use versioned lengths
+or offsets/value areas, so the complete record is not assumed fixed-width. A fixed
+vector portion does not make scalar payloads free or bounded by vector dimensions.
+Full raw vector columns need not be retained after encoding.
+
+### 7.1. Spill framing and manifests
+
+Each spill has a versioned header identifying generation, training, task, attempt,
+part, target ordinal, dimension/bit width, record layout, scalar schema, and input
+file mapping/plan identity. Header/record lengths must be checked before allocation;
+versioned records must be independently parseable with their declared scalar
+encoding. Freeze exact header/record byte layouts with reader/writer fixtures in
+the first implementation, rather than serializing native Rust structures.
+
+The fixed 16-byte little-endian trailer is:
+
+```text
+record_count:u32 | crc32c:u32 | magic:"SPL0" (4 B) | reserved:u32=0
+```
+
+CRC32C covers every preceding header/record byte, excluding the trailer. Readers
+validate magic, reserved bytes, supported version, object length, complete record
+boundaries, parsed count, parameter bindings, and CRC. The accepted manifest records
+object key, length, checksum and record count, so it also binds trailer values.
+Rotate parts before byte budgets or the u32 count would overflow; part IDs and byte
+arithmetic must not wrap. Finish immutable upload before publishing its descriptor.
+
+### 7.2. Whole-file and attempt acceptance
+
+Keep records in bounded per-file staging or runs tagged by `input_file_id`. Only a
+fully processed file can be accepted. If its last row requires fallback, exclude
+all earlier contributions across all segment spills before Reduce emits output.
+A mixed spill may be retained only with an explicit accepted-file filter applied
+before merging. Continue processing other files owned by that task; one rejected
+file must not silently omit the rest. Read/corruption failures fail the attempt or
+build rather than masquerade as a successful empty file.
+
+A Map result reports every assigned file's outcome, indexed row count and fallback
+reason, plus spill descriptors or explicit empty contributions. After all task
+results, the Driver selects exactly one complete successful attempt per task and
+freezes the accepted-file/attempt manifest. Its coverage must equal the planned
+inputs. Retries have different keys, and a valid CRC is not proof an attempt won.
+A future row-group task split must retain file-level acceptance across all ranges.
+
+Reducers consume only the selected objects and accepted files. An accepted manifest
+is immutable and identified in every Reduce result. Replacing any accepted input
+requires a new manifest identity and invalidates dependent Reduce results; do not
+mix outputs produced from different accepted manifests.
+
+Late file fallback does not change frozen centroids or routing. A large cluster is
+not a reason to drop rows, reassign it, or classify its files for supplemental
+scanning. Format representation errors and underlying write failures remain explicit.
+
+## 8. Stage 3: bounded Reduce by static partition
+
+There are `S` logical Reduce tasks, each responsible for one ordinal. Scheduling
+concurrency is independent of `S`; tasks may run in one process or on temporary
+workers without changing identities. Each reads its accepted spill descriptors,
+validates §7.1, and filters out all rejected-file contributions.
+
+Sort by `(global_cluster_id, input_file_id, physical_row_offset)` using bounded local
+runs and limited fan-in multiway merging. Detect repeated source-row identities;
+identical values from distinct rows are not duplicates. Stream each complete cluster
+through consecutive Chunks without holding the whole partition or cluster in memory.
+Reduce reads only staging plus the frozen plan/training, never source Parquet.
+
+Static routing balances cluster IDs, not row counts or bytes. Even a single cluster
+may contain nearly all accepted rows. `T_seg` therefore cannot bound reducer memory
+or final object size. Spill, backpressure, and bounded multipart upload limit the
+working set. An oversized cluster remains with every other cluster assigned to its
+ordinal; there is no dedicated-segment exception or post-Map rebalancing.
+
+Merge neither retrains nor requantizes. Verify that every record's global cluster
+belongs to the assigned range and that its input file was accepted. Empty partitions
+produce a validated empty result instead of a TIDX file. Every ordinal still needs
+one selected successful completion, including empties.
+
+## 9. Assemble dictionaries, Chunks, and segments
+
+Segment membership is frozen. Replay accepted encoded records from local temporary
+storage or durable spills to build complete typed sorted dictionaries, assign final
+`term_id` and segment-local `file_id`, and then encode Chunks. These passes do not
+read source Parquet. FileManifest binds each local ID to the original immutable
+source identity. Cross-segment refinement groups locators by that identity, never
+by unqualified segment-local file IDs.
+
+Every Chunk contains rows from one cluster in a shared local order for codes,
+factors, locators and scalar postings. LocalScalarIndex uses plain dense bitsets,
+with length `ceil(n/8)` for each present term posting and each NULL/NaN mask at
+`n=chunk.row_count`; bits are LSB-first, unused final bits are zero. Empty stored
+masks still have this length. An absent term in a complete posting directory denotes
+an empty set. Three-valued logic is unchanged. ClusterEquality is a separate
+cluster-domain component and retains its separately versioned bitmap encoding.
+
+Dense scalar payload depends on distinct terms, not only field count:
+
+```text
+scalar_bitmap_bytes(n) = ceil(n/8) * sum_f(t_f + 2)
+```
+
+Here `t_f` is the number of terms present in the Chunk and the two masks are NULL
+and NaN (all zero for inapplicable cases). Add directories, segment dictionaries,
+and alignment separately. At 8192 rows, a field with a distinct value in each row
+needs 8 MiB just for term postings. A fixed per-field `1/8 B/row` estimate or a
+constant safety factor cannot cover this growth.
+
+Form Chunks using actual encoded byte accounting under the `P_target` soft target,
+including header, subsection directory, all arrays/masks and internal padding.
+Keep memory bounded while evaluating candidate sizes. High-cardinality dictionaries
+may spill; a configured policy may explicitly disable a field's index capability,
+requiring query fallback for predicates that need it. Never truncate dictionaries
+or postings while claiming completeness. A single-row payload larger than the soft
+target is allowed only within explicit reader/writer resource limits; unrepresentable
+rows or metadata cause explicit failure or a supported capability fallback.
+
+Chunk starts are 4096-byte aligned; hot arrays start at 64-byte relative offsets.
+`stored_len=align_up(payload_len,4096)`. CRC and cache values include internal
+padding but exclude trailing alignment padding. Memory-base alignment still needs
+an aligned buffer or an unaligned-safe execution path. The tuning range is
+512 KiB–2 MiB per payload, retaining 2 MiB as the initial default; it is not a
+reader format constant. Empty clusters write no Chunks and small clusters add no
+fake rows. Array lengths derive from stored dimension and row counts.
+
+For ordinal `j`, let `start=ceil(j*K/S)` and `end=ceil((j+1)*K/S)`. A nonempty
+segment's Centroids and ClusterDirectory contain every global cluster in this
+range, including empty ones, in order. Local `cluster_id=c-start`. Empty clusters
+have `vector_count=0`, `first_chunk_id=0`, `chunk_count=0`; nonempty ones own one
+consecutive Chunk range covering `[0,vector_count)` without gaps or overlap.
+`nprobe` counts selected global centroids, including any that turn out empty.
+
+The final meta carries:
+
+```json
+{
+  "cluster_routing": {
+    "version": 1,
+    "strategy": "RANGE_UNIFORM",
+    "num_clusters": 4096,
+    "num_segments": 8,
+    "empty_segment_ordinals": [3]
+  }
+}
+```
+
+`segments[]` maps every nonempty ordinal to one immutable segment UUID, key, length,
+and metadata descriptor. Its ordinals and explicit empty ordinals form an exact
+disjoint partition of `[0,S)`. Missing entries are corruption, not implicit empties.
+No separate `cluster_routes` object is read or written. A zero-indexed-vector
+generation instead uses the null routing/training contract in §5.
+
+## 10. Finish and validate immutable artifacts
+
+Write each TIDX sequentially as Prefix, Chunks, metadata sections, Footer, Trailer.
+Compute offsets, alignments and CRCs, then validate with the reader independently
+of writer accounting. Check local/global cluster bindings, file references, row
+counts, array/bitmap domains, dictionary completeness, locators, and all byte ranges.
+
+Upload through a bounded immutable-object writer, not the existing whole-`&[u8]`
+catalog write interface. Finalize the upload before recording completion. The
+baseline publication gate verifies remote object identity/length and all required
+section/Chunk checksums by bounded readback; account for this extra index read.
+A future verified end-to-end upload checksum contract may replace redundant reads,
+but a successful tail read alone does not validate every payload.
+
+The publication meta references immutable training through its versioned descriptor
+with object key, length, CRC32C and `training_id`. It inlines the frozen routing
+parameters and explicit empty ordinals, and binds each nonempty ordinal to its
+selected completed object. Validate that every Reduce result used the same accepted
+manifest, training and finalized plan. TIDX defines the matching rules; exact new
+record encodings need reader/writer fixtures before compatibility is claimed.
+
+Validate generation coverage, not only segment-local counts:
+
+```text
+indexed_files intersect scan_files = empty
+indexed_files union scan_files = pinned data-file set
+each required indexed source row -> exactly one output locator
+each output row -> exactly one routed global cluster
+each nonempty global cluster -> exactly one segment location
+each local cluster -> its unique ordinal and exact global ID
+nonempty segment ordinals + explicit empty ordinals = exactly [0,S)
+sum(indexed_row_count) = N_indexed = sum(segment vector counts)
+```
+
+The meta's `indexed_files` entries include `indexed_row_count` as a decimal u64
+string. This is the successful encoded count after visibility and permitted row
+exclusions, not the source's physical row count. Segment `referenced_files` entries
+identify files without asserting their entire coverage. Counts alone cannot detect
+a duplicate row paired with an omission: disjoint input ownership, attempt
+selection, per-file accounting, and locator uniqueness/coverage checks must agree.
+
+This full row audit is a publication gate. Queries validate the pinned meta and
+complete ordinal mapping plus the local metadata and payloads they actually load; they do
+not read every unselected segment to repeat the builder's source-row audit.
+
+Produce a report with coverage, fallback reasons, cluster-size distribution, output
+sizes, I/O, resource peaks, and training diagnostics. Compare sampled ANN queries
+against the exact scan oracle to assess recall separately from structural
+correctness. A mandatory per-build quality threshold is a policy decision, not an
+implicit guarantee provided by RaBitQ or a fixed `nprobe`.
+
+## 11. Publish and query
+
+Only after every referenced immutable object passes validation, construct the
+complete index meta with the plan's `mount_path`, `mount_revision`, `source_name`,
+and `source_revision` in its binding. Revalidate both current catalog revisions
+immediately before CAS; a change ends the build as `invalidated`, and a read error
+does not authorize publication. Use the original index-meta precondition. Initial
+publication uses conditional creation. A CAS conflict ends this publication
+attempt; do not copy the catalog's read/retry/upsert loop and overwrite a newer
+generation.
+For an ambiguous response, reconcile against the published generation and durable
+completion records; a different current generation alone cannot prove whether an
+earlier publication succeeded before being superseded.
+
+Source, Mount, and index meta are separate objects. Their individual conditional
+writes cannot make revision validation and publication one atomic operation:
+
+```text
+validate Source S1 and Mount M1
+  -> Source changes to S2
+  -> the old build's index-meta CAS may still succeed
+```
+
+A successful CAS makes a complete generation visible, but does not prove it is
+usable with the current configuration. Queries must compare all four binding
+fields with the Source/Mount records freshly read and pinned for that request.
+If they differ, discard ANN and scan the request's pinned source snapshot. An
+already pinned request may finish with its old configuration; this design does
+not revoke in-flight requests. A catalog read failure follows request resolution's
+error policy, rather than silently using an old binding or storage handle.
+
+This guard prevents a query resolved under the new configuration from using late
+old metadata. The original index-meta token also prevents an old build from
+overwriting a newer generation that has already won publication. An old build
+that wins first can cause the newer build's CAS to conflict. Preventing all such
+late writes would require a shared commit point or additional coordination and
+is outside this design. Do not blindly delete visible metadata when detecting
+invalidation: it may be read by an older pinned request or already superseded.
+
+The build remains bound to its original snapshot even if the lake advances. Queries
+must verify their own pinned snapshot against the published binding. Whether the
+scheduler cancels work for an older table snapshot or queues a newer build is a
+separate freshness policy; neither choice permits relabeling old artifacts with
+a new snapshot. Source/Mount revision invalidation is mandatory, not this optional
+snapshot policy.
+
+Queries pin the complete meta, load the shared parameters, choose global clusters,
+and compute each owning ordinal. Skip only explicitly empty partitions or clusters
+validated empty in a loaded directory; missing mappings are errors. Segment-local
+ClusterEquality summarizes each whole resident cluster and can prune it using
+sound predicate rules after loading the owning segment's metadata. It is not a
+global summary available before opening those segments; earlier pruning requires
+an explicitly available complete summary.
+
+Evaluate the complete scalar predicate before candidate truncation. The first
+candidate policy may retain a bounded `candidate_limit >= k` per participating
+segment, then refine with original vectors and merge with `scan_files` results.
+This is a candidate-budget policy, not independent training per segment, and its
+recall effects must be measured when routing or layout changes. Refinement does not recover
+unvisited clusters or candidates already omitted.
+
+For this first version, a required index artifact or exact-filter capability that
+is unavailable makes the request discard all ANN candidates and scan the complete
+pinned source snapshot. A failed segment may share source files with healthy
+segments, so independently scanning its referenced files would overlap their
+contributions. Local fallback requires explicit cross-segment exclusion by source
+file identity and is deferred. Optional coarse statistics can simply be skipped.
+
+Old generations and orphaned uploads are not deleted at publication. Reclamation
+must account for active builds, in-flight readers and cached old meta; retention and
+GC require a separate policy before automatic deletion is enabled.
+
+## 12. Recovery, reclamation, and resource accounting
+
+Every recovery or reuse requires both saved Source/Mount revisions to match current
+live records. Preserved artifacts do not authorize cross-revision reuse.
+
+| Boundary | Recovery contract |
+| --- | --- |
+| Source/Mount changed, deleted, or recreated | Mark `invalidated`; a replacement build uses a new plan/generation |
+| Catalog validation read fails | Retry or fail; do not assume unchanged or proven invalidation |
+| Parameters not frozen | Re-sample/retrain the same pinned input under its budgets |
+| Parameters/plan frozen, Map incomplete | Retry missing tasks with new attempt keys and unchanged parameters |
+| Accepted durable spills present | Validate binding, length, checksum and selected attempt, then reuse |
+| Reduce local runs lost | Rebuild from accepted spills, without reading source Parquet |
+| Accepted spill missing or corrupt | Fail, or rerun affected Maps and freeze a replacement accepted manifest; invalidate dependent Reduce results |
+| Reduce incomplete | Retry from its accepted manifest with a fresh segment UUID/key |
+| Final objects uploaded and recorded | Revalidate bindings and reuse without retraining |
+| CAS conflict | Preserve published state and report conflict; do not refresh the token and overwrite |
+
+Progress can record planned, sampling, training, mapping, reducing, validating and
+publishing, with published/invalidated/failed/conflict/cancelled outcomes. Reconcile
+progress against actual artifacts and publication after restart. This design does
+not claim distributed leases, work stealing, or fine-grained training checkpoints.
+
+Budget CPU concurrency, decoded vectors, samples, centroids/rotation, per-partition
+Map buffers, open uploads, sorting fan-in, dense bitsets/dictionaries, delete maps,
+metadata, temporary disk and staging bytes. Do not allocate one unbounded buffer
+per `M*S` pair. The existing read-byte limiter alone cannot bound this work; apply
+backpressure before admitting it.
+
+Report sampling reads, the normal full scan, retry reads, staging writes/reads,
+local spill, final uploads and index-validation readback separately. The successful
+path projects vector/scalar columns once after sampling, then replays encoded
+staging as needed. It saves a source pass but adds durable shuffle I/O; measure the
+tradeoff rather than assuming every workload becomes cheaper.
+
+After publication or terminal abandonment, staging can be reclaimed only when no
+active or resumable task still consumes it. A 1–2 day bucket TTL is an optional
+operational policy, not a correctness guarantee: it must exceed the permitted
+build/recovery window or explicitly make older builds non-resumable. Generation
+prefix isolation does not authorize deleting still-active inputs. Old published
+segments/training have separate retention for in-flight readers and cached meta;
+never apply staging TTL to those objects. Cleanup may retry independently of CAS.
+
+## 13. Implementation seams and acceptance
+
+- Extend once-only Mount/Source resolution with both catalog revisions and durable
+  table, snapshot, schema, and file identities. Add authoritative revision gates
+  and the query binding check. Reuse Parquet field-ID reading and row locations.
+- Share position-delete visibility and row eligibility with search; do not fork a
+  second interpretation of deleted, NULL, malformed, or extreme-valued vectors.
+- Add training/rotation, frozen-parameter restoration, and batch encoding around
+  the existing `tarn-index` primitive. TIDX writing/reading must restore the right
+  quantization context rather than deserialize Rust `Arc` identity.
+- Add bounded immutable uploads, durable spill readers/writers and accepted
+  manifests. Keep publication records separate from transfer and build progress.
+- Add budgeted Parquet page/row-group sampling; existing scan support alone does
+  not imply random vector-page sampling is implemented.
+- Create orchestration modules with their first implementation; do not create
+  placeholder crates merely to mirror this pipeline.
+
+Acceptance covers shared parameters across workers, exhaustive file assignments,
+one source file contributing to several segments, exact arithmetic routing and
+ordinal/UUID separation, oversized/skewed partitions streamed with bounded memory,
+empty input/sample/clusters/partitions, late whole-file fallback, duplicate attempts,
+missing/truncated/corrupt spills, overflow and variable scalar framing, immutable
+Reduce retries, lost local runs, accepted-manifest replacement and dependent output
+invalidation. Verify dense bit ordering/tails, high-cardinality byte accounting,
+scalar capability fallback, exact locator coverage and metric-specific selection.
+Exercise crashes at each durable boundary and source/CAS races. Reduce must perform
+zero source-Parquet reads; the no-retry path has only one full source scan beyond
+sampling. Query fallback must not duplicate source rows. Measure recall against the
+scan oracle, throughput, peak memory/disk, staging amplification, segment/Chunk sizes
+and query fan-out.
+
+Exercise Source/Mount changes during sampling, encoding, merge, upload, recovery,
+and the final validation-to-CAS window. Include credential/cache-policy changes,
+same-spec no-ops, change-and-restore, delete/recreate, and catalog read failures.
+Verify terminal invalidation and rejection of late worker results; new-configuration
+queries must reject late old meta, while already pinned queries may complete.
+Snapshot advancement without a catalog change must keep its separate semantics.
+
+## 14. Decisions to freeze with the first implementation
+
+The static ownership, whole-file acceptance, durable shuffle, bounded reduction,
+coverage and publication invariants are fixed. Implementation and measurement must
+still choose:
+
+- trainer and rotation libraries, metric-specific rules, initialization, stopping
+  criteria, sampling probabilities/budgets, seeds and small-sample policy;
+- durable source identity and exact versioned encodings of the build plan,
+  training, spill headers/records and task/accepted/completion manifests;
+- `S_max`, resource limits, segment/Chunk target tuning, scalar capability policy,
+  candidate budgets and bounded upload implementation;
+- source-snapshot freshness policy, revision-check intervals, quality gates,
+  retention/recovery windows and the user-facing build API.
+
+These choices preserve one frozen parameter set and routing plan, exactly one
+cluster and segment per indexed row, complete file coverage and atomic publication.
+
+## 15. Implementation phases and exit criteria
+
+Deliver five reviewable milestones. The early implementation can restrict supported
+configuration, but must declare capabilities truthfully and retain the final identity,
+coverage and publication contracts. A single-process Driver is the first execution
+model, not a weaker file-acceptance or durability model.
+
+| Phase | Deliverable | Exit criteria |
+| --- | --- | --- |
+| 1. Planning and format | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
+| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
+| 3. ANN query integration | Meta binding, centroid selection, arithmetic routing, Chunk loading/cache, RaBitQ candidate generation, Parquet refinement and supplemental scan merge | Compare row identities, exact refinement and fallback with the scan oracle; report recall separately; corruption/stale bindings/unsupported predicates discard all ANN contributions and scan the complete pinned snapshot |
+| 4. Scalar filtering | Complete dictionaries, dense postings, NULL/NaN masks, three-valued predicate execution and optional cluster pruning | Differential tests for full predicates before candidate truncation; high-cardinality workloads respect actual payload and memory budgets, with explicit capability fallback |
+| 5. Multiple workers and performance | Run existing task contracts across hosts, improve bounded scheduling/transfer and measured hot paths | Cross-host retries/crashes preserve unique coverage and immutable outputs; measure throughput, request counts, I/O amplification, tail latency and resource peaks |
+
+In phase 1, also perform small feasibility experiments for page-sampling physical
+I/O, metric/rotation/centroid correctness, training quality and dense bitmap size
+growth. Use offline exact-query comparisons before a production ANN service exists;
+these results can change tuning or implementation choices before the writer hardens.
+Exact header/record fixtures should land with their working reader/writer, not as
+placeholder crates or an unsupported compatibility promise.
+
+Fixed-format test fixtures pair stored bytes with independently specified expected
+values. They catch same-version layout or semantic changes that a new writer and
+reader might otherwise share. There are no deployed TIDX files to migrate today;
+phase 1 does not require a multi-version compatibility layer. Persisted published
+formats retain their declared version's meaning. Spill/build recovery may reject
+software-version changes unless that compatibility is explicitly supported.
+
+Phase 2 must already include file-level atomic acceptance, unique attempt selection,
+immutable Reduce outputs, bounded memory and revision/CAS guards. Waiting for the
+multi-host phase to add them would change the core protocol. Stage recovery may
+rerun a whole task; distributed leases and fine-grained checkpoints are unnecessary
+for this milestone. Durable staging should use the storage abstraction from the
+start, with a local backend for small tests and an object-store integration check.
+
+Phases 2–3 may initially support vector-only builds with a stated metric set. Any
+query requiring an unavailable scalar index executes the complete scan path; do
+not truncate ANN candidates and then apply the unsupported predicate. Phase 4 adds
+filter acceleration under the existing query semantics. Hardware-specific SIMD,
+more aggressive range coalescing, cache tuning and multi-host scheduling follow
+measured bottlenecks; they do not weaken earlier correctness/resource gates.

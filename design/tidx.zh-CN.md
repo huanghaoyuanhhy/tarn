@@ -8,9 +8,12 @@ TIDX 是 Tarn 写入对象存储的不可变伴生索引，与源 Parquet 文件
 NVMe 保存可丢弃缓存，对象存储保存权威索引。
 
 本文定义 TIDX 的持久格式和读取契约。固定结构给出精确字节布局，变长组件给出逻辑
-字段和编码约束，具体 record 编码随组件 version 冻结并用兼容性样本验证。
+字段和编码约束，具体 record 编码随组件 version 冻结并用固定格式测试样本验证。
 现有 [tarn-index](../crates/tarn-index/README.md) 仅实现量化原语，本文所述持久化
-读写与缓存接入仍是设计。构建任务的调度、训练、资源管理与恢复流程单独设计。
+读写与缓存接入仍是设计。[索引构建设计](index-build.zh-CN.md) 定义共享训练、
+抽样训练、一次源文件全量扫描、持久 spill、静态 segment 装配、资源管理与恢复流程。
+本文的第一版结构尚未
+实现；本次修订不表示已有部署文件需要迁移。
 
 ## 1 核心设计原则与规格边界
 
@@ -21,43 +24,64 @@ NVMe 保存可丢弃缓存，对象存储保存权威索引。
 | 文件定位模式 | 尾部自描述结构：16 B Prefix、64 B Trailer，根入口在 Footer |
 | 不可变性契约 | .tidx 发布后禁止原地修改；快照变更、Compaction、重训练或布局变化分配新 index_generation 和对象 key |
 | 发布入口 | 独立 index meta JSON 通过 CAS 原子切换完整的一代索引 |
+| Cluster 归属 | 每个非空 Cluster 完整归属一个 segment，禁止跨 segment；多个完整 Cluster 可共用一个 segment |
 | 读取与缓存单元 | Chunk 是 I/O、CRC32C 和 Foyer 数据缓存单元；非空 Cluster 可包含多个 Chunks |
 | 对齐规范 | Chunk 绝对起点按 4 KiB 对齐；热点数组相对 Chunk 起点按 64 B 对齐；内存基址另行保证 |
 | 标量过滤语义 | 沿用查询层三值逻辑；精确支持 =、!= 和 AND/OR/NOT，保留 NULL 与 NaN 掩码 |
-| 不支持的谓词 | 对相应覆盖范围完整回退扫描，完整谓词在 Top-K 前执行 |
+| 不支持的谓词 | 丢弃本次 ANN 候选并扫描完整请求快照，完整谓词在 Top-K 前执行 |
 | 向量量化模型 | RaBitQ 1-bit，每向量两个 f32 因子 b、m，块内 SoA |
 | 正确性保证 | 标量精筛精确，簇级粗筛允许假阳性；向量 Top-K 近似，精排不能补回未召回候选 |
 
-Chunk 大小和 compute tile 大小是带单位的独立调优参数。128 KiB payload 和
-32 条向量 tile 是实验起点，不是 reader 依赖的格式常量。
+Chunk 大小和 compute tile 大小是带单位的独立调优参数。Chunk payload 默认目标
+为 2 MiB，32 条向量 tile 仍是实验起点；两者都不是 reader 依赖的格式常量。
 精确全局 Top-K 查询保留现有扫描路径，执行接口与 [Search 设计](search.zh-CN.md)
 衔接。
 
 ### 1.2 身份与快照覆盖
 
-每次构建分配新的 index_generation，每个 .tidx 对象分配新的 segment_id，均为
-16 字节 UUIDv4。同一快照重新训练或改变行序、量化参数和分块方式也必须换身份。
-chunk_id、cluster_id、file_id 都只在当前 segment 内有效，term_id 进一步限定到字段。
+每次构建分配新的 index_generation，冻结的共享索引参数分配 training_id，每个
+.tidx 对象分配 segment_id，三者均为 16 字节 UUIDv4。重新训练或改变行序、量化
+参数、分块方式必须使用新的产物身份。global_cluster_id:u32 在 training_id 内
+标识一个质心；cluster_id、chunk_id、file_id 仍只在当前 segment 内有效，term_id
+进一步限定到字段。第 8 章定义局部簇到全局簇的一对一映射及其 Chunk 范围。
 
-独立的 index meta JSON 保存源和表身份、schema、目标快照、向量字段和检索配置，
-以及每个 segment 的 UUID、对象 key、字节长度、覆盖文件集合和可选 footer 范围提示。
-索引覆盖与补扫覆盖共同构成完整且不重叠的源文件集合。第一版以完整源文件为覆盖
-单位，不能让同一文件同时被多个 segment 声明覆盖。
+所有扫描任务使用同一套冻结的质心、旋转、metric、预处理和分配规则。每条可搜索
+源行只分配到一个全局簇。源 Parquet 决定扫描任务和整文件资格边界。编码前冻结
+K 个全局簇和 S 个逻辑 segment 分区，满足 1 <= S <= K。簇 c 属于
+segment_ordinal = floor(c*S/K)；ordinal 标识分区，segment_id 标识不可变输出
+对象。禁止在任何位置跨 segment 拆簇，包括 Chunk 边界。静态分配均衡的是质心
+数量，不是行数或字节数。segment 字节目标只是规划估算：超目标大簇仍与同分区
+其他簇共存，通过多个有界 Chunk 流式写入，不再通过装箱移动簇。有界外部归并、
+spill 和背压约束工作集，不限制 segment 总大小。源行不复制到多个簇或 segment。
 
-构建器应用目标快照的 position deletes，再索引可搜索行；locator 保留原文件物理
-行号。无法正确编码或无法证明完整覆盖的文件整体进入扫描集合，不静默丢行。
-源格式尚不支持的删除语义保持已有错误行为，例如当前 Iceberg reader 拒绝的
-equality deletes 和 v3 deletion vectors。
+index meta 保存整代的 indexed_files 和 scan_files：两者互不相交，并集等于
+固定快照的全部数据文件。每个索引文件的可搜索行在所有 segments 的并集中恰好
+出现一次。构建器应用目标快照的 position deletes，locator 保留原文件物理行号；
+NULL 向量沿用扫描路径的排除语义。仅核对行数总和不能证明唯一性和完整性。
 
-这些绑定信息的权威记录位于 index meta JSON 的 binding 中，包括源身份、表格式
-和表身份、快照、schema、字段 ID 与类型、覆盖规则及已应用的删除语义。
-Iceberg snapshot 的逻辑类型为 i64；其他格式使用带类型的版本标识。
-查询固定同一请求快照并核对这些约束。第一版不跨快照复用旧 segment；快照不匹配
-时扫描请求快照，不把旧 locator 用于 compaction 后的新文件。
+segment 保存 referenced_files，允许与其他 segment 的引用集合重叠。它表示文件
+引用，不表示完整文件覆盖。同一源文件的行可以分布到多个 segment，但每条行记录
+仍只出现一次。没有可搜索行的文件可出现在 indexed_files 中而没有 segment 引用。
+无法正确编码或无法证明完整贡献的文件整体进入 scan_files；必须在最终归并前
+撤回其全部暂存记录，不得静默丢行。源数据无法读取、损坏或删除语义不支持时保持
+明确错误，包括当前 Iceberg reader 拒绝的 equality deletes 和 v3 deletion vectors。
+
+index meta 的 binding 记录构建捕获的 source_name、source_revision、mount_path、
+mount_revision，以及源与表身份、表格式、快照、schema、字段 ID/类型、覆盖规则及
+已应用删除语义。这四个配置字段必须匹配本次请求新鲜解析并固定的 Source/Mount。
+配置 revision 不是物理数据身份；revision 相同不能代替快照、schema 和文件身份
+验证。Iceberg snapshot 为 i64，其他格式使用带类型版本。第一版不跨快照复用
+segment；快照不匹配时扫描请求快照，不把旧 locator 用于 compaction 重写后的文件。
+
+Source 或 Mount 的任何实际 revision 变化，包括凭证与缓存策略变化，都会使使用
+旧绑定的构建 invalidated，并让已发布的旧索引不再适用于新解析的配置。No-op PUT
+保持 revision，删除后重建则不会。无需保存历史 Source/Mount 记录或引入 MVCC。
+已经固定旧配置的在途查询仍可沿固定的 view 完成。
 
 对象大小不是内容身份。Iceberg 依赖不可变文件和快照绑定；裸 Parquet 必须使用
-不可变 key 或可验证的对象版本。路径覆写使旧索引失效。发布引用的 CAS 和覆盖
-失败后的补扫规则见第 9、10 章。
+不可变 key 或可验证的对象版本。路径覆写使旧索引失效。必需产物或精筛能力失败时，
+第一版丢弃本次全部 ANN 候选并扫描固定快照（第 10 章）；不能只补扫坏 segment
+引用的文件，同时保留这些文件在其他 segment 中的候选。
 
 ### 1.3 全局编码规则
 
@@ -75,26 +99,40 @@ Iceberg snapshot 的逻辑类型为 i64；其他格式使用带类型的版本�
 每个逻辑索引有一个稳定的 index-meta.json 对象 key。该 JSON 同时保存已发布的
 manifest 和当前代引用，通过一次 CAS 原子替换完整内容。Mount 只需引用稳定的
 index_id 或 meta key；重建通过 CAS 更新这个 JSON 切换索引代。
+若首次挂接引用需要更新 Mount，必须先完成更新，再捕获 BuildPlan.mount_revision。
+构建与发布阶段不再修改 Mount 来挂接索引或切代，避免改变计划已固定的 revision。
+该引用的 API 表达仍待设计。
 构建中的状态不写成当前可查询的半份 segment 清单。
 
 | 信息 | 权威位置 | 原因 |
 | --- | --- | --- |
 | index_id、当前 index_generation、已发布 segment 列表 | index meta JSON | 描述整代发布状态并原子切换 |
 | 源、表、快照、schema、删除语义、完整覆盖与补扫集合 | index meta JSON | 查询规划和可见性属于整代契约 |
-| segment 对象 key、字节长度、可选 footer 范围提示 | index meta JSON | 找到不可变对象并完成首次尾读 |
+| 共享训练描述符与内联 cluster_routing | index meta JSON | 绑定冻结参数和确定性的簇到分区映射 |
+| segment_ordinal、segment_id、对象 key、字节长度、referenced_files、可选 footer 范围提示 | index meta JSON | 将非空分区映射到不可变对象并核对局部文件引用 |
 | 向量字段、metric、维度、标量索引字段等逻辑配置 | index meta JSON | 表达用户请求构建的逻辑索引 |
 | 当前文件的 index_generation、segment_id | .tidx Footer，同时在 JSON 中登记 | 校验加载的是预期对象，约束缓存身份 |
 | 物理 VectorConfig、实际质心、旋转、codec/layout | .tidx | 解码该 segment 必须使用其实际构建参数 |
 | file_id 到文件身份/路径的局部映射、字典、簇和块目录、CRC | .tidx | 文件内编号与字节解释自描述 |
 
-JSON 的逻辑配置与 .tidx 中重复的字段 ID、metric、维度和预处理规则必须一致；
-JSON 不能覆盖文件里的物理解码参数。每个 segment 可保存自己的质心和字典。
-FileManifest 位于 .tidx，避免引入跨 segment 的 file_id 协议；它的源文件集合
-必须与 JSON 为该 segment 声明的 covered_files 一致，文件身份也要匹配。
+JSON 的逻辑配置与 .tidx 中重复的字段 ID、metric、维度和预处理规则必须一致，
+不能覆盖物理解码参数。不可变 training 产物保存全部全局质心和实际旋转；每个
+segment 保留同一旋转及本文件使用的精确质心子集，以 training_id 绑定，因此仍可
+独立解码。标量字典和 file_id 编号保持 segment 局部作用域。FileManifest 的文件
+集合与身份必须等于该 segment 的 referenced_files，且每个引用属于 indexed_files。
+不同 segment 的引用可以重叠，行记录不能重复。
 
-整代绑定由 index meta JSON 保存。.tidx 可以独立检查结构和解码数据；
-用于查询某个表时，必须验证外部 index meta
-的快照与覆盖绑定。
+training 描述符包含 version、object_key、file_len、crc32c 和 training_id。
+crc32c 用八位十六进制字符串表示，覆盖完整产物字节。带版本的 payload 重复
+index_generation 和 training_id，使用前与 meta 核对。training payload 包含
+向量逻辑配置、分配/数值约定、全局簇数、实际质心和旋转（第 6.4 节）。内联
+cluster_routing 见第 8.4 节，不再生成独立路由产物。解析元数据和 training 产物前
+检查边界和资源上限。CRC 只用于完整性
+校验，不充当身份。具体字节编码和固定格式测试样本随第一份 writer/reader 实现冻结。
+
+整代绑定由 index meta 保存。孤立 .tidx 可检查结构和解码，但查询表时还须验证外部
+源绑定、共享参数、路由与覆盖。本节仍是尚未实现的第一版设计，不表示现有 reader
+已经支持这些产物。
 
 JSON 的逻辑结构如下，尖括号字符串为示意值：
 
@@ -104,6 +142,10 @@ JSON 的逻辑结构如下，尖括号字符串为示意值：
   "index_id": "<uuid>",
   "index_generation": "<uuid>",
   "binding": {
+    "source_name": "<source name>",
+    "source_revision": "<source revision>",
+    "mount_path": "<mount path>",
+    "mount_revision": "<mount revision>",
     "source_identity": "<source identity>",
     "table_identity": "<table identity>",
     "snapshot": { "format": "iceberg", "id": "<decimal i64>" },
@@ -118,14 +160,36 @@ JSON 的逻辑结构如下，尖括号字符串为示意值：
     "zero_vector_policy": "RAW_SCAN_FALLBACK",
     "scalar_field_ids": [7, 8]
   },
+  "training": {
+    "training_id": "<uuid>",
+    "version": 1,
+    "object_key": "<immutable training artifact key>",
+    "file_len": "<decimal u64>",
+    "crc32c": "<8 hex digits>"
+  },
+  "cluster_routing": {
+    "version": 1,
+    "strategy": "RANGE_UNIFORM",
+    "num_clusters": 4096,
+    "num_segments": 1,
+    "empty_segment_ordinals": []
+  },
+  "indexed_files": [
+    {
+      "uri": "<source file URI>",
+      "object_identity": "<immutable identity>",
+      "indexed_row_count": "<decimal u64>"
+    }
+  ],
   "segments": [
     {
+      "segment_ordinal": 0,
       "segment_id": "<uuid>",
       "object_key": "<immutable object key>",
       "file_len": "<decimal u64>",
       "footer_offset": "<decimal u64>",
       "footer_len": "<decimal u64>",
-      "covered_files": [
+      "referenced_files": [
         { "uri": "<source file URI>", "object_identity": "<immutable identity>" }
       ]
     }
@@ -138,12 +202,50 @@ schema_identity 必须能绑定并验证字段 ID 和类型；snapshot 同时绑
 示例为 cosine，故显式声明单位长度归一化和零向量回退；普通 L2/IP 的
 normalization 必须为 none，不能沿用 cosine 的预处理配置。
 对象长度、偏移等 u64 和 snapshot 的 i64 在 JSON 中用十进制字符串表达，避免
-经过只支持精确 53 位整数的 JSON 消费者时丢失精度。scan_files 使用与 covered_files
-相同的源文件身份记录。meta_version 定义 JSON schema，未知版本禁用该索引路径。
+经过只支持精确 53 位整数的 JSON 消费者时丢失精度。indexed_files、scan_files、
+referenced_files 使用相同的源文件身份记录。indexed_files 另含十进制 u64 的
+indexed_row_count，记录删除与 NULL 处理后实际编码的可搜索行数；referenced_files
+不重复整文件计数。meta_version 定义 JSON schema，未知
+版本禁用索引路径。没有索引可搜索行的代使用 segments = []、training = null、
+cluster_routing = null；仍明确记录文件覆盖，查询只执行声明的补扫。非空代必须
+提供 training 描述符与内联路由。segments 只列非空分区，其唯一 ordinal 与
+empty_segment_ordinals 必须互不相交且恰好覆盖 [0,S)。
 
-所有 segment 完成写入和验证后才能 CAS 更新 JSON；读者每次查询只读取并固定一份
+所有被引用的共享参数和 segment 完成写入及验证，内联路由也通过验证后才能
+CAS 更新 JSON；零行代
+遵循上述 null 产物规则。读者每次查询只读取并固定一份
 完整 JSON，以它决定全部 segment 和补扫集合。CAS 的预期版本来自存储端的 ETag
 或等价条件写令牌；JSON 字段本身不能代替条件写。发布、冲突及旧代保留见第 9.4 节。
+
+### 1.5 参数化规划与载荷预算
+
+D 为非零向量维度，第一版位宽 B = 1，K 为全局质心数，S 为冻结的逻辑分区数。
+读取器从已验证元数据取得实际值，不能使用编译期 profile 常量隐式推断。
+
+~~~text
+code_len(D) = ceil(D*B/8) = ceil(D/8)
+row_base_bytes(D) = code_len(D) + 4 + 4 + 8
+K_recommended = clamp(next_power_of_two(ceil(4*sqrt(N_plan))), 256, 16384)
+K = min(K_recommended, floor_power_of_two(N_sample_accepted))
+S = clamp(ceil(N_plan*row_base_bytes(D)/T_seg), 1, min(S_max,K))
+~~~
+
+N_plan 是从元数据得到的规划估算，不是可见且可编码向量的精确行数；删除、NULL
+和后续整文件回退都会改变最终计数。以上是规划输入和已接受样本均为正时的默认
+构建启发式，实际 K 还受 trainer 约束。小样本可令 K 低于 256，默认仍保持 2 的幂；
+reader 对其他受支持的显式配置不强加幂次条件，而是核对实际 K 与路由。编码前冻结
+实际 K/S。空输入/样本按构建设计处理，不计算 log2(0)，不捏造质心。
+T_seg 通常取 256–512 MiB，Chunk payload 目标可调，通常为 512 KiB–2 MiB；
+两者都不保证实际文件大小。质心表占 K*D*4 字节，限制 K 不能保证适配特定 CPU 缓存。
+
+对 n 行 Chunk，字段 f 有 t_f 个已存 term posting 时，仅位图就占
+(t_f+2)*ceil(n/8) 字节，包含定长 NULL/NaN 掩码，还未计目录、字典及 padding。
+因此每标量字段通常并非每行只占 1/8 字节。8192 行唯一值字段的 postings 本身
+就需要 8 MiB。可按 row_base_bytes 与实测标量成本估算容量，但必须按实际完整
+payload 大小切 Chunk，计入 header、目录、掩码、全部数组和内部对齐；segment
+预算还需包含字典与共享元数据。高基数字段可按第 7.4 节显式禁用索引能力，不能
+截断后声明完整覆盖。stored_len = align_up(payload_len,4096)，尾部 padding
+不进入 CRC 或缓存值。所有算术检查溢出，工作集保持有界。
 
 ## 2 文件整体物理存储布局
 
@@ -162,7 +264,7 @@ Data Chunks Region                    每个 Chunk 独立起始对齐
 Metadata Sections Region              各段独立寻址和校验
   VectorConfig             kind=1     维度、metric、量化配置
   FileManifest             kind=2     segment 内 file_id → Parquet 路径
-  Centroids                kind=3     旋转空间 f32 质心 [K, D]
+  Centroids                kind=3     旋转空间 f32 质心 [local_cluster_count, D]
   Transform                kind=4     f32 旋转矩阵 [D, D]
   ScalarFieldDir           kind=5     字段与标量组件目录
   ScalarDicts              kind=6     segment 内各字段的排序字典
@@ -183,7 +285,8 @@ Footer 是当前 .tidx 的完整字节目录入口，大型表放在独立 secti
 
 文件级 section 和 chunk 目录使用文件绝对偏移；Chunk 子段目录使用相对 Chunk
 起点的偏移。其他嵌套目录的偏移基址由所属组件明确规定。
-“全局元数据”只表示一个 segment 文件内共享，不表示跨 segment 共用编号。
+“文件级元数据”只表示一个 segment 文件内共享。全局簇身份显式绑定到 training_id，
+局部目录下标不在 segment 之间共享。
 
 ## 3 尾部双锚点协议
 
@@ -310,7 +413,8 @@ Footer 之前，互不重叠。验证 checked arithmetic、目录长度、重复
 
 - 职责分离：Cluster 是 IVF 选簇单元，Chunk 是读取、校验和缓存单元；CPU 的
   compute tile 则是计算批次，三者不共用一个没有单位的 block_size。
-- 限制倾斜影响：大簇可以拆成多个有界 Chunk，避免一次载入几十 MiB 的簇数据。
+- 限制倾斜影响：大簇可以拆成多个有界 Chunk，避免一次载入整个簇；其全部 Chunks
+  仍保存在同一个 segment。
 - 适配缓存：writer 配置的最大 Chunk 应在部署的 Foyer 单条 entry 预算以内，
   并计入 key 和编码开销。reader 遇到超过本机缓存策略上限的合法 Chunk 可以
   绕过缓存；缓存拒绝入盘不代表索引损坏。
@@ -318,8 +422,9 @@ Footer 之前，互不重叠。验证 checked arithmetic、目录长度、重复
   回源读取对应 Chunk；源 .tidx 损坏的错误或完整补扫行为见第 10 节。
 - 支持块级剪枝：预留的 ChunkMinMax 可在发起对象存储 GET 前排除整个 Chunk。
 
-约 128 KiB 的有效 payload 是分块实验起点，应与 64、128、256 KiB 及整簇方案
-比较，不是格式常量。目标大小包含局部标量索引、codes、两个因子和 locators。
+有效 payload 的默认目标为 2 MiB（2,097,152 字节），不是格式常量。基准应比较
+1、2、4 MiB Chunks 及整簇方案。目标大小包含 header、子段目录、局部标量索引、
+codes、两个因子、locators 和内部 padding，不含尾部对齐 padding。
 小簇允许小块，不为凑大小填充无效行；Chunk 的实际长度始终以目录为准。
 
 ### 4.2 Chunk 内部物理布局
@@ -371,11 +476,11 @@ ChunkHeader 固定为 64 字节。
 | 偏移 | 字段 | 类型 | 说明 |
 | ---: | --- | --- | --- |
 | 0 | chunk_id | u32 | 当前 segment 内连续分配的块编号 |
-| 4 | cluster_id | u32 | 所属 IVF Cluster 编号 |
+| 4 | cluster_id | u32 | 所属完整簇在 segment 内的编号 |
 | 8 | row_count | u32 | 块内向量条数 N，必须大于 0 |
 | 12 | subsection_count | u16 | 子段数量；包含局部标量索引且没有扩展时为 5 |
 | 14 | header_version | u16 | 第一版为 1 |
-| 16 | cluster_row_start | u64 | 本块首行在所属簇内的逻辑行号 |
+| 16 | cluster_row_start | u64 | 本块首行在所属完整簇内的偏移 |
 | 24 | payload_len | u64 | 有效 payload 长度，不含末尾 4 KiB 补齐 |
 | 32 | directory_offset | u32 | 子段目录相对 Chunk 起点的偏移，第一版为 64 |
 | 36 | directory_entry_size | u16 | 第一版为 32 |
@@ -419,13 +524,14 @@ SubsectionEntry 固定为 32 字节。
 
 所有子段共享 local_id ∈ [0, N) 这一行号域。Codes、Bias、Multiplier 和 Locators
 各有 N 个按 local_id 一一对应的条目。局部标量索引是覆盖该行号域的集合表示，
-其字段数、term 数和单个位图的基数不要求等于 N。簇内行号为
-cluster_row_start + local_id，不能把簇内行号直接作为块内数组下标。
+其字段数、term 数和单个位图的基数不要求等于 N。所属完整簇内的行号为
+cluster_row_start + local_id，不能把该行号直接作为块内数组下标。
 
 1. **LocalScalarIndex。** 保存本块被索引字段的局部 postings，以及各字段的
-   null_bitmap 和 nan_bitmap。位图采用有明确 codec/version 的 portable Roaring
-   32 位序列化，表示匹配 term 的 local_id；字段与 posting 目录为每个位图记录
-   offset 和 length。完整覆盖、缺失 term 和三值逻辑的约束见第 7 节。
+   null_bitmap 和 nan_bitmap。所有位图采用带版本的 PLAIN_DENSE_LSB codec，
+   长度严格为 ceil(N/8) 字节，空掩码也保持该长度。字节 floor(local_id/8) 的
+   第 local_id%8 位标识匹配行；最后一字节的无效高位为零。字段与 posting 目录
+   为每个位图记录 offset 和 length。完整覆盖、缺失 term 和三值逻辑见第 7 节。
 2. **Codes。** RaBitQ 1-bit 符号码，采用 ROW_MAJOR_LSB 紧凑布局，每行占
    ceil(D / 8) 字节；768 维为 96 字节。正残差置 1，零或负残差置 0；每字节
    从最低位开始，末字节未使用的位必须为 0。
@@ -460,12 +566,12 @@ CRC32C。CRC 通过后仍须检查以下结构约束：
 实现遵守第 1.3 节的端序和字节编解码规则。不得将未经验证的字节直接转为 Rust
 结构体或数值切片；读取资源上限与失败回退遵循第 10 节。
 
-## 5 全局 FileManifest 与块内 Locators 的区别
+## 5 FileManifest 与块内 Locators 的区别
 
-这里的“全局”仅指当前 segment，也就是当前 .tidx 文件。FileManifest 与 Locators
-分别解决文件身份解析和逐向量物理行定位，职责如下：
+FileManifest 在一个 .tidx 文件内共享，不是整代覆盖清单。它与 Locators 分别
+解决文件身份解析和逐向量物理行定位，职责如下：
 
-| 对比项 | 全局 FileManifest | 块内 Locators |
+| 对比项 | FileManifest | 块内 Locators |
 | --- | --- | --- |
 | 所在目录 | 文件级 SectionEntry，kind = 2 | Chunk 的 SubsectionEntry，kind = 5 |
 | 份数 | 每个 segment 一份 | 每个 Chunk 一份 |
@@ -476,7 +582,9 @@ CRC32C。CRC 通过后仍须检查以下结构约束：
 
 发布的 index meta JSON 保存源文件覆盖等查询规划信息；FileManifest 位于各个
 segment 内，将局部 file_id 解码为源文件路径及对象身份。这样每个 segment 可以
-独立编号，不能用 index meta 文件集合中的序号代替该 segment 的 file_id。
+独立编号，不能用 index meta 文件集合中的序号代替该 segment 的 file_id。同一源文件
+可以出现在多份局部 FileManifest 中，每份只声明本 segment 的引用，不声明整文件
+覆盖；覆盖由整代 indexed_files 和逐行唯一性约束确定。
 
 FileManifest 位于文件尾部的独立元数据段，由 footer 引用；字符串采用 u32 长度
 前缀的 UTF-8 编码，文件数量为 u32，file_id 为 u32。路径或 key 通过请求固定的
@@ -613,6 +721,7 @@ VectorConfig 至少记录以下字段，不能从 reader 编译选项隐式推�
 
 | 字段 | 含义 |
 | --- | --- |
+| training_id | 整代冻结共享索引参数的 UUIDv4 |
 | vector_field_id、dimension | 稳定字段 ID、非零原始维度 |
 | metric、normalization、zero_vector_policy | metric 与预处理规则 |
 | quantizer_kind、quantizer_version | 量化算法与语义版本 |
@@ -621,19 +730,24 @@ VectorConfig 至少记录以下字段，不能从 reader 编译选项隐式推�
 | factor_codec | 第一版为 F32_BIAS_MULTIPLIER_SOA |
 | locator_codec | 第一版为 FILE_U32_ROW_U32 |
 | transform_kind、transform_version | 旋转表示与应用约定 |
-| num_clusters、total_vectors | u32 簇数、u64 segment 行数 |
+| global_num_clusters、num_segments、segment_ordinal | 冻结的 K、S 和本对象逻辑分区，须与 meta 一致 |
+| num_clusters、total_vectors | u32 分配簇数量（包含空簇）、u64 segment 行数 |
 
 这些字段描述当前文件的实际物理表示。重复的字段 ID、metric、维度和预处理规则
 须与请求固定的 index meta 逻辑配置一致；本地参数不能覆盖外部源绑定。
 尤其不能删除本地 metric，L2 与 IP 的 b 具有不同含义。
 
-Centroids 是独立 kind=3 段，保存构建时实际使用的 c_rot，按
-[num_clusters, dimension] 行优先连续存储 f32，占 num_clusters × dimension × 4 B。
-4096 簇、768 维时为 12 MiB。查询加载并缓存此表用于选簇和 q_rot-c_rot，
-Chunk 只引用 cluster_id。不能编码后才把质心降成 f16；低精度质心必须先固定
-最终值，再用同一组值编码和查询。
+Centroids 是独立 kind=3 段，按局部 cluster_id 顺序保存构建时实际使用的 c_rot。
+它包含第 8.4 节分区区间内的全部质心，包括空簇，形状为 [num_clusters, dimension]，占
+num_clusters × dimension × 4 B。这个 local_cluster_count 等于 end(j)-start(j)，
+不是整代 K。ClusterDirectory 将每个局部条目映射到
+global_cluster_id；局部数值必须与冻结共享参数中的对应数值完全一致，禁止独立
+重训 segment。完整全局表位于共享 training 产物，供查询选簇；局部子集用于
+q_rot-c_rot 和独立文件解码。完整的 4096 × 768 f32 表占 12 MiB。不能编码后才
+把质心降成 f16；编码前固定最终参数，查询使用同一组值。
 
-Transform 是独立 kind=4 段。第一版保存行优先 f32 矩阵，应用顺序为先 P 再 R，
+Transform 是独立 kind=4 段。第一版保存与共享 training 产物相同的行优先 f32
+矩阵，应用顺序为先 P 再 R，
 并固定 y[i] = sum_j R[i,j]*v[j] 的数值实现约定。仅保存 seed 不足以跨随机数
 生成器和库版本恢复同一变换。测试可使用显式 IDENTITY 类型，但不能由此宣称随机
 旋转的统计性质。结构化旋转、FastScan tile 重排、查询量化和因子压缩分别通过
@@ -684,7 +798,9 @@ IS NULL 错当成 IS NULL OR NaN；第一版不支持的谓词仍走第 9 节扫
 ClusterEquality（kind=7）按当前 segment 的 field_id、term_id 指向 cluster_id
 位图，表示“该簇至少存在一条等于此值的行”。它只提供候选集合的上界：AND 可
 取交集，OR 可取并集，但多个条件分别在簇中出现，不保证它们命中同一行，仍须
-Chunk 内精筛。
+Chunk 内精筛。这里的局部 cluster_id 标识一个完整全局簇，因此完整的存在性摘要
+缺项可以排除该簇。第一版在全局选簇和路由后载入所属 segment 的摘要并应用粗筛；
+该摘要未载入前不能用于全局选簇。选簇前剪枝需要另行提供可访问的完整摘要。
 
 严禁对存在性位图直接取反实现 != 或 NOT。同一簇可能同时包含 red 和 blue，
 过滤 != red 时必须保留 blue。第一版遇到 != 或一般 NOT 时保守保留全部簇，
@@ -722,10 +838,13 @@ length。非浮点字段的 NaN 集为空。posting 目录按 term_id 排序，�
 ~~~
 
 这些 bitmap 的 offset 均相对 LocalScalarIndex 子段起点，范围必须完整位于该
-子段内，不覆盖字段目录或 posting 目录。每个变长 bitmap 都有独立长度，reader
-可直接查找目标 term，不依赖顺序扫描前面的全部位图。位图采用带明确 codec/version
-的 portable Roaring 32 位序列化；空位图可用零长度表示，其他位图必须按其 codec
-完整解码。所有位图元素均为当前 Chunk 的 local_id，且小于 row_count。
+子段内，不覆盖字段目录、posting 目录或其他位图。每个位图采用带明确 codec/version
+的 PLAIN_DENSE_LSB，长度严格为 ceil(row_count/8)。字节 floor(local_id/8) 的
+第 local_id%8 位标识行，末字节无效高位为零。空 NULL/NaN 掩码及已存的空 posting
+仍保持定长且全零，零长度编码无效。完整 posting 目录可省略未出现的 term，表示
+空集合而不存位图。reader 可直接定位并执行有界位运算，无需 Roaring 解码。
+NOT 等补集运算必须清除 [0,row_count) 以外的位，SIMD 尾部不能越界读取。本次
+codec 变化仅适用于 LocalScalarIndex；ClusterEquality 保留其独立版本的簇域位图 codec。
 
 完整覆盖的字段满足：每条可比较行恰好属于一个 term posting；各 posting 两两
 不交，并集等于 V；NULL、NaN 掩码两两不交，且均不与 postings 相交。因此
@@ -735,7 +854,7 @@ postings、NULL、NaN 共同且不重叠地覆盖 R。posting 引用的 term_id 
 缺项与缺能力必须区分：完整字典没有 v，或完整局部目录没有相应 term，表示 E
 为空，此时 = v 不命中任何行，!= v 命中 V。字段未索引、过滤所需组件缺失、
 必要版本未知或覆盖不完整不能解释为空 posting，应按第 3.5 节和第 10 节禁用相关索引路径，
-对相应覆盖执行完整谓词扫描。索引只覆盖配置字段；高基数字典不得截断后仍宣称
+丢弃本次 ANN 候选并对完整固定快照执行完整谓词扫描。索引只覆盖配置字段；高基数字典不得截断后仍宣称
 完整覆盖，可禁用该字段的索引能力。字典和目录的内存驻留受预算约束。
 
 ### 7.5 MinMax 扩展契约
@@ -744,7 +863,7 @@ MinMax 采用独立可选组件，第一版只预留类型，不生成空表占�
 
 | 组件 | 统计域 | 用途 |
 | --- | --- | --- |
-| ClusterMinMax，section kind=10 | field_id、cluster_id | 选簇前剪枝 |
+| ClusterMinMax，section kind=10 | field_id、局部 cluster_id | 对已路由的完整簇剪枝 |
 | ChunkMinMax，section kind=11 | field_id、chunk_id | 读取 Chunk 前剪枝 |
 | LocalMinMax，subsection kind=6 | field_id、local_id_start、row_count | Chunk 读入后的更细粒度剪枝 |
 
@@ -769,16 +888,21 @@ MinMax，但尚不支持的范围谓词仍走扫描。增加统计须发布新�
 
 ### 8.1 ClusterDirectory
 
-ClusterDirectory（kind=8）按当前 segment 内连续的 cluster_id:u32 索引，
-每项记录：
+ClusterDirectory（kind=8）按 segment 内连续的 cluster_id:u32 索引，包含分区
+所分配区间内的全部簇，包括空簇。每项表示一个完整全局簇，记录：
 
-- first_chunk_id:u32，该簇首个 Chunk 在当前 segment 的 ChunkDir 中的下标。
+- global_cluster_id:u32，冻结 training 产物中的质心下标。
+- first_chunk_id:u32，该簇首个 Chunk 在 ChunkDir 中的下标。
 - chunk_count:u32，该簇拥有的连续 Chunk 数量。
-- vector_count:u64，该簇包含的向量总条数。
+- vector_count:u64，该完整全局簇的向量数。
 
-chunk_id 在当前 segment 内连续分配；同簇 Chunks 连续排列。各 Chunk 的
-cluster_row_start 从 0 开始无缝覆盖所属簇，所有簇行数之和等于 total_vectors。
-空簇的 chunk_count 和 vector_count 均为 0，不写空 Chunk。
+每个非空 global_cluster_id 在整代所有 segment 中恰好有一个局部条目。
+chunk_id 在 segment 内连续分配，同一簇的 Chunks 连续排列。Chunk 的
+cluster_row_start 是**完整簇内偏移**，从 0 开始无缝覆盖。行在全局簇确定性归并
+行序中的位置为 cluster_row_start + local_id；该重排位置不能替代源物理行号
+locator。各簇 vector_count 之和等于 segment 的 total_vectors。空局部簇使用
+vector_count = chunk_count = first_chunk_id = 0，不输出 Chunk。整个分区为空
+时不生成 TIDX，只在 meta 记录该 ordinal（第 8.4 节）。
 
 ### 8.2 ChunkDirectoryEntry
 
@@ -788,7 +912,7 @@ ChunkDir（kind=9）每项固定 64 字节：
 | ---: | --- | --- | --- |
 | 0 | chunk_id | u32 | 当前 segment 内的 Chunk ID |
 | 4 | cluster_id | u32 | 当前 segment 内的所属 Cluster ID |
-| 8 | cluster_row_start | u64 | 簇内累计行偏移 |
+| 8 | cluster_row_start | u64 | 所属完整簇内的行偏移 |
 | 16 | row_count | u32 | 块内向量条数 |
 | 20 | chunk_version | u16 | 第一版为 1 |
 | 22 | flags | u16 | 第一版为 0 |
@@ -805,23 +929,69 @@ CRC 覆盖有效 payload，包括内部 padding，不含尾部 padding；stored_
 
 ### 8.3 拓扑与容量校验
 
-Reader 在第 3.5 节的区间、溢出与版本检查之外，还必须验证：
+发布校验检查全部 segment，并证明整代源行唯一且完整。查询读取器验证固定 meta 的
+文件集合划分和完整路由，再对实际载入的 segment 元数据与 payload 执行以下检查，
+以及第 3.5 节的校验。整代源行审计依赖已经验证的不可变发布结果；查询不为重复该
+审计而读取未选中的 segment 或源数据行。
 
 - cluster_id、chunk_id 无重复、无越界，chunk_id 与其目录下标一致。
 - 本地 FileManifest 的文件集合及对象身份与 index meta 为该 segment 声明的
-  covered_files 一致；跨 segment 覆盖与 scan_files 满足第 1.2 节。
+  referenced_files 一致，且引用都属于 indexed_files；该集合与 scan_files 的划分
+  满足第 1.2 节。
+- 局部簇的 global_cluster_id 必须等于 interval_start + cluster_id，质心等于
+  共享参数中的对应值；目录完整包含第 8.4 节分配的区间，空条目使用约定零值。
+  跨 segment 的源文件引用可重叠，簇归属和行记录不可重复。
 - 每个 Chunk 恰好属于一个 Cluster；各 first_chunk_id、chunk_count 范围完整，
   互不重叠，合起来覆盖当前 segment 的全部 Chunks。
-- 每个 Chunk 的 row_count > 0；同簇的 cluster_row_start 无缺口、无重叠，
+- 每个 Chunk 的 row_count > 0；同一完整簇的 cluster_row_start 无缺口、无重叠，
   row_count 之和等于该簇 vector_count，所有簇的总和等于 total_vectors。
 - ChunkHeader 中重复的 chunk_id、cluster_id、cluster_row_start、row_count、
   payload_len 与目录一致；所有局部位图及数组使用同一 [0, row_count) 行域。
 - offset 按 4096 字节对齐，stored_len = align_up(payload_len, 4096)，各 Chunk
   的占位范围不与其他 Chunk、metadata section、Prefix 或 Footer/Trailer 重叠。
 
-cluster_id、chunk_id、chunk_count 的 u32 容量及簇行数的 u64 容量均不得回绕。
-容量不足时，writer 按第 1.2 节在完整源文件边界划分新的 segment，不让同一文件
-出现在多个 segment 的覆盖集合中；单个源文件无法容纳时整体回退扫描。
+cluster_id、chunk_id、chunk_count、file_id 的 u32 容量及行范围的 u64 容量均不得
+回绕。writer 保持冻结的算术分区归属，大簇仍与同分区其他簇共存，其 Chunks 在
+同一对象内流式输出。K 与 S 冻结后不再通过重打包改变簇归属。内存、字典、临时存储
+与上传缓冲预算约束工作集，以流式处理、spill 和背压控制，不转化为 segment
+大小硬阈值。实际格式字段无法表示或后端无法写入时明确失败，不能通过跨 segment
+拆簇绕过。现有 FILE_U32_ROW_U32 仍要求超过 2^32 个物理行的源文件整体进入补扫
+集合；把行分到多个 segment 不能扩大原文件物理行偏移的表示范围。
+
+### 8.4 整代静态簇路由
+
+index meta 内联 cluster_routing，包含 version = 1、strategy = RANGE_UNIFORM、
+num_clusters = K、num_segments = S 和 empty_segment_ordinals。K 必须匹配
+training，且 1 <= S <= K。K 与 S 在 Map 编码前冻结，不随倾斜或整文件回退变化。
+未知路由版本或策略禁用索引路径，不再生成独立的簇路由对象。
+
+~~~text
+segment_ordinal(c) = floor(c*S/K), 0 <= c < K
+start(j) = ceil(j*K/S)
+end(j) = ceil((j+1)*K/S)
+cluster_id(c) = c-start(segment_ordinal(c))
+~~~
+
+乘法和向上取整除法使用检查溢出的宽整数运算。分区 j 恰好拥有 [start(j),end(j))。
+对应 TIDX 的 num_clusters = end(j)-start(j)，Centroids 与 ClusterDirectory
+按顺序包含整个区间，包括空簇。非空簇 vector_count、chunk_count 都大于零，全部
+Chunks 无缺口、无重叠地覆盖 [0,vector_count)。空局部条目的 vector_count、
+chunk_count、first_chunk_id 均为零，不输出 Chunk。
+
+segments 只列 total_vectors 为正的分区。每个描述符把唯一 segment_ordinal 绑定到
+唯一 segment_id UUID、不可变 key、长度和文件引用。empty_segment_ordinals 中的
+ordinal 唯一且不越界，与 segments 中的 ordinal 互不相交并完整覆盖 [0,S)。
+空分区不生成 TIDX。缺失或重复 ordinal、与空列表重叠、目录缺簇或多簇、分配不匹配
+均无效。整代零行则使用第 1.4 节的 null training/routing 契约。
+
+发布时证明空分区没有已接受行，核对所有 segment 总行数等于 indexed_files 中
+indexed_row_count 之和，并另做逐行覆盖审计。查询验证完整内联分区清单，只对
+实际打开的对象校验本地目录（第 8.3 节）。
+
+nprobe 统计全局簇数，与 S 或 Chunk 数无关。计算每个选中簇的 ordinal，若分区
+已声明为空则无需打开对象；非空分区只打开一次，再通过本地目录确认选中空簇，
+空簇无需读取 Chunk。非空选中簇的所有 Chunks 都必须搜索，除非被可靠剪枝排除；
+簇或 segment 过大不能成为截去行的理由。
 
 ## 9 Foyer 缓存与端到端检索时序
 
@@ -859,34 +1029,49 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
 
 ### 9.2 端到端检索流水线
 
-1. **固定 index meta、打开索引并编译完整谓词。** 在读取 TIDX 之前，读取并固定
-   一份完整的 index-meta.json。按第 1 章的覆盖规则固定请求快照，核对 meta 中
-   的源、表、snapshot、schema、删除语义及逻辑查询配置，确定索引覆盖与补扫覆盖。
-   按第 3.5 节打开所需 TIDX、验证 UUID 和外部对象长度，并加载校验根目录及必需
-   元数据。将标量 AST 编译为保留字段类型及类型化常量的表达式，按每个 segment
-   的字段字典解析 term_id；不能把某个 segment 的 term_id 直接用于另一 segment。
-   完整谓词必须可执行，未索引字段、索引未支持的谓词或缺失必要组件按第 10 章回退，
-   不得静默删去条件。无效查询仍由原编译器拒绝。查询中不重新读取 current meta
-   来替换部分 segments。
-2. **IVF 粗筛与选簇。** 按第 6.1 节对应 metric 的归一化、旋转及数值约定处理
-   查询，在可用的 ClusterEquality 粗筛之后选择 nprobe 个簇；未来可叠加
-   ClusterMinMax。高选择性过滤可扩大 nprobe，但扩大策略不保证全局精确召回。
-3. **定位 Chunks。** 查 ClusterDirectory 和 ChunkDirectory 得到目标簇的块范围。
-   未来可用 ChunkMinMax 在读取前跳过部分 Chunks。始终保留 segment 上下文。
+1. **固定 meta 并编译完整谓词。** 新鲜解析并固定本次请求的 Source/Mount 记录与
+   源快照，再读取一份完整 index-meta.json。信任任何索引覆盖之前，先将
+   source_name/source_revision、mount_path/mount_revision 与请求 view 比较；
+   不得让过期 catalog 缓存掩盖配置变化。不匹配时禁用 ANN，扫描本次请求独立固定的
+   快照；解析失败保持既有错误。还需核对源/表身份、schema、删除语义、向量配置及
+   整代覆盖。编译完整的类型化标量
+   AST；无效查询仍由编译器拒绝。经验证的零索引行代跳过 ANN 步骤 2–6，只执行
+   声明的补扫。非空代中，索引无法精确执行的谓词走第 10 章完整快照回退；否则按
+   描述符和身份读取、验证不可变 training 产物，并验证内联路由和完整 ordinal 划分。不得重新读取
+   current meta 来替换固定代的任何部分。
+2. **统一选择全局 IVF 簇。** 使用冻结共享参数，按第 6.1 节的 metric 预处理、
+   旋转和数值约定处理查询，按冻结的 metric 专属选簇规则从完整质心表选择
+   nprobe 个 global_cluster_id。L2 最小化平方距离，等价于最大化
+   2*dot(q,c)-dot(c,c)，通常不能只最大化 dot(q,c)；IP 与 cosine 使用各自声明
+   的训练及选簇规则。
+   nprobe 统计逻辑簇，不统计 segment 或 Chunk。高选择性过滤可促使扩大探测簇数，
+   但不保证全局精确召回。局部 ClusterEquality 在所属 segment 元数据载入后使用。
+3. **路由并打开所属 segment。** 按第 8.4 节计算选中簇的 ordinal，跳过已声明
+   为空的分区，按 ordinal 分组。其余每个 TIDX 只打开一次，按第 3.5 节核对
+   UUID、长度、training_id、本地质心/旋转及算术目录映射；校验局部条目后跳过
+   选中的空簇。
+   每个 segment 使用自己的标量字典绑定类型化常量，不跨 segment 传递 term_id。
+   对完整簇应用可用 ClusterEquality，再经 ClusterDirectory、ChunkDirectory
+   定位 Chunks；未来局部 MinMax 可剪枝簇或 Chunk。所有未被剪枝的 Chunks 都必须
+   搜索，缺少所属 segment、簇或必需精筛组件时走第 10 章回退。
 4. **调度与载入。** 通过 Foyer 获取 Payload，未命中时并发、有界地回源。分别限制
    并发任务数、在途字节数和缓存写入带宽；range 合并与单 key 去重分别处理。
-5. **校验与完整标量精筛。** 验证 Payload CRC32C 及第 10 章的结构约束，按第 7 章
-   计算完整谓词的三值逻辑，仅最终 TRUE 行进入候选集。标量过滤必须发生在候选
-   Top-K 截断之前，而不是取出若干近邻后再丢弃不匹配行。
-6. **批量评分与候选维护。** 使用第 6 章的有界 Tile 计算路径，跳过无命中 Tile。
-   每个 segment 独立维护其所有选中且过滤命中的行中最多 candidate_limit 条候选，
-   不按不同 segment 的估计分数提前全局截断。输出数量 k 与 candidate_limit 是
-   不同参数，要求 candidate_limit >= k；通常取大于 k 的值，并用召回和延迟基准
-   决定，不在格式中固定倍数。候选保留 segment、chunk、local_id 及估计分数。
-7. **回表精排与合并。** 按 local_id 提取每条候选的 ParquetLocator，结合其
-   segment 的 FileManifest 解析路径，按文件、RowGroup 和 Page 合并读取原始向量
-   及所需投影列。按与扫描路径一致的 metric 和数值规则重算每个 segment 的候选
-   分数，随后跨 segment 并与补扫覆盖的精确候选合并，输出最终 k 条结果。
+   相邻缺失 Chunks 的有界合并范围是 [first.offset,last.offset+last.payload_len)，
+   包括中间 padding；随后逐块切出 payload、校验和缓存，尾部对齐 padding 不入缓存。
+5. **校验与完整标量精筛。** 验证 Payload CRC32C 和第 10 章结构约束，按第 7 章
+   三值逻辑计算完整谓词，仅最终 TRUE 行进入候选集；过滤先于候选 Top-K 截断。
+6. **批量评分与候选维护。** 使用第 6 章有界 Tile 路径，跳过无命中 Tile。第一版
+   每个 segment 对其全部选中簇中的命中行保留最多 candidate_limit 条候选。
+   这是候选预算，不表示 segment 独立训练；精排前不按估计分数做全局截断。
+   candidate_limit >= k，通常更大，由召回与延迟实测决定，格式不固定倍数。
+   改变冻结分区数会改变该预算的实际召回行为，需要基准验证。候选保留
+   segment、chunk、local_id 和估计分数。
+7. **回表精排与合并。** 经 segment 局部 FileManifest 解析候选 ParquetLocator，
+   按源文件身份、RowGroup、Page 合并原始向量与投影读取，不能只凭 segment 局部
+   file_id 跨段分组。用扫描路径相同的 metric
+   和数值规则重算分数，再跨 segment 并与 scan_files 的精确结果合并，输出最终 k
+   条。触发完整快照回退时，放弃本次混合计算和其全部候选，包括可能被再次计数的
+   已完成补扫结果。
 
 第一版混合路径对 ANN 候选进行原始向量精排，使其分数与扫描结果可比。
 candidate_limit 和 nprobe 的扩大只改变候选召回；未进入候选集的行仍可能遗漏，
@@ -915,8 +1100,8 @@ Chunk 尾部 padding；不能按 Foyer 某个版本的内部 header 大小调整
 [对齐逻辑](https://github.com/foyer-rs/foyer/blob/v0.22.6/foyer-storage/src/engine/block/buffer.rs#L222-L235)
 
 writer 配置的最大 Chunk 应适配部署的单条缓存 entry 上限，并考虑 key 与编码开销。
-合法 Chunk 超出缓存策略上限时可以绕过缓存；拒绝入盘不是索引损坏。128 KiB 只是
-初始分块实验目标，不是固定长度或损坏恢复时的保证读取量。
+合法 Chunk 超出缓存策略上限时可以绕过缓存；拒绝入盘不是索引损坏。2 MiB 是
+Chunk payload 的默认目标，不是固定长度或损坏恢复时的保证读取量。
 
 文件对齐不保证返回 buffer 的内存对齐。S3 返回的 Vec/Bytes 或 Foyer 解码结果不
 自动满足 64 字节基址约束；需要对齐的内核由安全 buffer adapter 提供保证，或使用
@@ -934,20 +1119,35 @@ buffer 借给调用方。默认 Bytes 解码会分配并读取，磁盘命中不
 
 ### 9.4 产物完成与原子发布契约
 
-本节定义格式产物何时对读者可见；构建任务如何训练、排序、分配资源及恢复不属于
-格式协议。
+本节定义格式产物何时对读者可见；训练、排序、资源分配和恢复流程见
+[索引构建设计](index-build.zh-CN.md)。
 
-1. 发布目标固定源快照、schema、删除可见性、索引配置及完整文件覆盖。
+1. 发布目标固定 source_name/source_revision、mount_path/mount_revision、源快照、
+   schema、删除可见性、索引配置及完整文件覆盖。
    发布使用构建开始前读取的 index-meta.json ETag/revision；首次创建确认对象不存在。
 2. 每个 TIDX 对象完成 Prefix、Chunks、Metadata Sections、Footer 和 Trailer
-   的写入，并通过计数、覆盖、身份、长度、CRC 和结构验证。未完成或未发布的对象
-   不构成可查询索引。
+   的写入，并通过计数、覆盖、身份、长度、CRC 和结构验证。被引用的共享参数产物也
+   完成上传和验证；零行代按第 1.4 节省略它。验证内联路由和完整非空/空 ordinal
+   划分。核对逐行唯一/完整、
+   indexed_files/scan_files 的整文件划分，以及
+   路由对所有局部簇的唯一完整覆盖。未完成或未发布的对象不构成可查询索引。
 3. 所有引用对象完成并验证后，按第 1.4 节构造完整 index-meta.json，包含整代
-   绑定、逻辑配置、完整 segments 和 scan_files；禁止发布部分清单或 building 状态。
-4. 使用预期 ETag/revision 条件替换完整 JSON；首次发布使用仅当对象不存在时
-   创建的条件。CAS 成功是新一代索引的可见性边界。CAS 失败时保留当前发布代，
-   重新核对配置、快照和覆盖关系后才能决定重试，不能盲目覆盖。
+   绑定、逻辑配置、共享参数描述符、内联 cluster_routing、完整 segments、indexed_files、scan_files；
+   禁止发布部分清单或 building 状态。
+4. 发布前重新读取两个当前 catalog 记录，核对名称/路径和 revision 与捕获的绑定
+   一致。revision 改变、删除或删除后重建使构建结束为 invalidated，不得发布已知
+   失效的计划。Catalog 读取失败应重试或报错，既不算匹配，也不能证明已经失效。
+   构建阶段边界与恢复时同样检查；有效恢复继续使用原先固定的源快照，不自动跟随
+   最新快照。
+5. 使用预期 ETag/revision 条件替换完整 JSON；首次发布使用仅当对象不存在时
+   创建的条件。CAS 成功是新一代完整产物集合的可见性边界，不证明 Source/Mount
+   revision 此刻仍为当前值。CAS 冲突时保留当前发布代，
+   本次发布尝试结束为 conflict。新发布计划必须重新核对配置、快照和覆盖关系；
+   不能刷新令牌后继续自动覆盖循环。
 
+Source/Mount 检查与 index-meta CAS 涉及不同对象。最终检查到 CAS 之间发生配置
+变化，仍可能让旧 meta 晚到写入；单对象 CAS 无法关闭这个窗口。该 meta 保留旧绑定，
+按新配置解析的查询会拒绝它。取消在检查时被发现，不保证每个 worker 即刻停止。
 JSON 的原子替换不是多对象事务，因此所有引用对象必须先完成。旧对象仍可能受
 保留快照保护，或被在途读者及已缓存的旧 meta 引用，回收不能只依据当前 meta 清单。
 查询固定一份完整 meta，失败时沿同一请求快照补扫，不混用新旧索引代。
@@ -958,25 +1158,32 @@ JSON 的原子替换不是多对象事务，因此所有引用对象必须先完
 
 | 异常场景 | 处理行为 |
 | --- | --- |
-| 标量谓词含未索引字段、不支持的操作或缺失必要组件 | 对相应覆盖执行包含完整谓词的原始扫描 |
+| 标量谓词含未索引字段、不支持的操作或缺失必要组件 | 丢弃本次 ANN 候选，对完整固定快照执行包含完整谓词的扫描 |
 | 可选 MinMax 或粗筛组件缺失 | 跳过该项剪枝，保留候选并继续精确局部过滤 |
-| 快照、源文件身份、schema 或量化参数不兼容 | 禁用相关索引，扫描请求已经固定的快照 |
+| Source/Mount 名称、路径或 revision 与请求新鲜解析的 view 不同，或快照、源文件身份、schema、量化参数不兼容 | 禁用索引，扫描请求已独立固定的快照 |
+| 请求解析时 Source/Mount 缺失或 catalog 无法读取 | 保持解析错误，不能凭空制造成功的扫描回退 |
 | 未知 major、required feature 或必需组件版本 | 不使用该索引，选择可用扫描路径 |
 | index-meta.json 缺失、不合法或覆盖验证失败 | 不使用该索引；能独立固定请求快照时完整扫描，否则返回明确错误 |
 | NVMe 缓存损坏或 Payload CRC 校验失败 | 丢弃缓存条目，回源并重新校验；源数据仍不合法时按源索引损坏处理 |
 | 合法 Chunk 超出缓存策略上限或被缓存拒绝入盘 | 绕过缓存，在执行器资源上限内读取；不视为索引损坏 |
-| 远端 .tidx 缺失、损坏或截断 | 显式报错，或丢弃该覆盖已产生的索引候选后完整补扫对应源文件集合 |
+| 必需 training、内联路由、选中簇条目或远端 .tidx 缺失、损坏、截断或不一致 | 丢弃本次混合索引/扫描的全部候选并扫描完整固定快照；无法扫描时明确报错 |
 | index-meta.json 条件发布失败 | 保留当前发布代，不盲目覆盖；重新核对配置、快照和覆盖后再决定重试 |
+| 构建检查发现 Source/Mount revision 改变或记录缺失、删除、重建 | 构建结束为 invalidated；其未发布工作不得复用或发布，按构建清理规则回收 |
+| 构建无法读取当前 Source/Mount 记录 | 重试或报错；不可用状态既不算匹配，也不算确认失效 |
 | 源 Parquet 无法读取或删除语义不受支持 | 返回显式错误，不报告成功的空结果 |
 
 失败回退必须保证完整覆盖且不重复计数，不能忽略坏 Chunk 后继续返回部分结果。
+同一源文件可能同时贡献给健康和故障 segment，因此不能只补扫坏 segment 的
+referenced_files 并保留其他候选。第一版重启为完整源扫描；未来若做局部回退，必须
+先从全部 segment 中排除回退文件的贡献，再完整扫描这些文件。
 所有读取和回退沿用查询固定的 meta 与请求快照，不能在错误处理时换入新代的一部分。
 缓存命中、回源、校验失败、拒绝入盘和扫描回退分别记录指标，避免性能退化被隐藏。
 
 ### 10.2 读取验证
 
 按第 3.5 节完成打开阶段的外部长度和身份核对。每个被独立读取的完整 Section 或
-Chunk 都有自己的 CRC；CRC 验证后仍须执行以下结构与语义检查：
+Chunk 都有自己的 CRC；CRC 验证后仍须对已载入对象执行以下结构与语义检查。
+整代发布审计和查询按需校验的不同范围见第 8.3 节：
 
 - 所有长度、偏移、乘法和 align_up 计算使用溢出检查；先验证 alignment_log2
   允许值再计算对齐。以外部已知对象长度为界，不信任文件自报长度。
@@ -986,6 +1193,9 @@ Chunk 都有自己的 CRC；CRC 验证后仍须执行以下结构与语义检查
   ChunkHeader 与 ChunkDirectory 中的重复字段必须相同。
 - 同簇行范围完整且不重叠，bitmap ID 小于 row_count，数组长度与维度、行数和
   codec 一致；代码末字节未使用位、保留字节和 padding 满足格式约定。
+- 共享参数版本、身份、长度、CRC 与 meta 一致；内联路由验证完整 ordinal 划分，
+  本地配置与目录符合算术映射，包括规范的空条目。本地质心和旋转等于冻结参数，
+  每个非空簇的 Chunk 范围及向量计数匹配。
 - field_id、term_id、cluster_id、file_id 和 locator 行号落在对应 segment 的合法
   范围内；量化参数、上下文及覆盖关系满足各自约束。
 
@@ -996,12 +1206,28 @@ Chunk 都有自己的 CRC；CRC 验证后仍须执行以下结构与语义检查
 
 格式与语义验收应覆盖：
 
+- 构建阶段之间、恢复时、发布前的 Source/Mount 变化使旧计划 invalidated，包括
+  凭证、缓存策略及删除后重建；no-op PUT 保持有效。Revision 匹配的恢复仍固定
+  原源快照，并继续验证数据身份。
+- 最终配置检查后、index-meta CAS 前发生变化，可能产生晚到的旧 meta；按新
+  revision 解析的查询必须拒绝它并扫描自己的固定快照，固定旧 revision 的在途
+  查询仍可完成。验证过期 catalog 缓存不能掩盖变化，catalog 故障既不能让构建
+  验证通过，也不能产生成功的部分查询结果。
 - 固定结构长度和偏移、前后版本、大小端、CRC、截断、溢出、区间重叠、未知必需
   组件与未知可选组件，以及外部长度和身份不匹配。
 - 含 red/blue 的同簇 !=、字典缺 term、全 NULL、NaN、正负零、正负无穷、大整数、
   类型化常量和复合 NOT/AND/OR，与现有扫描过滤结果逐行一致。
 - 一簇多 Chunk、空簇、末尾不足一个 Tile、非 8 倍数维度、locator 物理行号与
   position deletes、同快照重建、快照切换、部分覆盖及故障补扫。
+- 多扫描任务共享参数；同一源文件被多个 segment 引用但行不重复；多个簇静态分配
+  到同一分区，超目标大簇仍与其分配的其他簇共存。拒绝跨对象拆簇、ordinal 重复或
+  缺失、错误空分区声明、目录区间缺簇和计数不匹配。覆盖 S <= K、K/S 不能整除、
+  零字段空局部簇及整个空分区。nprobe 始终统计全局簇。零行代使用 null
+  training/routing，仍可保留零行 indexed_files。
+- Dense Bitset 的定长、LSB 位序、尾部零位、空掩码、缺失 term 与高基数容量；
+  标量载荷大于向量字节数时，精确过滤和有界 Chunk 形成仍须正确。
+- 局部 ClusterEquality 覆盖完整簇，完整摘要缺项可剪枝该簇，摘要缺失则保守保留；
+  部分候选产生后必需产物失败会重启完整快照扫描，已完成补扫结果不重复计数。
 - index meta 的首次条件创建、更新 CAS 冲突、完整代原子切换，以及在途查询和
   meta 缓存仍引用旧代时的对象保留；失败补扫不混用新旧代。
 - 每簇恢复相同量化上下文；L2/IP 因子语义、cosine 回退、零残差和极端数值。
@@ -1013,9 +1239,10 @@ Chunk 都有自己的 CRC；CRC 验证后仍须执行以下结构与语义检查
 
 ### 10.4 性能验收
 
-性能基准比较整簇与 64/128/256 KiB Chunks、不同 Compute Tile、稀疏与稠密过滤、
-不同 nprobe 和 candidate_limit，分别测量冷启动与预热查询。记录 p50/p95/p99、
-候选召回、有效扫描行数、S3 请求数和字节数、NVMe 实际读写量、缓存命中率、
+性能基准比较整簇与 1/2/4 MiB Chunks、不同 Compute Tile、稀疏与稠密过滤、
+不同 nprobe 和 candidate_limit；同一冻结参数下还比较 segment 软目标、每文件簇数、
+每簇 Chunk 数、包含超大簇的倾斜分区和静态 S 的不同取值，分别测量冷启动与预热查询。
+记录 p50/p95/p99、候选召回、有效扫描行数、S3 请求数和字节数、NVMe 实际读写量、缓存命中率、
 padding 比例、复制字节数和 CPU 时间。
 
 在数据集和硬件测量完成前，不把固定 Chunk 或 Tile 大小、非对齐加载或 FMA 路径

@@ -89,7 +89,7 @@ The optional `server` section sets the HTTP listener:
 bind = "127.0.0.1:8080"
 ```
 
-The `storage` section defines Tarn's own object storage, shared by both planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`, and the index plane (segments, manifest, `current` pointer) writes here under its own key prefix. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
+The `storage` section defines Tarn's own object storage, shared by both planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`, and the planned index plane keeps immutable artifacts and a stable `index-meta.json` under its own key prefix. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
 
 ```toml
 # S3 and S3-compatible stores (MinIO, OSS, R2, ...)
@@ -268,3 +268,11 @@ For the single-object record model, conditional writes, tombstones, and the hist
 
 - [English Catalog Design](design/catalog.md)
 - [中文 Catalog 设计](design/catalog.zh-CN.md)
+
+For sampled index training, a single normal-path scan with durable spill,
+static cluster routing, TIDX storage, and atomic publication, see:
+
+- [English Index Build Design](design/index-build.md)
+- [中文索引构建设计](design/index-build.zh-CN.md)
+- [English TIDX Format Design](design/tidx.md)
+- [中文 TIDX 格式设计](design/tidx.zh-CN.md)

@@ -20,7 +20,7 @@
 引擎是**暴力向量扫描**：能用统计剪枝的先剪枝，只取查询需要的列，向量化地算距离，
 维护有界 Top-K，最后只为存活的 k 行取投影列。这是有意把 DuckDB 交给普通 scan
 的角色复刻过来：执行模型（而非 ANN 索引）是正确性与性能的基线。规划中的索引平面
-（不可变 segment、manifest、`current` 指针）以后作为同一接缝之后的另一种扫描源接入
+（不可变产物与稳定的 index-meta.json）以后作为同一接缝之后的另一种扫描源接入
 （§14）。
 
 成本模型让管线的优先级落到实处。一百万条 768 维 f32 向量约 2.9 GB 原始向量数据；
@@ -87,18 +87,26 @@ search 落在两层职责清晰的 reader 之上。这就是本设计的"reader 
 ### 4.1 请求作用域 view（`ResolvedMount`）
 
 一个请求在入口处对 mount 恰好解析一次：catalog mount 记录 → Source 记录 → 格式
-reader → 快照。产物是一个自包含的 view，拥有执行所需的一切、也只有这些：
+reader → 快照。产物是一个自包含的 view，拥有执行所需的一切、也只有这些。索引接入
+需要给 view 增加下列两个 revision 字段；它们是设计中的新增字段，尚非当前实现已有字段：
 
 ```rust
 /// 每请求解析一次；此后不可变；随请求生灭。
 pub struct ResolvedMount {
     pub spec: MountSpec,           // 解析时克隆：向量列、metric、id 列
+    pub mount_revision: String,   // 待新增：解析得到的 Mount 记录 revision
+    pub source_revision: String,  // 待新增：解析得到的 Source 记录 revision
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,  // 该快照的存活数据文件 + 统计
     pub store: ObjectStore,        // 已解析 Source 的数据平面 operator
 }
 ```
+
+解析必须新鲜确认当前 Mount 和 Source 记录，不能让过期 catalog 缓存掩盖 revision
+变化。请求的 mount 路径、`spec.source` 与这两个 revision 共同标识索引绑定必须
+匹配的配置（§14）。这是请求内的记录副本，无需 Source/Mount MVCC 或历史记录。
+Revision 描述配置，不能代替快照、schema 或物理文件身份验证。
 
 它的生命周期属于请求，并由此推出两条性质。
 
@@ -122,7 +130,8 @@ Iceberg 的 min-snapshot-age 是湖侧的守护。
 
 view 是元数据量级（上千个文件也只有 KB 级），所以每请求解析、不做缓存是可行的；
 `CachePolicy` TTL 缓存（§15）是与 Mount GET 共享的延迟优化，快照是现读还是缓存
-命中，契约不变。
+命中，契约不变。快照元数据缓存与配置解析分开：依据新鲜解析的 revision 选择相应
+缓存项，不能复用其他配置 revision 的快照 view。
 
 ### 4.2 元数据 reader（已有）
 
@@ -379,12 +388,63 @@ metric，不属于引擎。
 ## 14. 索引平面接入
 
 索引平面通过候选生成接口接入，复用过滤语义、精确距离、Top-K 和延迟投影。
-`FileScanner` 继续负责 Parquet 扫描和回表。Mount 引用稳定的索引 meta key；查询
-固定源快照和一份完整的 index meta JSON，根据 coverage 划分索引搜索与补扫范围，
-ANN 候选精排后与扫描结果合并。全部不可变产物写完并验证后，通过 CAS 替换
-index-meta.json 发布完整的一代索引；重建不改写 mount 来切代。旧代对象保留到
-在途读者与缓存的旧 meta 不再需要它们。暴力扫描保留为回退路径与正确性 oracle。
-发布、文件布局及读取契约见 [TIDX 设计](tidx.zh-CN.md)。
+`FileScanner` 继续负责 Parquet 扫描和回表。Mount 引用稳定的索引 meta key。
+若首次建立引用需要更新 Mount，必须先完成更新，再由构建捕获 BuildPlan.mount_revision；
+构建与发布阶段不再修改 Mount 来挂接索引或切代。该引用的 API 表达尚未冻结。
+每代共享冻结的索引训练参数和全局簇身份。先轻量跳跃采样，再在正常无故障路径中
+执行一次全量 Map 扫描；重试读取另计。Map 任务将编码行写入 S3 持久 spill。
+冻结的接受清单为每个输入范围选择一个成功 attempt，并且只接受完整成功文件；
+文件末尾才触发回退时，撤回该文件的全部贡献。Reduce 只读取接受的 spill，不再
+读取源文件。
+
+Map 开始前冻结 K 个全局簇与 S 个逻辑 segment 分区，满足 `1 <= S <= K`。
+簇 c 归属 `floor(c*S/K)` 分区，每个非空分区生成一个不可变 segment。即使簇或
+分区超过字节软目标，归属也不改变；静态映射不保证大小均衡。通过有界排序 runs、
+归并和 Chunks 控制工作内存，同簇的 Chunks 在所属 segment 中连续排列。
+Segment 是存储对象，不是源文件边界，也不是独立训练的索引。
+
+查询固定新鲜解析的 Source/Mount revision、源快照和一份完整的 index meta JSON。
+信任任何索引或仅扫描覆盖之前，先将 meta binding 的 `source_name`、
+`source_revision`、`mount_path`、`mount_revision` 与请求 view 比较（§4.1）。
+不匹配时禁用 ANN，扫描本次请求独立固定的快照；Source/Mount 缺失或 catalog
+读取失败保持既有解析错误。任何实际配置 revision 变化，包括凭证和缓存策略，
+都让旧索引不再适用于新配置；no-op PUT 保持 revision，删除后重建产生新 revision。
+已经固定旧配置的在途查询仍可完成。Revision 相同仍须验证快照、schema、文件身份
+以及其他索引绑定。
+
+绑定验证通过后，使用共享参数选择全局簇。对于非空索引代，index meta 内联
+`cluster_routing`，包含 `version: 1`、`strategy: "RANGE_UNIFORM"`、
+`num_clusters: K`、`num_segments: S` 和 `empty_segment_ordinals`。
+计算 `segment_ordinal = floor(c*S/K)`，由 `segments[]` 将非空分区的 ordinal
+映射到 segment UUID 与对象 key；显式标记的空分区没有 segment 对象。
+非空 segment 的 ClusterDirectory 包含所属范围内的所有簇，空簇记零行、零 Chunk。
+本地簇 ID 为 `c - ceil(segment_ordinal*K/S)`，对应目录项给出 Chunk 范围。
+不再有独立的全局路由产物。`nprobe` 统计全局簇数，不随 segment 或 Chunk 数量变化。
+
+加载所属 segment 的标量元数据后，ClusterEquality 可以裁剪整个簇，因为该 segment
+保存该簇的全部行。它的 codec 与 LocalScalarIndex 独立；后者为每个 term 保存覆盖
+Chunk 行域的 dense bitset，大小预算计入全部 term 位图及 NULL/NaN 掩码。
+完整源文件覆盖属于 generation：
+`indexed_files` 和 `scan_files` 划分快照的文件集合，一个已索引文件的行可以分布在
+多个 segment 中。ANN 候选用原始向量精排后，再与 `scan_files` 的精确扫描结果合并。
+精排不能补回 ANN 未召回的候选，精确全局 Top-K 继续使用扫描路径。
+
+第一版遇到必需索引产物不可用，或索引缺少执行完整标量谓词的能力时，放弃本请求的 ANN 路径：
+丢弃全部 ANN 候选，扫描已经固定的源快照。只补扫损坏 segment 引用的源文件，会与
+健康 segment 中的行重叠。源数据读取失败保留既有错误行为，不能返回成功的部分结果。
+无效查询仍由现有查询编译器拒绝。
+
+全部不可变产物写完并验证后，通过 CAS 替换 index-meta.json 发布完整的一代索引；
+重建不改写 mount 来切代。构建捕获相同配置绑定，在阶段边界、恢复和发布前核对当前
+revision；发现变化时构建结束为 `invalidated`。Revision 匹配的恢复继续固定原源
+快照，不自动跟随最新快照。Source/Mount 检查和 index-meta CAS 是分开的操作，
+两者之间发生变化仍可能让旧 meta 晚到写入。CAS 使完整产物集合可见，查询的绑定
+检查则保证新配置不会使用它。无需保存 Source/Mount 历史，也不保证 worker 即刻
+停止。旧代对象保留到在途读者与缓存的旧 meta 不再需要它们。
+暴力扫描保留为回退路径与正确性 oracle。发布、文件布局及读取契约见
+[TIDX 设计](tidx.zh-CN.md)；采样训练、静态路由、持久 spill、资源限制与恢复见
+[索引构建设计](index-build.zh-CN.md)。训练、构建器与 TIDX 持久化仍处于设计阶段；
+当前 `tarn-index` 只提供 RaBitQ 量化原语。
 
 ## 15. 存疑项
 

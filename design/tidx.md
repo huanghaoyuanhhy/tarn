@@ -11,11 +11,13 @@ caches; object storage holds the authoritative index.
 This document defines TIDX's persistent format and reading contract. Fixed
 structures have exact byte layouts; variable-length components have logical fields
 and encoding constraints. Concrete record encodings are fixed by component version
-and verified with compatibility fixtures. The existing
+and verified with fixed-format test fixtures. The existing
 [tarn-index](../crates/tarn-index/README.md) implements only quantization primitives.
 The persistent readers, writers, and cache integration described here remain a
-design. Build scheduling, training, resource management, and recovery are designed
-separately.
+design. The [Index build design](index-build.md) specifies shared sampled training,
+a single full source scan, durable spill, static segment assembly, resource
+management, and recovery. This document and its version-1 structures are unimplemented designs;
+these changes do not describe a migration from deployed TIDX files.
 
 ## 1 Core design principles and specification boundaries
 
@@ -27,52 +29,85 @@ separately.
 | Immutability | No in-place changes to published .tidx files; snapshot changes, compaction, retraining, or layout changes receive a new index_generation and object key |
 | Publication entry point | An independent index meta JSON atomically switches the complete index generation through CAS |
 | Read and cache unit | Chunk is the I/O, CRC32C, and Foyer data-cache unit; a nonempty Cluster may contain multiple Chunks |
+| Cluster ownership | Each nonempty global cluster belongs wholly to one segment; a segment may contain several complete clusters |
 | Alignment | Chunk absolute offsets align to 4 KiB; hot arrays align to 64 B relative to the Chunk start; memory-base alignment is guaranteed separately |
 | Scalar filter semantics | Preserve the query layer's three-valued logic; exact support for =, !=, and AND/OR/NOT, retaining NULL and NaN masks |
-| Unsupported predicates | Fall back to a complete scan of the corresponding coverage; evaluate the complete predicate before Top-K |
+| Unsupported predicates | Discard this request's ANN candidates and scan its complete pinned snapshot; evaluate the complete predicate before Top-K |
 | Vector quantization | RaBitQ 1-bit, two f32 factors b and m per vector, SoA within each chunk |
 | Correctness | Exact scalar filtering; cluster-level coarse pruning may have false positives; vector Top-K is approximate, and refinement cannot recover candidates that were not retrieved |
 
 Chunk size and compute tile size are separate tuning parameters with explicit
-units. A 128 KiB payload and a 32-vector tile are experimental starting points, not
-format constants that readers depend on. Exact global Top-K queries retain the
+units. The default Chunk payload target is 2 MiB; a 32-vector tile remains an
+experimental starting point. Neither is a format constant readers depend on.
+Exact global Top-K queries retain the
 existing scan path. Execution interfaces follow the [Search design](search.md).
 
 ### 1.2 Identity and snapshot coverage
 
-Each build receives a new index_generation, and each .tidx object receives a new
-segment_id, both 16-byte UUIDv4 values. Retraining on the same snapshot or changing
-row order, quantization parameters, or chunking also requires new identities.
-chunk_id, cluster_id, and file_id are valid only within the current segment;
-term_id is further scoped to its field.
+Each build receives a new index_generation, each frozen set of shared training
+parameters a training_id, and each .tidx object a segment_id, all 16-byte UUIDv4
+values. Retraining or changing row order, quantization parameters, or chunking
+requires new artifact identities. A global_cluster_id:u32 identifies a centroid
+within training_id. cluster_id, chunk_id, and file_id remain segment-local;
+term_id is further scoped to its field. Section 8 maps each global cluster to its
+owning segment and local cluster ID.
 
-The independent index meta JSON records source and table identities, schema, target
-snapshot, vector field, and search configuration, plus each segment's UUID, object
-key, byte length, covered file set, and optional footer-range hint. Indexed coverage
-and supplemental scan coverage together form a complete, nonoverlapping set of
-source files. The first version uses whole source files as the coverage unit;
-multiple segments must not claim coverage of the same file.
+All scan tasks use the same frozen centroids, rotation, metric, preprocessing,
+and assignment rules. Each searchable source row is assigned to exactly one
+global cluster. Source Parquet files determine scan-task and whole-file eligibility
+boundaries. Before encoding, freeze K global clusters and S logical segment
+partitions, with 1 <= S <= K. Cluster c belongs to segment_ordinal = floor(c*S/K).
+The ordinal identifies a partition, while segment_id identifies its immutable
+output object. A cluster must never span segments, even at a Chunk boundary.
+Static assignment balances centroid counts, not rows or bytes. The segment byte
+target is only a planning estimate: an oversized cluster stays with the other
+clusters assigned to its partition, streaming through bounded Chunks. No later
+bin packing moves clusters between partitions. Bounded external merging, spill,
+and backpressure limit the working set, not the segment's total size. No source
+row is copied into multiple clusters or segments.
 
-The builder applies the target snapshot's position deletes before indexing
-searchable rows. Locators retain the original files' physical row numbers. A file
-that cannot be encoded correctly, or whose complete coverage cannot be proven,
-enters the scan set in its entirety; rows must not be silently dropped. Unsupported
-delete semantics retain the source format's existing error behavior, including
-equality deletes and v3 deletion vectors currently rejected by the Iceberg reader.
+Index meta records the generation-wide indexed_files and scan_files sets. These
+sets are disjoint and together equal the pinned snapshot's complete data-file set.
+Every searchable row of an indexed file occurs exactly once across all segments.
+The builder applies the target snapshot's position deletes; locators retain
+original physical row numbers. NULL vectors follow the scan path's existing
+exclusion semantics. Counting rows alone cannot prove uniqueness or completeness.
 
-The authoritative record of these bindings is the binding field in index meta JSON.
-It contains source identity, table format and identity, snapshot, schema, field IDs
-and types, coverage rules, and the delete semantics already applied. The logical
-type of an Iceberg snapshot is i64; other formats use typed version identifiers.
-Queries pin one request snapshot and verify these constraints. The first version
-does not reuse old segments across snapshots. On a snapshot mismatch, it scans the
-request snapshot instead of applying old locators to new files after compaction.
+A segment records referenced_files, which may overlap other segments' references.
+These are file references, not claims of complete file coverage. A source file's
+rows may be spread across many segments, while every individual row still occurs
+once. Files with no searchable rows may be in indexed_files without a segment
+reference. A file that cannot be encoded correctly, or whose complete contribution
+cannot be proven, enters scan_files in its entirety. Its provisional records must
+be withdrawn before final merging; silently dropping rows is forbidden.
+Unreadable/corrupt source data and unsupported delete semantics retain explicit
+errors, including equality deletes and v3 deletion vectors currently rejected by
+the Iceberg reader.
+
+The authoritative binding in index meta contains source_name, source_revision,
+mount_path, and mount_revision captured by the build, as well as source and table
+identities, table format, snapshot, schema, field IDs/types, coverage rules, and
+applied delete semantics. The four configuration fields must match the Source and
+Mount freshly resolved and pinned for the request. Configuration revisions are
+not physical data identities: unchanged revisions do not replace snapshot, schema,
+or file-identity validation. Iceberg snapshot IDs are i64; other formats use typed
+versions. The first version does not reuse segments across snapshots; a mismatch
+scans the request snapshot rather than applying old locators to files rewritten
+by compaction.
+
+Any actual Source or Mount revision change, including credentials or cache policy,
+invalidates a build using the old binding and makes its published index ineligible
+for newly resolved configurations. A no-op PUT preserves the revision; deletion
+and recreation do not. No historical Source/Mount records or MVCC are required.
+Queries already pinned to the old configuration may finish with their pinned view.
 
 Object size is not a content identity. Iceberg relies on immutable files and
 snapshot binding; plain Parquet requires immutable keys or verifiable object
-versions. Overwriting a path invalidates its old index. CAS of the publication
-reference and supplemental scanning after coverage failures are described in
-sections 9 and 10.
+versions. Overwriting a path invalidates its old index. On required-artifact or
+filter-capability failure, the first version abandons the whole request's ANN
+path and scans the pinned snapshot (§10). A failed segment's referenced files
+cannot be scanned independently while retaining their candidates from other
+segments.
 
 ### 1.3 Global encoding rules
 
@@ -97,6 +132,11 @@ Each logical index has a stable index-meta.json object key. This JSON stores bot
 the published manifest and the current-generation reference; one CAS atomically
 replaces its complete contents. A mount only needs to reference the stable index_id
 or meta key. Rebuilds switch generations by updating this JSON with CAS.
+If initially attaching that reference requires updating the Mount, complete the
+update before capturing BuildPlan.mount_revision. Build and publication then leave
+the Mount unchanged; attaching the index or switching generations must not mutate
+the revision already pinned by the plan. The reference's API representation is
+still to be designed.
 An incomplete segment list from an in-progress
 build must not be published as currently queryable state.
 
@@ -104,23 +144,38 @@ build must not be published as currently queryable state.
 | --- | --- | --- |
 | index_id, current index_generation, and published segment list | index meta JSON | Describe the entire generation's publication state and switch it atomically |
 | Source, table, snapshot, schema, delete semantics, complete coverage, and supplemental scan set | index meta JSON | Query planning and visibility are generation-wide contracts |
-| Segment object key, byte length, and optional footer-range hint | index meta JSON | Locate the immutable object and perform the initial tail read |
+| Shared training descriptor and inline cluster_routing | index meta JSON | Bind frozen parameters and the deterministic cluster-to-partition mapping |
+| segment_ordinal, segment_id, object key, byte length, referenced_files, and optional footer-range hint | index meta JSON | Map each nonempty partition to its immutable object and validate local file references |
 | Logical configuration such as vector field, metric, dimension, and scalar index fields | index meta JSON | Describe the logical index the user requested |
 | Current file's index_generation and segment_id | .tidx Footer, also registered in JSON | Verify that the expected object was loaded and constrain cache identity |
 | Physical VectorConfig, actual centroids, transform, and codec/layout | .tidx | Decoding a segment requires its actual build parameters |
 | Local mapping from file_id to file identity/path, dictionaries, cluster and chunk directories, and CRCs | .tidx | Make file-local IDs and byte interpretation self-describing |
 
 The JSON logical configuration must agree with repeated field IDs, metric,
-dimension, and preprocessing rules in .tidx. JSON cannot override the file's
-physical decoding parameters. Each segment may store its own centroids and
-dictionaries. FileManifest is stored in .tidx to avoid introducing a cross-segment
-file_id protocol. Its source-file set must match the covered_files declared for
-that segment in JSON, and file identities must also match.
+dimension, and preprocessing rules in .tidx. JSON cannot override physical decoding
+parameters. The immutable training artifact holds all global centroids and the
+actual rotation. Each segment retains that same rotation and the exact centroid
+subset it uses, bound by training_id, so it remains independently decodable.
+Scalar dictionaries and file_id numbering remain local to each segment.
+FileManifest's source-file set and identities must equal that segment's
+referenced_files; every reference belongs to indexed_files. References may overlap
+between segments without duplicating rows.
 
-Index meta JSON holds generation-wide bindings.
-A .tidx file can have its structure checked and its data decoded independently.
-Querying a table through it requires validation of the external index meta
-snapshot and coverage bindings.
+The training descriptor contains version, object_key, file_len, crc32c, and
+training_id. crc32c is eight hexadecimal digits over the complete artifact bytes.
+The versioned payload repeats index_generation and training_id, checked against
+meta before use. The training payload includes
+the logical vector configuration, assignment/numeric conventions, global centroid
+count, actual centroid values, and rotation (§6.4). The inline cluster_routing
+contract is defined in §8.4; there is no separate routing artifact. Bounds and
+resource limits apply before parsing either metadata or the training artifact.
+CRC is an integrity check, not its identity. Versioned byte encodings and fixtures
+must be fixed with their first writer/reader implementation.
+
+Index meta holds generation-wide bindings. An isolated .tidx can be checked and
+decoded, but table queries also validate the external source binding, shared
+training parameters, route, and coverage. This remains an unimplemented version-1
+design; descriptors are not a claim of existing reader support.
 
 The logical JSON structure is shown below. Strings in angle brackets are example
 placeholders:
@@ -131,6 +186,10 @@ placeholders:
   "index_id": "<uuid>",
   "index_generation": "<uuid>",
   "binding": {
+    "source_name": "<source name>",
+    "source_revision": "<source revision>",
+    "mount_path": "<mount path>",
+    "mount_revision": "<mount revision>",
     "source_identity": "<source identity>",
     "table_identity": "<table identity>",
     "snapshot": { "format": "iceberg", "id": "<decimal i64>" },
@@ -145,14 +204,36 @@ placeholders:
     "zero_vector_policy": "RAW_SCAN_FALLBACK",
     "scalar_field_ids": [7, 8]
   },
+  "training": {
+    "training_id": "<uuid>",
+    "version": 1,
+    "object_key": "<immutable training artifact key>",
+    "file_len": "<decimal u64>",
+    "crc32c": "<8 hex digits>"
+  },
+  "cluster_routing": {
+    "version": 1,
+    "strategy": "RANGE_UNIFORM",
+    "num_clusters": 4096,
+    "num_segments": 1,
+    "empty_segment_ordinals": []
+  },
+  "indexed_files": [
+    {
+      "uri": "<source file URI>",
+      "object_identity": "<immutable identity>",
+      "indexed_row_count": "<decimal u64>"
+    }
+  ],
   "segments": [
     {
+      "segment_ordinal": 0,
       "segment_id": "<uuid>",
       "object_key": "<immutable object key>",
       "file_len": "<decimal u64>",
       "footer_offset": "<decimal u64>",
       "footer_len": "<decimal u64>",
-      "covered_files": [
+      "referenced_files": [
         { "uri": "<source file URI>", "object_identity": "<immutable identity>" }
       ]
     }
@@ -167,16 +248,66 @@ normalization and zero-vector fallback. Ordinary L2/IP must use none for
 normalization rather than inheriting cosine preprocessing. u64 values such as
 object lengths and offsets, and
 the snapshot's i64, are represented as decimal strings in JSON to avoid precision
-loss through JSON consumers that support only exact 53-bit integers. scan_files
-uses the same source-file identity records as covered_files. meta_version defines
-the JSON schema; an unknown version disables this index path.
+loss through JSON consumers that support only exact 53-bit integers. indexed_files,
+scan_files, and referenced_files use the same source-file identity records. Each
+indexed_files entry additionally records indexed_row_count as a decimal u64: the
+number of searchable rows actually encoded after delete and NULL handling.
+Referenced files do not repeat that whole-file count.
+meta_version defines the JSON schema; an unknown version disables this index path.
+A generation with no indexed searchable rows has segments = [], training = null,
+and cluster_routing = null; its file coverage remains explicit and queries perform
+only the declared supplemental scan. Nonempty generations require the training
+descriptor and inline routing. segments lists only nonempty partitions; their
+unique ordinals and empty_segment_ordinals must form a disjoint partition of [0,S).
 
-The JSON may be CAS-updated only after every segment has been written and
-validated. Each query reads and pins one complete JSON record to determine all
-segments and the supplemental scan set. The CAS expected version comes from the
+The JSON may be CAS-updated only after every referenced training and segment
+artifact has been written and validated and inline routing has passed validation;
+a zero-row generation follows
+the null-artifact rule above. Each query reads and pins one complete JSON
+record to determine all segments and the supplemental scan set. The CAS expected
+version comes from the
 storage service's ETag or an equivalent conditional-write token; JSON fields cannot
 replace conditional writes. Publication, conflicts, and retention of old
 generations are described in section 9.4.
+
+### 1.5 Parameterized planning and payload budgets
+
+D is the nonzero vector dimension, B = 1 is the first-version bit width, K is the
+global centroid count, and S is the frozen logical partition count. Readers obtain
+actual values from validated metadata, never from compile-time profile constants.
+
+~~~text
+code_len(D) = ceil(D*B/8) = ceil(D/8)
+row_base_bytes(D) = code_len(D) + 4 + 4 + 8
+K_recommended = clamp(next_power_of_two(ceil(4*sqrt(N_plan))), 256, 16384)
+K = min(K_recommended, floor_power_of_two(N_sample_accepted))
+S = clamp(ceil(N_plan*row_base_bytes(D)/T_seg), 1, min(S_max,K))
+~~~
+
+N_plan is a metadata-derived planning estimate, not an exact count of encodable
+visible vectors. Deletes, NULLs, and later whole-file fallback can change the final
+count. These formulas are the default builder heuristic for positive planning
+input and accepted sample counts, subject to trainer constraints. Small samples
+can reduce K below 256 while preserving a power of two. Readers do not require
+powers of two for other supported explicit configurations; they validate actual K
+and routing. Freeze actual K and S before encoding. Empty inputs/samples require
+the handling in the build design; never evaluate log2(0) or invent centroids.
+T_seg is typically 256–512 MiB, while the Chunk payload target is tunable,
+typically 512 KiB–2 MiB. Neither is a
+physical size guarantee. The centroid table costs K*D*4 bytes; a K cap does not
+guarantee that it fits a particular processor's cache.
+
+For a Chunk of n rows, field f with t_f stored term postings costs
+(t_f+2)*ceil(n/8) bitmap bytes, including its fixed NULL and NaN masks, before
+directories, dictionary storage, and padding. Thus one scalar field does not
+generally cost 1/8 byte per row. An 8192-row unique-value field needs 8 MiB for
+postings alone. Estimate row capacity from row_base_bytes plus measured scalar
+costs, then cut Chunks by actual complete payload size, accounting for headers,
+directories, masks, all arrays, and internal alignment. Segment budgets also
+include dictionaries and shared metadata. High-cardinality fields may explicitly
+disable their index capability under §7.4; never truncate complete coverage.
+stored_len = align_up(payload_len,4096); trailing padding is outside the CRC and
+cache value. All arithmetic is checked, and working sets remain bounded.
 
 ## 2 Overall physical file layout
 
@@ -197,7 +328,7 @@ Data Chunks Region                    Each Chunk starts independently aligned
 Metadata Sections Region              Independent addressing and checksums
   VectorConfig             kind=1     Dimension, metric, quantization config
   FileManifest             kind=2     Segment-local file_id → Parquet path
-  Centroids                kind=3     Rotated-space f32 centroids [K, D]
+  Centroids                kind=3     Rotated-space f32 centroids [local_cluster_count, D]
   Transform                kind=4     f32 rotation matrix [D, D]
   ScalarFieldDir           kind=5     Field and scalar-component directory
   ScalarDicts              kind=6     Sorted dictionaries per field in segment
@@ -221,8 +352,8 @@ sections use 8 B alignment, and the Footer start is also aligned to 8 B.
 File-level section and chunk directories use absolute file offsets. Chunk
 subsection directories use offsets relative to the Chunk start. Each component
 explicitly defines the offset base for its other nested directories. “Global
-metadata” means shared within one segment file; it does not mean IDs are shared
-across segments.
+metadata” means shared within one segment file. Global cluster IDs are explicit
+bindings to training_id; local directory indices are not shared across segments.
 
 ## 3 Two-anchor tail protocol
 
@@ -370,7 +501,7 @@ arbitrary slice.
   read, checksum, and cache unit, and a CPU compute tile is a scoring batch. These
   must not share an unqualified block_size setting.
 - Bound the impact of skew: split large clusters into bounded Chunks instead of
-  loading tens of MiB of cluster data at once.
+  loading the entire cluster at once; all its Chunks stay in the same segment.
 - Fit the cache: the writer's maximum Chunk size should fit the deployed Foyer
   per-entry budget, including key and encoding overhead. A reader may bypass the
   cache for a valid Chunk that exceeds its local cache policy. Rejection from the
@@ -381,9 +512,10 @@ arbitrary slice.
 - Enable chunk pruning: the reserved ChunkMinMax component can reject an entire
   Chunk before an object-storage GET is issued.
 
-A valid payload of about 128 KiB is an experimental starting point to compare with
-64, 128, and 256 KiB chunks and whole-cluster reads, not a format constant. The
-target size includes the local scalar index, codes, both factors, and locators.
+A valid payload target of 2 MiB (2,097,152 bytes) is the default, not a format
+constant. Compare 1, 2, and 4 MiB chunks with whole-cluster reads in benchmarks.
+The target includes the header, subsection directory, local scalar index, codes,
+both factors, locators, and internal padding, excluding trailing alignment padding.
 Small clusters may use small chunks; do not add invalid rows to reach the target.
 The directory always determines the actual Chunk length.
 
@@ -438,11 +570,11 @@ ChunkHeader is fixed at 64 bytes.
 | Offset | Field | Type | Description |
 | ---: | --- | --- | --- |
 | 0 | chunk_id | u32 | Chunk ID allocated consecutively within the current segment |
-| 4 | cluster_id | u32 | Owning IVF Cluster ID |
+| 4 | cluster_id | u32 | Owning segment-local cluster ID |
 | 8 | row_count | u32 | Number of vectors N in the chunk; must be greater than 0 |
 | 12 | subsection_count | u16 | Number of subsections; 5 when the local scalar index is present without extensions |
 | 14 | header_version | u16 | 1 in the first version |
-| 16 | cluster_row_start | u64 | Logical row number of this chunk's first row within its cluster |
+| 16 | cluster_row_start | u64 | First-row offset within the complete owning cluster |
 | 24 | payload_len | u64 | Valid payload length, excluding trailing padding to 4 KiB |
 | 32 | directory_offset | u32 | Subsection directory offset relative to the Chunk start; 64 in the first version |
 | 36 | directory_entry_size | u16 | 32 in the first version |
@@ -491,15 +623,16 @@ All subsections share the row-ID domain local_id ∈ [0, N). Codes, Bias, Multip
 and Locators each have N entries that correspond one-to-one by local_id. The local
 scalar index represents sets over that row-ID domain; its field count, term count,
 and individual bitmap cardinalities need not equal N. The row number within the
-cluster is cluster_row_start + local_id. It must not be used directly as an index
-into a chunk-local array.
+complete cluster is cluster_row_start + local_id. It must not be used directly
+as an index into a chunk-local array.
 
 1. **LocalScalarIndex.** Stores local postings for indexed fields in this chunk,
-   plus each field's null_bitmap and nan_bitmap. Bitmaps use portable Roaring
-   32-bit serialization with explicit codec/version identifiers and contain the
-   local_id values matching a term. Field and posting directories record each
-   bitmap's offset and length. Complete coverage, absent terms, and three-valued
-   logic are specified in section 7.
+   plus each field's null_bitmap and nan_bitmap. Every bitmap uses the versioned
+   PLAIN_DENSE_LSB codec and occupies exactly ceil(N/8) bytes, including an empty
+   mask. Bit local_id%8 in byte floor(local_id/8) identifies a matching row;
+   unused high bits of the last byte are zero. Field and posting directories
+   record each bitmap's offset and length. Complete coverage, absent terms, and
+   three-valued logic are specified in section 7.
 2. **Codes.** RaBitQ 1-bit sign codes in compact ROW_MAJOR_LSB layout. Each row
    occupies ceil(D / 8) bytes, or 96 bytes for 768 dimensions. Positive residuals
    set a bit to 1; zero and negative residuals set it to 0. Bits run from least
@@ -548,13 +681,13 @@ Implementations follow the endianness and byte-encoding rules in section 1.3.
 Unvalidated bytes must not be directly reinterpreted as Rust structures or numeric
 slices. Read resource limits and failure fallback follow section 10.
 
-## 5 Global FileManifest Versus Chunk Locators
+## 5 FileManifest Versus Chunk Locators
 
-Here, “global” means only the current segment, which is the current .tidx file.
-FileManifest resolves file identity; Locators identify each vector's physical row.
-Their responsibilities are:
+FileManifest is shared within one .tidx file; it is not the generation-wide
+coverage manifest. It resolves file identity, while Locators identify each
+vector's physical row. Their responsibilities are:
 
-| Property | Global FileManifest | Chunk Locators |
+| Property | FileManifest | Chunk Locators |
 | --- | --- | --- |
 | Directory | File-level SectionEntry, kind = 2 | Chunk SubsectionEntry, kind = 5 |
 | Copies | One per segment | One per Chunk |
@@ -567,7 +700,9 @@ The published index meta JSON stores query-planning information such as source-f
 coverage. FileManifest remains inside each segment to decode local file_id values
 into source paths and object identities. This permits independent numbering in
 each segment. A file's position in the index meta file set must not be substituted
-for that segment's file_id.
+for that segment's file_id. The same source file may appear in several local
+FileManifests; each describes references from its own segment, not full file
+coverage. Generation-wide indexed_files and per-row uniqueness govern coverage.
 
 FileManifest is an independent metadata section near the file end, referenced by
 the footer. Strings are UTF-8 with a u32 length prefix; the file count and file_id
@@ -733,6 +868,7 @@ implicitly from reader compilation options:
 
 | Field | Meaning |
 | --- | --- |
+| training_id | UUIDv4 of the generation's frozen shared training parameters |
 | vector_field_id, dimension | Stable field ID and nonzero original dimension |
 | metric, normalization, zero_vector_policy | Metric and preprocessing rules |
 | quantizer_kind, quantizer_version | Quantization algorithm and semantic version |
@@ -741,7 +877,8 @@ implicitly from reader compilation options:
 | factor_codec | F32_BIAS_MULTIPLIER_SOA in the first version |
 | locator_codec | FILE_U32_ROW_U32 in the first version |
 | transform_kind, transform_version | Rotation representation and application convention |
-| num_clusters, total_vectors | u32 cluster count and u64 segment row count |
+| global_num_clusters, num_segments, segment_ordinal | Frozen K, S, and this object's logical partition; must match meta |
+| num_clusters, total_vectors | u32 assigned cluster count including empty clusters, and u64 segment row count |
 
 These fields describe the file's actual physical representation. Repeated field
 IDs, metric, dimension, and preprocessing rules must match the logical configuration
@@ -750,16 +887,21 @@ binding. In particular, the local metric must remain present because b has
 different meanings for L2 and IP.
 
 Centroids is a separate kind=3 section storing the c_rot values actually used
-during construction. It stores contiguous f32 values in row-major order with
-shape [num_clusters, dimension], occupying num_clusters × dimension × 4 B.
-For 4096 clusters and 768 dimensions, this is 12 MiB. Queries load and cache this
-table for cluster selection and q_rot-c_rot; chunks only reference cluster_id.
-Centroids must not be reduced to f16 after encoding. Lower-precision centroids
-require fixing the final values first, then using those same values for encoding
-and queries.
+during construction, in local cluster_id order. It contains every centroid in the
+partition's interval from §8.4, including empty clusters, with shape
+[num_clusters, dimension], occupying
+num_clusters × dimension × 4 B. This local_cluster_count is end(j)-start(j),
+not the generation's K. ClusterDirectory maps each local row to a
+global_cluster_id. Local values must exactly match the corresponding frozen
+training values; independently retraining a segment is forbidden. The full global
+table is in the shared training artifact and is used for query cluster selection;
+this local subset is used for q_rot-c_rot and independent file decoding. A full
+4096 × 768 f32 table occupies 12 MiB. Centroids must not be reduced to f16 after
+encoding; final parameter values are fixed before encoding and reused by queries.
 
 Transform is a separate kind=4 section. The first version stores a row-major f32
-matrix, applies P before R, and fixes the numerical implementation convention for
+matrix identical to the shared training artifact, applies P before R, and fixes
+the numerical implementation convention for
 y[i] = sum_j R[i,j]*v[j]. A seed alone is insufficient to recover the same transform
 across random number generators and library versions. Tests may use an explicit
 IDENTITY type, but that does not justify claims about the statistical properties
@@ -821,7 +963,11 @@ bitmap of cluster_id values, meaning that a cluster contains at least one row
 equal to that value. It provides only a superset of matching candidates: AND may
 intersect the sets, and OR may union them. Several conditions occurring within
 the same cluster do not guarantee that they match the same row; exact filtering
-within the chunk is still required.
+within the chunk is still required. Each local cluster ID identifies a complete
+global cluster owned by this segment, so a complete presence bitmap can exclude
+that whole cluster for an equality predicate. The first version loads this
+segment-local metadata after global cluster selection and routing; it is not a
+separate global preselection summary.
 
 The existence bitmap must never be complemented to implement != or NOT. A cluster
 may contain both red and blue, and != red must retain blue. The first version
@@ -871,12 +1017,17 @@ fields. The posting directory is sorted by term_id, with each entry recording:
 
 These bitmap offsets are all relative to the start of the LocalScalarIndex
 subsection. Each range must lie entirely within that subsection and must not
-overlap its field or posting directories. Every variable-length bitmap has an
-explicit length, allowing readers to look up a term directly without scanning
-all preceding bitmaps. Bitmaps use portable Roaring 32-bit serialization with an
-explicit codec/version. An empty bitmap may use a zero length; every other bitmap
-must be fully decoded according to its codec. All bitmap elements are local_id
-values within the current chunk and must be less than row_count.
+overlap its field or posting directories or another bitmap. Every bitmap uses
+PLAIN_DENSE_LSB with an explicit codec/version and length exactly ceil(row_count/8).
+Bit local_id%8 in byte floor(local_id/8) represents the row; unused high bits in
+the last byte are zero. Empty NULL/NaN masks and stored empty postings retain this
+fixed length and contain zeros; zero-length encodings are invalid. A complete
+posting directory may omit an absent term, which represents the empty set without
+storing a bitmap. Readers can locate each bitmap directly and evaluate bounded
+bit operations without Roaring decoding. NOT and other complements mask off bits
+outside [0,row_count); SIMD tails must not read beyond the bitmap. This codec
+change applies only to LocalScalarIndex. ClusterEquality keeps its independently
+versioned cluster-domain bitmap codec.
 
 A completely covered field satisfies the following: every comparable row belongs
 to exactly one term posting; postings are pairwise disjoint, and their union is V.
@@ -890,7 +1041,8 @@ dictionary without v, or a complete local directory without the corresponding
 term, means E is empty: = v matches no rows, while != v matches V. An unindexed
 field, a missing component required for filtering, an unknown required version,
 or incomplete coverage must not be interpreted as an empty posting. Disable the affected index path
-under §§3.5 and 10 and scan the corresponding coverage with the complete predicate.
+under §§3.5 and 10, discard this request's ANN candidates, and scan the complete
+pinned snapshot with the full predicate.
 The index covers only configured fields. High-cardinality dictionaries must not
 be truncated while still claiming complete coverage; index support for that
 field may instead be disabled. Memory residency for dictionaries and directories
@@ -903,7 +1055,7 @@ types; it does not write empty placeholder tables:
 
 | Component | Statistics Scope | Purpose |
 | --- | --- | --- |
-| ClusterMinMax, section kind=10 | field_id, cluster_id | Prune before cluster selection |
+| ClusterMinMax, section kind=10 | field_id, local cluster_id | Prune a complete routed cluster |
 | ChunkMinMax, section kind=11 | field_id, chunk_id | Prune before reading chunks |
 | LocalMinMax, subsection kind=6 | field_id, local_id_start, row_count | Finer-grained pruning after a chunk is read |
 
@@ -935,19 +1087,24 @@ modified in place.
 
 ### 8.1 ClusterDirectory
 
-ClusterDirectory (kind=8) is indexed by consecutive cluster_id:u32 values within
-the current segment. Each entry records:
+ClusterDirectory (kind=8) is indexed by consecutive segment-local cluster_id:u32
+values. It contains every cluster in the partition's assigned interval, including
+empty clusters. Each entry represents one complete global cluster and records:
 
-- first_chunk_id:u32, the index of the cluster's first chunk in the current
-  segment's ChunkDir.
-- chunk_count:u32, the number of consecutive chunks belonging to the cluster.
-- vector_count:u64, the total number of vectors in the cluster.
+- global_cluster_id:u32, the centroid index in the frozen training artifact.
+- first_chunk_id:u32, the first ChunkDir entry belonging to this cluster.
+- chunk_count:u32, its number of consecutive Chunks.
+- vector_count:u64, the complete global cluster's number of vectors.
 
-chunk_id values are allocated consecutively within the current segment; chunks
-from the same cluster are contiguous. Their cluster_row_start values cover the
-cluster's rows without gaps, starting at 0. The sum of all cluster row counts
-equals total_vectors. Empty clusters have both chunk_count and vector_count
-equal to 0; no empty chunks are written.
+Each nonempty global_cluster_id has exactly one local entry across the entire
+generation. chunk_id values are consecutive within the segment; Chunks of one
+cluster are contiguous. Their cluster_row_start values start at 0 without gaps
+and cover the complete cluster. A row's position in the cluster's deterministic
+merged order is cluster_row_start + local_id; this reordered position does not
+replace the source physical-row locator. Cluster vector counts sum to the
+segment's total_vectors. An empty local cluster has vector_count = chunk_count =
+first_chunk_id = 0 and emits no Chunk. If the entire partition is empty, no TIDX
+is emitted; its ordinal is recorded in meta instead (§8.4).
 
 ### 8.2 ChunkDirectoryEntry
 
@@ -957,7 +1114,7 @@ Each ChunkDir (kind=9) entry is exactly 64 bytes:
 | ---: | --- | --- | --- |
 | 0 | chunk_id | u32 | Chunk ID within the current segment |
 | 4 | cluster_id | u32 | Owning cluster ID within the current segment |
-| 8 | cluster_row_start | u64 | Cumulative row offset within the cluster |
+| 8 | cluster_row_start | u64 | Row offset within the complete owning cluster |
 | 16 | row_count | u32 | Number of vectors in the chunk |
 | 20 | chunk_version | u16 | 1 in the first version |
 | 22 | flags | u16 | 0 in the first version |
@@ -976,12 +1133,22 @@ cannot replace directory verification.
 
 ### 8.3 Topology and Capacity Validation
 
-In addition to the range, overflow, and version checks in §3.5, readers must verify:
+Publication validation checks every segment and proves generation-wide source-row
+uniqueness and completeness. Query readers validate the pinned meta's file-set
+partition and the complete route, then apply the following checks to segment
+metadata and payloads as they are loaded, in addition to §3.5. They rely on the
+validated immutable generation for the full source-row audit; a query does not
+read unselected segments or source rows merely to repeat that audit.
 
 - cluster_id and chunk_id values are unique and in bounds; each chunk_id matches
   its directory index.
 - The local FileManifest file set and object identities match the segment's
-  covered_files in index meta. Cross-segment coverage and scan_files satisfy §1.2.
+  referenced_files in index meta. All references belong to indexed_files, whose
+  partition with scan_files satisfies §1.2.
+- Each local cluster's global_cluster_id is exactly interval_start + cluster_id,
+  and its centroid equals the shared training value. The directory contains the
+  complete assigned interval under §8.4; empty entries have the specified zero
+  fields. Cross-segment file references may overlap, row records may not.
 - Every chunk belongs to exactly one cluster. All first_chunk_id/chunk_count
   ranges are complete, nonoverlapping, and together cover every chunk in the
   current segment.
@@ -995,11 +1162,60 @@ In addition to the range, overflow, and version checks in §3.5, readers must ve
   occupied chunk ranges do not overlap other chunks, metadata sections, the
   prefix, or the footer/trailer.
 
-The u32 capacities of cluster_id, chunk_id, and chunk_count, and the u64 capacity
-of cluster row counts, must not wrap around. If capacity is insufficient, the
-writer splits into new segments at complete source-file boundaries under §1.2.
-A source file must not appear in multiple segments' coverage sets; if a single
-file cannot fit, that entire file falls back to scanning.
+The u32 capacities of cluster_id, chunk_id, chunk_count, and file_id, and the u64
+capacity of row ranges, must not wrap around. Writers retain the frozen arithmetic
+partition assignment. Large clusters remain with all other clusters assigned to
+their partition; their Chunks stream within the same object. No repacking changes
+cluster ownership after freezing K and S. Working-set budgets
+control batching, spill, and backpressure rather than impose a segment-size cap.
+Actual format representability or storage-backend failures must be reported
+explicitly, never worked around by splitting a cluster. Source-file boundaries
+do not determine segment boundaries. The existing
+FILE_U32_ROW_U32 codec still sends a source file with more than 2^32 physical rows
+to the whole-file scan set; moving its rows to several segments cannot widen its
+physical row offsets.
+
+### 8.4 Generation-wide static cluster routing
+
+Index meta embeds cluster_routing with version = 1, strategy = RANGE_UNIFORM,
+num_clusters = K, num_segments = S, and empty_segment_ordinals. K must match
+training and 1 <= S <= K. K and S are frozen before Map encoding and do not change
+with skew or whole-file fallback. Unknown routing versions/strategies disable the
+index path. There is no independent cluster-routing object.
+
+~~~text
+segment_ordinal(c) = floor(c*S/K), 0 <= c < K
+start(j) = ceil(j*K/S)
+end(j) = ceil((j+1)*K/S)
+cluster_id(c) = c-start(segment_ordinal(c))
+~~~
+
+Use checked widened integer arithmetic, including ceiling divisions. Partition j
+owns exactly [start(j),end(j)). Its TIDX has num_clusters = end(j)-start(j), and
+Centroids and ClusterDirectory contain this entire interval in order, including
+empty clusters. Every nonempty cluster has positive vector_count and chunk_count;
+all its Chunks cover [0,vector_count) contiguously without overlap. Empty local
+entries have vector_count = chunk_count = first_chunk_id = 0 and emit no Chunk.
+
+segments lists only partitions with positive total_vectors. Each descriptor binds
+a unique segment_ordinal to one unique segment_id UUID, immutable key, length,
+and references. The unique, in-range empty_segment_ordinals and listed segment
+ordinals form a disjoint, complete partition of [0,S). An empty partition emits no
+TIDX. Reject missing or duplicate ordinals, overlap with the empty list, directory
+gaps or extra clusters, and assignment mismatches. A wholly zero-row generation
+instead uses the null training/routing contract in §1.4.
+
+Publication proves empty partitions have no accepted rows and verifies all
+segment counts equal the sum of indexed_files indexed_row_count, alongside the
+separate per-row coverage audit. Queries validate the complete inline partition
+manifest and check local directories only for objects actually opened (§8.3).
+
+nprobe counts global clusters independently of S or Chunk counts. Compute each
+selected cluster's ordinal; skip a declared empty partition without opening an
+object. For a nonempty partition, open its object once and inspect the local
+directory to discover empty selected clusters; these need no Chunk reads. Search
+all Chunks of a selected nonempty cluster unless sound pruning excludes them.
+Large clusters or segments do not justify dropping rows.
 
 ## 9 Foyer caching and end-to-end search flow
 
@@ -1047,53 +1263,69 @@ Request deduplication does not merge requests for multiple keys.
 
 ### 9.2 End-to-end search pipeline
 
-1. **Pin index meta, open the index, and compile the complete predicate.** Before
-   reading TIDX, read and pin one complete index-meta.json. Pin the request
-   snapshot under the coverage rules in chapter 1. Check the source, table,
-   snapshot, schema, delete semantics, and logical query configuration in meta,
-   then determine index coverage and supplemental scan coverage. Open the
-   required TIDX objects under section 3.5, verify UUIDs and external object
-   lengths, and load and validate root directories and required metadata.
-   Compile the scalar AST into expressions that retain field types and typed
-   constants. Resolve term_id through each segment's field dictionary; a term_id
-   from one segment cannot be used directly in another. The complete predicate
-   must be executable. Unindexed fields, predicates unsupported by the index, or
-   missing required components fall back under chapter 10; conditions must never
-   be silently dropped. Invalid queries remain compiler errors. Do not reread
-   current meta during the query to replace a subset of segments.
-2. **Apply IVF coarse filtering and select clusters.** Process the query using
-   the normalization, rotation, and numeric conventions for its metric in
-   section 6.1. Select nprobe clusters after any available ClusterEquality
-   filtering; ClusterMinMax can be added later. Highly selective filters may
-   increase nprobe, but that policy does not guarantee globally exact recall.
-3. **Locate Chunks.** Consult ClusterDirectory and ChunkDirectory for the
-   selected clusters' block ranges. Future ChunkMinMax support can skip some
-   Chunks before reading them. Always retain the segment context.
+1. **Pin meta and compile the complete predicate.** Freshly resolve and pin the
+   request's Source/Mount records and source snapshot, then read one complete
+   index-meta.json. Compare source_name/source_revision and mount_path/mount_revision
+   with that request view before trusting any index coverage. Stale catalog cache
+   entries must not hide configuration changes. A mismatch disables ANN and scans
+   the request's pinned snapshot if independently available; resolution failures
+   retain their existing errors. Also verify source/table identities, schema,
+   delete semantics, vector configuration, and generation-wide coverage.
+   Compile the complete typed scalar AST. Invalid queries remain compiler errors.
+   A verified zero-indexed-row generation skips ANN stages 2–6 and executes only
+   its declared supplemental scan. For a nonempty generation, a predicate that
+   the index cannot evaluate exactly takes the full-snapshot fallback in chapter
+   10. Otherwise, read and validate the immutable
+   training artifact against its descriptor and identity, and validate the inline
+   routing and complete ordinal partition. Do not
+   reread current meta to replace any part of the pinned generation.
+2. **Select global IVF clusters once.** Apply the metric's preprocessing,
+   rotation, and numeric conventions from section 6.1 using the frozen shared
+   parameters. Select nprobe global_cluster_id values from the full centroid
+   table using the frozen metric-specific selection rule. L2 minimizes squared
+   distance, equivalently maximizes 2*dot(q,c)-dot(c,c); maximizing dot(q,c) alone
+   is not generally equivalent. IP and cosine use their declared training and
+   selection rules. nprobe counts global clusters independently of partition count. A selective
+   filter may motivate probing more clusters, but this does not guarantee exact
+   global recall. Local ClusterEquality is not a global preselection summary.
+3. **Route clusters to their owning segments.** Compute each selected cluster's
+   ordinal through §8.4, skip declared empty partitions, and group by ordinal.
+   Open each remaining TIDX once under §3.5; check UUIDs, lengths, training_id,
+   local centroids/rotation, and the arithmetic directory mapping. Skip empty
+   selected clusters after checking their local entries.
+   Bind typed constants through each segment's own scalar dictionary; never move
+   term IDs between segments. Apply available ClusterEquality to complete clusters,
+   then locate their Chunks through ClusterDirectory and ChunkDirectory. Future
+   local MinMax may prune clusters or Chunks. Every non-pruned selected cluster
+   must be searched; a missing cluster location, segment, or required filtering
+   component triggers chapter 10 fallback.
 4. **Schedule and load.** Obtain Payloads through Foyer. On a miss, fetch from
    the source concurrently within configured bounds. Limit concurrent tasks,
    in-flight bytes, and cache write bandwidth separately. Handle range merging
-   separately from single-key deduplication.
-5. **Validate and apply complete scalar filtering.** Check the Payload CRC32C
-   and the structural constraints in chapter 10. Evaluate the complete
-   predicate using the three-valued logic in chapter 7; only final TRUE rows
-   enter the candidate set. Scalar filtering must precede candidate Top-K
-   truncation, rather than fetching some neighbors and discarding nonmatching
-   rows afterward.
-6. **Score in batches and maintain candidates.** Use the bounded Tile paths in
-   chapter 6 and skip Tiles with no matches. Each segment independently keeps
-   at most candidate_limit candidates from all its selected rows that match the
-   filter. Do not truncate globally using estimated scores from different
-   segments. The output count k and candidate_limit are separate parameters,
-   with candidate_limit >= k. Normally use a value greater than k, chosen using
-   recall and latency benchmarks; the format fixes no multiplier. Candidates
-   retain segment, chunk, local_id, and the estimated score.
-7. **Rerank from source data and merge.** Extract each candidate's
-   ParquetLocator by local_id, resolve its path through that segment's
-   FileManifest, and coalesce reads of original vectors and required projection
-   columns by file, RowGroup, and Page. Recompute each segment's candidate scores
-   using the same metric and numeric rules as the scan path. Then merge across
-   segments and with exact candidates from supplemental scan coverage, and
-   return the final k results.
+   separately from single-key deduplication. A bounded merged read for adjacent
+   missing Chunks spans [first.offset,last.offset+last.payload_len), including any
+   intervening padding. Slice, validate, and cache each payload independently;
+   trailing alignment padding is not cached.
+5. **Validate and apply complete scalar filtering.** Check Payload CRC32C and
+   chapter 10 structural constraints. Evaluate the full predicate with chapter 7
+   three-valued logic; only final TRUE rows enter the candidate set. Filtering
+   precedes candidate Top-K truncation.
+6. **Score in batches and maintain candidates.** Use chapter 6 bounded Tiles and
+   skip Tiles with no matches. Initially each segment keeps at most candidate_limit
+   candidates over all its selected clusters and matching rows. This is a candidate
+   budget, not independent segment training. Do not globally truncate by estimated
+   scores before reranking. candidate_limit >= k, normally larger and chosen by
+   recall/latency measurements; no multiplier is a format constant. Changing
+   the frozen partition count can change this candidate budget's effective recall and must be
+   benchmarked. Candidates retain segment, chunk, local_id, and estimated score.
+7. **Rerank and merge.** Resolve each candidate's ParquetLocator through its
+   segment-local FileManifest. Coalesce original-vector and projection reads by
+   source-file identity, RowGroup, and Page; segment-local file_id values alone
+   cannot group candidates across segments. Recompute scores using the scan path's metric
+   and numeric rules, then merge across segments and with the exact scan_files
+   results. Return the final k results. On a full-snapshot fallback, abandon this
+   mixed computation and its candidates, including any supplemental results that
+   would otherwise be counted a second time.
 
 The version 1 hybrid path reranks ANN candidates using original vectors so that
 their scores are comparable with scan results. Increasing candidate_limit or
@@ -1134,7 +1366,7 @@ Foyer version.
 The writer's configured maximum Chunk size should fit the deployed single-entry
 cache limit, accounting for key and encoding overhead. A valid Chunk that
 exceeds the cache policy limit can bypass the cache; rejection from disk cache
-is not index corruption. 128 KiB is only an initial chunking experiment target,
+is not index corruption. 2 MiB is the default Chunk payload target,
 not a fixed length or a guaranteed read size when recovering from corruption.
 
 File alignment does not guarantee the returned buffer's memory alignment.
@@ -1161,29 +1393,52 @@ satisfies device requirements and then slicing it. Its logical length of
 ### 9.4 Artifact completion and atomic publication contract
 
 This section defines when format artifacts become visible to readers. Build-task
-training, sorting, resource allocation, and recovery are outside the format protocol.
+training, sorting, resource allocation, and recovery follow the
+[Index build design](index-build.md).
 
-1. The publication target pins the source snapshot, schema, delete visibility,
-   index configuration, and complete file coverage. Publication uses the
-   index-meta.json ETag/revision read before building; initial creation establishes
-   that the object does not exist.
+1. The publication target pins source_name/source_revision,
+   mount_path/mount_revision, source snapshot, schema, delete visibility, index
+   configuration, and complete file coverage. Publication uses the index-meta.json
+   ETag/revision read before building; initial creation establishes that the object
+   does not exist.
 2. Each TIDX object completes its Prefix, Chunks, Metadata Sections, Footer, and
    Trailer and passes validation of counts, coverage, identities, lengths, CRCs,
-   and structure. Incomplete or unpublished objects do not constitute a queryable
-   index.
+   and structure. The referenced shared training artifact also finishes uploading
+   and validation; zero-row generations omit it under §1.4. Validate inline routing
+   and the complete nonempty/empty ordinal partition.
+   Validate per-row uniqueness/completeness, the whole-file
+   indexed_files/scan_files partition, and unique segment ownership and route
+   coverage of all nonempty global clusters.
+   Incomplete or unpublished objects do not constitute a queryable index.
 3. After all referenced objects are complete and validated, construct the complete
    index-meta.json under section 1.4, including generation-wide bindings, logical
-   configuration, the complete segments list, and scan_files. Publishing a partial
+   configuration, the shared training descriptor and inline cluster_routing, the complete segments
+   list, indexed_files, and scan_files. Publishing a partial
    list or a building state is forbidden.
-4. Conditionally replace the complete JSON using the expected ETag/revision;
+4. Before publication, reread both current catalog records and compare their
+   names/paths and revisions with the captured binding. A changed revision,
+   deletion, or deletion/recreation ends the build as invalidated; do not publish
+   a known invalidated plan. A catalog read failure requires retry/error handling,
+   not a successful match or proof of invalidation. The same checks apply at build
+   phase boundaries and resume; a valid resume retains the original pinned source
+   snapshot rather than following its latest snapshot.
+5. Conditionally replace the complete JSON using the expected ETag/revision;
    initial publication uses a create-only-if-absent condition. Successful CAS is
-   the visibility boundary for the new generation. On CAS failure, retain the
-   current published generation and recheck configuration, snapshot, and coverage
-   before deciding whether to retry. Never overwrite it blindly.
+   the visibility boundary for the new generation's complete artifact set, not
+   proof that its Source/Mount revisions are still current. On a CAS conflict,
+   retain the current published generation and end this publication attempt as
+   conflict.
+   Any new publication plan must recheck configuration, snapshot, and coverage;
+   do not refresh the token and continue an automatic overwrite loop.
 
-Atomic JSON replacement is not a multi-object transaction, so all referenced
-objects must be complete beforehand. Old objects may still be protected by retained
-snapshots or referenced by in-flight readers or cached old meta; reclamation cannot
+Source and Mount checks and index-meta CAS touch separate objects. A configuration
+change between the final check and CAS may still allow old meta to be written
+late; single-object CAS cannot close that window. The old binding remains in that
+meta, so a query resolved against the new configuration rejects it. Cancellation
+is observed at checks, not an instantaneous stop of every worker. Atomic JSON
+replacement is not a multi-object transaction, so all referenced objects must be
+complete beforehand. Old objects may still be protected by retained snapshots or
+referenced by in-flight readers or cached old meta; reclamation cannot
 rely only on the current meta list. Queries pin one complete meta and perform
 fallback scans on the same request snapshot, without mixing old and new index
 generations.
@@ -1194,19 +1449,27 @@ generations.
 
 | Failure condition | Behavior |
 | --- | --- |
-| The scalar predicate contains an unindexed field, an unsupported operation, or a missing required component | Run a source scan with the complete predicate for the corresponding coverage |
+| The scalar predicate contains an unindexed field, an unsupported operation, or a missing required component | Discard this request's ANN candidates and scan the complete pinned snapshot with the full predicate |
 | An optional MinMax or coarse-filtering component is missing | Skip that pruning step, retain candidates, and continue exact local filtering |
-| The snapshot, source file identity, schema, or quantization parameters are incompatible | Disable the affected index and scan the snapshot already pinned by the request |
+| Source/Mount names, paths, or revisions differ from the request's freshly resolved view; or snapshot, source file identity, schema, or quantization parameters are incompatible | Disable the index and scan the snapshot already pinned independently by the request |
+| Request resolution finds a missing Source/Mount or cannot read the catalog | Preserve the resolution error; do not invent a successful scan fallback |
 | The major version, a required feature, or a required component version is unknown | Do not use that index; choose an available scan path |
 | index-meta.json is missing or invalid, or its coverage validation fails | Do not use that index; run a full scan if the request snapshot can be pinned independently, otherwise return an explicit error |
 | The NVMe cache is corrupt or its Payload CRC fails | Discard the cache entry, fetch from the source, and validate again; if the source data is still invalid, handle it as source index corruption |
 | A valid Chunk exceeds the cache policy limit or is rejected from disk cache | Bypass the cache and read within executor resource limits; do not treat it as index corruption |
-| The remote .tidx is missing, corrupt, or truncated | Return an explicit error, or discard index candidates already produced for that coverage and fully scan the corresponding source file set |
+| Required training, inline routing, a selected cluster entry, or remote .tidx is missing, corrupt, truncated, or inconsistent | Discard all candidates from this request's mixed index/scan path and scan the complete pinned snapshot; return an explicit error if that scan is unavailable |
 | Conditional publication of index-meta.json fails | Retain the current published generation without a blind overwrite; recheck configuration, snapshot, and coverage before deciding whether to retry |
+| A build check observes a changed Source/Mount revision or a missing/deleted/recreated record | End the build as invalidated; discard its unpublished work from reuse and publication, and reclaim it under the build cleanup rules |
+| A build cannot read the current Source/Mount records | Retry or fail the check; do not treat unavailable state as a match or as confirmed invalidation |
 | Source Parquet cannot be read or delete semantics are unsupported | Return an explicit error, not a successful empty result |
 
 Failure fallback must preserve complete coverage without double counting. It
-cannot ignore a bad Chunk and continue returning partial results. All reads and
+cannot ignore a bad Chunk and continue returning partial results. Since a source
+file may contribute to healthy and failed segments, scanning only the failed
+segment's referenced_files while retaining the other candidates is invalid. The
+first version restarts as a complete source scan. A future partial fallback must
+exclude each fallback file's contributions across every segment before scanning
+that file in full. All reads and
 fallbacks retain the query's pinned meta and request snapshot; error handling
 must not substitute part of a new generation. Record cache hits, source fetches,
 validation failures, disk cache rejections, and scan
@@ -1216,7 +1479,9 @@ fallbacks as separate metrics so that performance degradation remains visible.
 
 Complete the external-length and identity checks during opening under section
 3.5. Every complete Section or Chunk read independently has its own CRC. After
-CRC validation, still perform these structural and semantic checks:
+CRC validation, still perform these structural and semantic checks on loaded
+objects. Generation-wide publication audits and lazy query checks have the
+separate scopes defined in §8.3:
 
 - Use checked arithmetic for all lengths, offsets, multiplications, and
   align_up calculations. Validate allowed alignment_log2 values before
@@ -1233,6 +1498,11 @@ CRC validation, still perform these structural and semantic checks:
   are below row_count, and array lengths agree with dimensions, row counts, and
   codecs. Unused bits in the last code byte, reserved bytes, and padding comply
   with the format.
+- Shared training version, identity, length, and CRC match meta. Inline routing
+  validates the complete ordinal partition; local configuration and directories
+  match its arithmetic mapping, including canonical empty entries. Local centroid
+  values and rotation equal the frozen parameters, with matching Chunk ranges and
+  vector counts for every nonempty cluster.
 - field_id, term_id, cluster_id, file_id, and locator row numbers fall within
   their valid ranges in the corresponding segment. Quantization parameters,
   contexts, and coverage relationships satisfy their respective constraints.
@@ -1246,6 +1516,15 @@ return an explicit resource error.
 
 Format and semantic acceptance must cover:
 
+- Source/Mount changes between build phases, at resume, and before publication
+  invalidate the old plan, including credentials and cache-policy changes and
+  deletion/recreation. No-op PUTs preserve validity. With matching revisions,
+  resume retains the original source snapshot and still verifies data identities.
+- A change after the final configuration check but before index-meta CAS may
+  produce late old meta; a query freshly resolved against new revisions must reject
+  it and scan its own pinned snapshot. An in-flight query pinned to old revisions
+  may finish. Test that catalog-cache staleness cannot hide changes, and that catalog
+  failures neither validate a build nor produce successful partial query results.
 - Fixed structure lengths and offsets, older and newer versions, endianness,
   CRCs, truncation, overflow, overlapping ranges, unknown required and optional
   components, and mismatches in external lengths and identities.
@@ -1257,6 +1536,20 @@ Format and semantic acceptance must cover:
   dimensions not divisible by 8, locator physical row numbers and position
   deletes, rebuilding for the same snapshot, snapshot changes, partial coverage,
   and fallback scans after failures.
+- Shared training across scan tasks; one source file referenced by several
+  segments without duplicate rows; multiple clusters statically assigned to one
+  partition, including an oversized cluster that stays with its assigned peers.
+  Reject split clusters, duplicate/missing ordinals, incorrect empty declarations,
+  directory interval gaps, and inconsistent counts. S <= K, nondivisible K/S,
+  empty local clusters with zero fields, and whole empty partitions are covered.
+  nprobe counts global clusters. Zero-row generations have null training/routing
+  and may retain zero-row indexed files.
+- Dense bitmap fixed lengths, LSB ordering, zero tail bits, empty masks, absent
+  terms, and high-cardinality sizing; exact filtering and bounded Chunk formation
+  remain valid when scalar payloads dominate vector bytes.
+- Complete local ClusterEquality can exclude a whole cluster after routing;
+  a required-artifact failure after partial candidates triggers a full-snapshot
+  restart without duplicate supplemental results.
 - Initial conditional creation of index meta, update CAS conflicts, atomic
   switching of complete generations, and object retention while in-flight
   queries or cached meta still reference an old generation. Fallback scans
@@ -1274,9 +1567,12 @@ Format and semantic acceptance must cover:
 
 ### 10.4 Performance acceptance
 
-Performance benchmarks compare whole clusters with 64/128/256 KiB Chunks,
+Performance benchmarks compare whole clusters with 1/2/4 MiB Chunks,
 different Compute Tiles, sparse and dense filters, and different nprobe and
-candidate_limit values. Measure cold starts and prewarmed queries separately.
+candidate_limit values. Also vary segment size, clusters per segment, Chunks per
+cluster, skewed partitions containing oversized clusters, and static S choices
+under the same frozen training parameters. Measure
+cold starts and prewarmed queries separately.
 Record p50/p95/p99, candidate recall, rows actually scanned, S3 request counts
 and bytes, actual NVMe read and write volume, cache hit rates, padding ratios,
 copied bytes, and CPU time.

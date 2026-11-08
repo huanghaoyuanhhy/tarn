@@ -39,6 +39,12 @@ The MVP **does not** provide:
 - automatic tombstone garbage collection;
 - safe conditional writes on a backend that has not been verified (see §7).
 
+The planned index-build contract uses these current records and invalidates a
+build when either configuration revision changes; it does not add Source/Mount
+MVCC or retain old configurations. See §12.1 and the
+[index build design](index-build.md). This index-build integration is not yet
+implemented.
+
 ## 2. One object per entity
 
 ```text
@@ -364,9 +370,11 @@ entity-record schema.
 
 ## 12. The data plane is a different contract
 
-The catalog gives a reader a complete Mount/Source configuration. The table
-format's own commit metadata provides the snapshot reference. The catalog does
-not guarantee that the data files still exist. Queries must:
+The catalog gives a reader one complete current record per Mount or Source.
+Separate reads of the Mount, Source and table-format metadata do not form an
+atomic snapshot across those objects. The table format's own commit metadata
+provides the data snapshot reference; the catalog does not guarantee that its
+data files still exist. Queries must:
 
 - resolve the Mount, Source and table snapshot once, then pin them for the
   duration of the query;
@@ -378,8 +386,70 @@ not guarantee that the data files still exist. Queries must:
   file”;
 - enforce a deadline on the whole query.
 
-Catalog conditional writes do not substitute for that contract. They only make
-the configuration and snapshot reference atomic.
+Catalog conditional writes do not substitute for that contract. They atomically
+replace one entity record; they do not atomically bind a Mount, its Source and a
+table snapshot.
+
+### 12.1 Configuration revision invalidation for index builds
+
+This is a planned contract, not implemented catalog/index integration. The
+[index build design](index-build.md) defines its build states and publication
+protocol. The catalog continues to store only current records, with no
+Source/Mount MVCC or historical-spec lookup.
+
+The Map-Spill-Reduce build needs no resident coordinator, but it persists its
+plan, frozen file/attempt acceptance manifest, spill descriptors and completed
+outputs in object storage. These build records support recovery; they are not
+catalog history or a second publication authority. The stable `index-meta.json`
+remains the only publication point.
+
+A `BuildPlan` captures `mount_path`, `mount_revision`, `source_name` and
+`source_revision` from the resolved current records, in addition to its data
+snapshot and index inputs. At stage boundaries, on recovery and immediately
+before publication, the builder reads the authoritative current catalog records
+again, bypassing stale configuration caches. It verifies that both records are
+active, their revisions match the plan and the Mount still names the captured
+Source. These reads are independent checks, not a cross-object transaction.
+
+- A changed revision, deletion or recreation makes the build terminally
+  `invalidated`. Stop scheduling work, cancel outstanding work where possible,
+  and disregard late results. A replacement build must capture a new plan;
+  refreshing the expected revisions inside the old build is not recovery.
+- Every actual configuration revision change counts, including credential
+  rotation and `cache_policy` changes. A same-spec PUT that is a no-op keeps its
+  revision and does not invalidate the build. A delete/recreate obtains new
+  revisions even if the final spec is identical.
+- A catalog read error does not prove a configuration change and is not
+  `invalidated`. Retry or fail according to the error policy; an unreadable
+  record never counts as a successful check and cannot authorize publication.
+- Recovery is permitted only while the captured revisions still match. This
+  does not guarantee that the pinned data snapshot or files remain available;
+  the build's independent snapshot, schema and file-identity checks still apply.
+
+The published `index-meta.json` binding records the same four fields. A query checks
+that binding against the Source/Mount revisions freshly resolved for that
+request. A mismatch makes the index ineligible; the query can use the scan path
+for its resolved data snapshot. Missing or unreadable Source/Mount records keep
+their normal error behavior. Consequently, even a credentials-only change also
+makes an already published index with the old binding ineligible for a newly
+resolved request. A query that already pinned the old configuration and index
+may finish under the existing in-flight-query contract.
+
+The pre-publication check and the conditional write of `index-meta.json` operate on
+different objects. A Source or Mount can change after that check but before the
+index write, so a late write with the old binding can still succeed if the
+index-meta token has not changed. Per-object CAS does **not** close this race.
+The guarantee is that detected changes invalidate the build and requests that
+resolve the new revisions reject its old binding; a late metadata write does
+not make the old index usable under the new configuration. It is not a guarantee
+of immediate worker cancellation or of zero stale metadata writes. Publication
+must retain its captured index-meta token; a conflict is not permission to
+rebase an old build and overwrite a newer publication.
+
+Future integration tests must cover revision changes (including credentials and
+cache policy), unchanged-spec no-ops, delete/recreate, read errors, recovery,
+the check/publication race and queries already using the old binding. The
+catalog tests below cover the underlying single-record guarantees only.
 
 ## 13. Testing
 

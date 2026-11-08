@@ -24,7 +24,7 @@ fetch only the columns a query needs, compute distances vectorized, keep a
 bounded Top-K, and fetch payload columns only for the surviving k rows. This is
 deliberately the same role DuckDB gives a plain scan: the execution model, not
 an ANN index, is the correctness and performance baseline. The planned index
-plane (immutable segments, manifest, `current` pointer) plugs in later as an
+plane (immutable artifacts and a stable index-meta.json) plugs in later as an
 additional scan source behind the same seam (§14).
 
 The cost model makes the pipeline's priorities concrete. One million 768-dim
@@ -101,18 +101,29 @@ stands one contract that shapes both: the request-scoped view.
 
 A request resolves the mount exactly once, at entry: catalog mount record →
 Source record → format reader → snapshot. The result is a self-contained view
-that owns everything execution needs and nothing else:
+that owns everything execution needs and nothing else. Index integration adds
+the two revision fields below to the view; they are proposed design fields, not
+fields already present in the current implementation:
 
 ```rust
 /// Resolved once per request; immutable afterwards; lives and dies with it.
 pub struct ResolvedMount {
     pub spec: MountSpec,           // cloned at resolve time: vector column, metric, id column
+    pub mount_revision: String,   // proposed: revision of the resolved Mount record
+    pub source_revision: String,  // proposed: revision of the resolved Source record
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,  // this snapshot's alive data files + statistics
     pub store: ObjectStore,        // data-plane operator of the resolved Source
 }
 ```
+
+Resolution must freshly establish the current Mount and Source records; stale
+catalog cache entries cannot hide a revision change. The request mount path and
+`spec.source`, together with these revisions, identify the configuration that an
+index binding must match (§14). This is a request-local copy of resolved records,
+not Source/Mount MVCC or retained catalog history. Revisions describe configuration;
+they do not replace snapshot, schema, or physical file-identity validation.
 
 Its lifetime is the request's, and two properties follow.
 
@@ -144,7 +155,10 @@ execution can only fail on scan/store errors (§10).
 The view is metadata-sized (KBs even for thousands of files), so resolving
 per request without a cache is viable; the `CachePolicy` TTL cache (§15) is
 a latency optimization shared with Mount GET, and the contract is unchanged
-whether the snapshot was freshly read or served from a cache.
+whether the snapshot was freshly read or served from a cache. Snapshot metadata
+caching is distinct from configuration resolution: use the freshly resolved
+revisions to choose the appropriate cache entry and never reuse a snapshot view
+from another configuration revision.
 
 ### 4.2 Metadata reader (exists)
 
@@ -471,14 +485,85 @@ data. `took_ms` rides along.
 The index plane plugs into candidate generation and reuses filter semantics,
 exact distance kernels, Top-K and late projection. `FileScanner` continues to
 serve Parquet scans and source-row fetching. The mount references a stable index
-meta key. Each query pins a source snapshot and one complete index meta JSON,
-partitions its search scope by coverage, and merges refined ANN candidates with
-exact scans over uncovered data. After all immutable artifacts are written and
-validated, CAS replaces index-meta.json to publish the complete generation;
-rebuilds do not update the mount to switch generations. Old objects remain until
-in-flight readers and cached older meta records no longer need them. Brute force
-remains the fallback and correctness oracle. See the [TIDX design](tidx.md) for
-publication, file layout, and reading contracts.
+meta key. If establishing that reference requires a Mount update, it must finish
+before the build captures BuildPlan.mount_revision; build and publication do not
+later mutate the Mount to attach the index or switch generations. The reference's
+API representation is not yet fixed. Each generation shares frozen index training
+parameters and global cluster identities. Lightweight page sampling precedes one
+full Map scan on the normal, failure-free path; retry reads are counted separately.
+Map tasks encode rows into durable S3 spill objects. A frozen acceptance manifest
+selects one successful attempt per input range and accepts only complete files;
+a late file fallback withdraws all of that file's contributions. Reducers consume
+only the accepted spill objects, without reading source files again.
+
+Before Map begins, the build freezes K global clusters and S logical segment
+partitions, with `1 <= S <= K`. Cluster c belongs to partition `floor(c*S/K)`;
+each nonempty partition produces one immutable segment. This assignment is fixed
+even when a cluster or partition exceeds the soft byte target, and does not
+promise balanced sizes. Bounded sort runs, merging and Chunks keep working memory
+bounded while preserving each cluster's contiguous Chunks in its owning segment.
+A segment is a storage object, not a source-file boundary or an independently
+trained index.
+
+Each query pins the freshly resolved Source/Mount revisions, a source snapshot,
+and one complete index meta JSON. Before trusting any indexed or scan-only
+coverage, compare the meta binding's `source_name`, `source_revision`, `mount_path`,
+and `mount_revision` with the request view (§4.1). A mismatch disables ANN and
+scans the request's independently pinned snapshot. Missing Source/Mount records
+or failed catalog reads retain the existing resolution errors. Any actual
+configuration revision change, including credentials and cache policies, makes
+an old index ineligible for that new configuration; no-op PUTs preserve revisions,
+while deletion/recreation generates new ones. An in-flight query already pinned
+to the old configuration may finish. Unchanged revisions still require snapshot,
+schema, file identities, and the other index bindings to match.
+
+After binding validation, select global clusters using the shared parameters.
+For a nonempty indexed generation, index meta inlines `cluster_routing` with
+`version: 1`, `strategy: "RANGE_UNIFORM"`, `num_clusters: K`, `num_segments: S`
+and `empty_segment_ordinals`. Compute `segment_ordinal = floor(c*S/K)`;
+`segments[]` maps each nonempty ordinal to its segment UUID and object key.
+An explicitly empty partition has no segment object. In a nonempty segment,
+ClusterDirectory contains every cluster in its assigned range, including empty
+clusters with zero rows and zero Chunks. The local cluster ID is
+`c - ceil(segment_ordinal*K/S)`; its directory entry supplies the Chunk range.
+There is no separate global route artifact. `nprobe` counts global clusters,
+regardless of the segment count or Chunk count.
+
+Once the owning segment's scalar metadata is loaded, ClusterEquality can prune
+the entire cluster because that segment holds all its rows. Its codec remains
+independent of LocalScalarIndex, which uses a dense bitset per term over the
+Chunk's row domain; sizing accounts for every stored term and NULL/NaN mask.
+Whole-file coverage belongs to the generation:
+`indexed_files` and `scan_files` partition the snapshot's files, while one indexed
+file's rows may appear in several segments. ANN candidates are refined against
+the source vectors before being merged with exact results from `scan_files`.
+Refinement does not recover candidates omitted by ANN, so exact global Top-K
+continues to use the scan path.
+
+In the first version, an unusable required index artifact or missing index support
+for the complete scalar predicate abandons the request's ANN path: discard all ANN
+candidates and scan the pinned source snapshot. Scanning only a damaged segment's
+referenced files would overlap rows in healthy segments. Source read failures
+retain their existing error behavior; they must not become successful partial
+results. Invalid queries are still rejected by the existing query compiler.
+
+After all immutable artifacts are written and validated, CAS replaces
+index-meta.json to publish the complete generation; rebuilds do not update the
+mount to switch generations. Builds capture the same configuration binding and
+check the current revisions at phase boundaries, resume, and before publication;
+an observed change ends the build as `invalidated`. A resume with matching revisions
+retains its original pinned source snapshot instead of following the latest one.
+Source/Mount checks and index-meta CAS are separate operations: a change between
+them may still let old meta be written late. CAS makes the complete artifact set
+visible, while the query's binding check prevents using it under new configuration.
+This does not require Source/Mount history or guarantee immediate worker shutdown.
+Old objects remain until in-flight readers and cached older meta records no longer
+need them. Brute force remains the fallback
+and correctness oracle. See the [TIDX design](tidx.md) for publication, file layout,
+and reading contracts, and the [Index build design](index-build.md) for sampled
+training, static routing, durable spill, resource limits, and recovery. Training,
+the builder and TIDX persistence remain planned; `tarn-index` currently provides
+RaBitQ quantization primitives only.
 
 ## 15. Open questions
 

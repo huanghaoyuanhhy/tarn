@@ -89,7 +89,7 @@ Tarn 启动时读取一份 TOML 配置文件，路径按以下顺序解析：
 bind = "127.0.0.1:8080"
 ```
 
-`storage` 段定义 Tarn 自身的对象存储，由两个平面共用：catalog 的控制面记录放在 `_tarn/v1/catalog/` 前缀下，index 平面（segment、manifest、`current` 指针）以自己的 key 前缀写入同一份存储。字段结构与 Source API（`PUT /v1/sources/{source_name}`）的请求体一致，之后可将同一份存储原样注册为 Source。支持三种 provider：
+`storage` 段定义 Tarn 自身的对象存储，由两个平面共用：catalog 的控制面记录放在 `_tarn/v1/catalog/` 前缀下，规划中的 index 平面以自己的 key 前缀保存不可变产物与稳定的 `index-meta.json`。字段结构与 Source API（`PUT /v1/sources/{source_name}`）的请求体一致，之后可将同一份存储原样注册为 Source。支持三种 provider：
 
 ```toml
 # S3 及 S3 兼容存储（MinIO、OSS、R2 等）
@@ -267,3 +267,10 @@ crate 边界、模块职责与实施顺序请参阅：
 
 - [中文 Catalog 设计](design/catalog.zh-CN.md)
 - [English Catalog Design](design/catalog.md)
+
+采样训练、正常路径单次扫描与持久 spill、静态簇路由、TIDX 存储及原子发布请参阅：
+
+- [中文索引构建设计](design/index-build.zh-CN.md)
+- [English Index Build Design](design/index-build.md)
+- [中文 TIDX 格式设计](design/tidx.zh-CN.md)
+- [English TIDX Format Design](design/tidx.md)

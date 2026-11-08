@@ -5,6 +5,10 @@ inner product. This crate provides the quantization primitive; it does not
 build an IVF index or implement the proposed
 [`.tidx` storage format](../../design/tidx.md)
 ([简体中文](../../design/tidx.zh-CN.md)).
+Sampled training, a single normal-path scan with durable spill, static cluster
+routing, bounded segment construction, and publication are specified in the
+[Index build design](../../design/index-build.md)
+([简体中文](../../design/index-build.zh-CN.md)); they are not implemented by this crate.
 
 ```rust
 use tarn_index::rabitq::{Metric, RaBitQ};
