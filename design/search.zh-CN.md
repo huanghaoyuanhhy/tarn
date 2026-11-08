@@ -379,10 +379,12 @@ metric，不属于引擎。
 ## 14. 索引平面接入
 
 索引平面通过候选生成接口接入，复用过滤语义、精确距离、Top-K 和延迟投影。
-`FileScanner` 继续负责 Parquet 扫描和回表。查询固定源快照与 mount 引用的索引
-manifest，根据 coverage 划分索引搜索与补扫范围；ANN 候选精排后与扫描结果合并。
-不可变产物经验证后，通过 mount 记录 CAS 发布。暴力扫描保留为回退路径与正确性
-oracle。字段提示、发布协议及分阶段交付见[索引实现计划](index.zh-CN.md)。
+`FileScanner` 继续负责 Parquet 扫描和回表。Mount 引用稳定的索引 meta key；查询
+固定源快照和一份完整的 index meta JSON，根据 coverage 划分索引搜索与补扫范围，
+ANN 候选精排后与扫描结果合并。全部不可变产物写完并验证后，通过 CAS 替换
+index-meta.json 发布完整的一代索引；重建不改写 mount 来切代。旧代对象保留到
+在途读者与缓存的旧 meta 不再需要它们。暴力扫描保留为回退路径与正确性 oracle。
+发布、文件布局及读取契约见 [TIDX 设计](tidx.zh-CN.md)。
 
 ## 15. 存疑项
 

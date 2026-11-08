@@ -2,7 +2,9 @@
 
 One-bit `RaBitQ` encoding and distance estimation for squared L2 and
 inner product. This crate provides the quantization primitive; it does not
-build an IVF index or implement the proposed `.vecidx` storage format.
+build an IVF index or implement the proposed
+[`.tidx` storage format](../../design/tidx.md)
+([简体中文](../../design/tidx.zh-CN.md)).
 
 ```rust
 use tarn_index::rabitq::{Metric, RaBitQ};

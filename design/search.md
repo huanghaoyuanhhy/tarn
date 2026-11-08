@@ -470,12 +470,15 @@ data. `took_ms` rides along.
 
 The index plane plugs into candidate generation and reuses filter semantics,
 exact distance kernels, Top-K and late projection. `FileScanner` continues to
-serve Parquet scans and source-row fetching. Each query pins a source snapshot
-and the mount's index manifest, partitions its search scope by coverage, and
-merges refined ANN candidates with exact scans over uncovered data. Validated
-immutable artifacts are published through mount-record CAS. Brute force remains
-the fallback and correctness oracle. See the [index implementation plan](index.md)
-for field hints, publication and delivery phases.
+serve Parquet scans and source-row fetching. The mount references a stable index
+meta key. Each query pins a source snapshot and one complete index meta JSON,
+partitions its search scope by coverage, and merges refined ANN candidates with
+exact scans over uncovered data. After all immutable artifacts are written and
+validated, CAS replaces index-meta.json to publish the complete generation;
+rebuilds do not update the mount to switch generations. Old objects remain until
+in-flight readers and cached older meta records no longer need them. Brute force
+remains the fallback and correctness oracle. See the [TIDX design](tidx.md) for
+publication, file layout, and reading contracts.
 
 ## 15. Open questions
 
