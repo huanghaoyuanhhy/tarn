@@ -2,6 +2,7 @@
 //! over object storage and serves the HTTP API.
 
 mod config;
+mod index_build;
 mod service;
 mod transport;
 

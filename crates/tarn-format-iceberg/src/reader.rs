@@ -20,6 +20,10 @@ pub struct TableSnapshot {
     /// The snapshot's position-delete files; the scan plane reads them and
     /// subtracts their rows from the affected data files.
     pub position_deletes: Vec<DeleteFileInfo>,
+    /// The storage key of the exact metadata document this state was read
+    /// from. Table metadata documents are immutable, so this plus the
+    /// snapshot id pins what a build plan (index build design §4) fixes.
+    pub metadata_location: String,
 }
 
 impl TableSnapshot {
@@ -77,6 +81,7 @@ impl IcebergReader {
                 schema,
                 data_files: Vec::new(),
                 position_deletes: Vec::new(),
+                metadata_location: metadata_key.as_str().to_owned(),
             });
         };
 
@@ -88,6 +93,7 @@ impl IcebergReader {
             schema,
             data_files,
             position_deletes,
+            metadata_location: metadata_key.as_str().to_owned(),
         })
     }
 

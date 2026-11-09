@@ -9,10 +9,13 @@ These are design contracts. Phase 1 of §15 is implemented in
 `tarn-index`: capacity planning (`N_plan`/`N_indexed`, `K`/`S`),
 `RANGE_UNIFORM` routing, immutable identities, the frozen training-artifact
 and spill encodings, and the minimal pure-vector TIDX writer/reader with
-fixed-format fixtures and the phase-1 feasibility experiment. The sampled
-trainer, Map/Reduce orchestration, acceptance manifests, CAS publication,
-and the query path remain future phases; the phase-1 table below marks what
-landed.
+fixed-format fixtures and the phase-1 feasibility experiment. Phase 2 has
+landed its first slice — the durable build plan and the §4.1 revision gate
+(the server binary's `index_build` module: one-shot resolution with both
+catalog revisions, plan capture and immutable persistence, load validation,
+and recovery) — while the sampled trainer, Map/Reduce orchestration,
+acceptance manifests, CAS publication, and the query path remain future
+phases; the phase table below marks what landed.
 
 ## 1. Scope and decisions
 
@@ -161,9 +164,12 @@ logical read contract, not a lease preventing the lake from expiring source
 objects. Missing pinned data fails construction. Unsupported equality deletes or
 deletion vectors retain the reader's explicit error behavior.
 
-The existing request resolver supplies the once-only resolution pattern, but its
-`ResolvedMount` does not yet retain the two catalog revisions or all physical
-identities needed by a durable plan.
+The build resolution (`MountService::resolve_build`) supplies the once-only
+resolution pattern and retains both catalog revisions plus the
+metadata/snapshot, schema, and file identities a durable plan pins. The first
+slice of plan persistence and the §4.1 gate lives in the server binary's
+`index_build` module; Map task assignment, sampling, and the training
+parameter freeze land with their own stages.
 
 ### 4.1. Revision validation and invalidation
 

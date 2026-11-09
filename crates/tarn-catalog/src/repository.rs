@@ -620,6 +620,8 @@ pub struct Catalog {
 }
 
 struct CatalogRepositories {
+    /// The one shared Tarn-owned store every repository publishes through.
+    store: ObjectStore,
     sources: SourceRepository,
     mounts: MountRepository,
 }
@@ -631,6 +633,7 @@ impl Catalog {
     pub fn new(store: ObjectStore, vault: Vault) -> Self {
         Self {
             inner: std::sync::Arc::new(CatalogRepositories {
+                store: store.clone(),
                 sources: SourceRepository::new(store.clone(), vault),
                 mounts: MountRepository::new(store),
             }),
@@ -645,6 +648,15 @@ impl Catalog {
     #[must_use]
     pub fn mounts(&self) -> &MountRepository {
         &self.inner.mounts
+    }
+
+    /// The shared Tarn-owned object store this catalog lives in. The index
+    /// plane keeps its build plans and index meta beside the catalog under
+    /// `_tarn/v1/` (design/arch.md); they share this store so conditional
+    /// writes serialize through the same backend.
+    #[must_use]
+    pub fn store(&self) -> &ObjectStore {
+        &self.inner.store
     }
 
     /// Ensure the catalog descriptor exists and is a supported schema version.

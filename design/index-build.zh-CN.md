@@ -6,9 +6,11 @@
 与读取校验，[Search](search.zh-CN.md) 定义现有扫描路径及其索引接入。这些是设计
 契约。§15 的第一期已在 `tarn-index` 实现：容量规划（`N_plan`/`N_indexed`、
 `K`/`S`）、`RANGE_UNIFORM` 路由、不可变身份、冻结的训练产物与 spill 编码、
-最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。抽样训练器、
-Map/Reduce 编排、接受清单、CAS 发布与查询路径属于后续阶段；下表分期标注了
-已落地内容。
+最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。第二期已落地
+其首个切片——持久构建计划与 §4.1 revision 校验（server 二进制的
+`index_build` 模块：一次解析并保留两个 catalog revision、计划捕获与不可变
+持久化、加载校验与恢复）。抽样训练器、Map/Reduce 编排、接受清单、CAS 发布
+与查询路径仍属后续阶段；下表分期标注了已落地内容。
 
 ## 1 范围与决策
 
@@ -135,8 +137,10 @@ tidx_staging/<index_generation>/
 湖端过期清理文件的租约；固定输入缺失会导致构建失败。不支持的 equality deletes
 或 deletion vectors 保持读取器原有的显式错误行为。
 
-现有请求解析器提供了一次解析的模式，但 `ResolvedMount` 尚未保留两个 catalog
-revision，以及持久构建计划所需的全部物理身份信息。
+构建解析（`MountService::resolve_build`）已提供一次解析的模式，并保留两个
+catalog revision 以及持久计划钉住的元数据/快照、schema 和文件身份。计划
+持久化与 §4.1 校验关口的首个切片位于 server 二进制的 `index_build` 模块；
+Map task 分配、抽样与训练参数冻结随各自阶段落地。
 
 ### 4.1 revision 校验与失效
 

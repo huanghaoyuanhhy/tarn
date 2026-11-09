@@ -265,6 +265,51 @@ impl MountService {
             store,
         })
     }
+    /// Resolve a mount for index build planning (index build design §4): the
+    /// same one-shot chain as search — mount record → Source record → format
+    /// reader → snapshot — without a query. Formats without a reader cannot
+    /// be indexed and are refused before the Source is touched; an `auto`
+    /// mount whose subpath holds no Iceberg metadata fails resolution
+    /// instead of degrading, because there is nothing to plan against.
+    /// Observed failures fail the call: a plan cannot be captured from a
+    /// partially resolved mount, and equality deletes stay an explicit
+    /// refusal (design §5) rather than a silently empty input.
+    ///
+    /// # Errors
+    /// Request-level failures (`NotFound`, catalog faults) and every observed
+    /// failure: a missing table, a missing Source, an invalid vector column,
+    /// corrupt metadata or an unreachable store.
+    // Consumed by the stage-0 build-planning seam (`index_build`); the build
+    // driver that drives it arrives with the next milestone.
+    #[allow(dead_code)]
+    pub async fn resolve_build(&self, path: &MountPath) -> Result<ResolvedBuild, MountError> {
+        let entity = self
+            .catalog
+            .mounts()
+            .get(path)
+            .await
+            .map_err(|err| match err {
+                RepoError::NotFound => MountError::NotFound,
+                other => MountError::Repo(other),
+            })?;
+        if matches!(
+            entity.spec.format,
+            TableFormat::Parquet | TableFormat::MilvusBackup
+        ) {
+            return Err(MountError::Unsupported(format!(
+                "format {:?} has no index build reader yet",
+                entity.spec.format
+            )));
+        }
+        let source = self.resolve_source(&entity).await?;
+        let store = self.data_plane.store(&source.spec)?;
+        let snapshot = self.observe(&entity, &source, store).await?;
+        Ok(ResolvedBuild {
+            mount: entity,
+            source,
+            snapshot,
+        })
+    }
 }
 
 fn map_reader_error(err: ReaderError) -> MountError {
@@ -309,6 +354,20 @@ impl ResolvedMount {
             position_deletes: self.position_deletes.clone(),
         }
     }
+}
+
+/// The one-shot resolution an index build plan is captured from (index
+/// build design §4): both catalog records with their revisions, plus the
+/// table's current snapshot and the metadata document it was read from.
+/// The plan pins these; recovery later compares revisions against fresh
+/// reads of the same records.
+// Consumed by the stage-0 build-planning seam (`index_build`); the build
+// driver that drives it arrives with the next milestone.
+#[allow(dead_code)]
+pub struct ResolvedBuild {
+    pub mount: MountEntity,
+    pub source: SourceEntity,
+    pub snapshot: TableSnapshot,
 }
 
 /// Search failure categories: mount resolution (mapped per search design §10)
