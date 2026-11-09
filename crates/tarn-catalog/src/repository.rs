@@ -380,8 +380,11 @@ where
     }
 }
 
+/// Mint the next record revision. The value is opaque — compared for equality
+/// and never parsed — but it uses the canonical hyphenated UUID form so catalog
+/// records, build plans and index identities share one textual spelling.
 fn new_revision() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
+    uuid::Uuid::new_v4().to_string()
 }
 
 fn encode_json<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, RepoError> {

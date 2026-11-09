@@ -360,6 +360,19 @@ async fn revision_defeats_aba_after_delete_and_recreate() {
     }
 }
 
+#[test]
+fn revisions_use_the_canonical_uuid_form() {
+    // One spelling across catalog records, build plans and index identities:
+    // 36 characters, hyphenated. The value stays opaque, but the format is
+    // pinned so the dialect cannot drift back to the 32-character form.
+    let revision = new_revision();
+    assert_eq!(revision.len(), 36);
+    assert_eq!(
+        uuid::Uuid::parse_str(&revision).unwrap().to_string(),
+        revision
+    );
+}
+
 #[tokio::test]
 async fn fs_upserts_stay_consistent_under_churn() {
     let (_dir, catalog) = fs_catalog();

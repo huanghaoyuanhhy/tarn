@@ -59,7 +59,7 @@ active 记录：
 {
   "schema_version": 1,
   "entity": "source",
-  "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "revision": "8f14e45f-ceea-167a-5a36-dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900,
   "deleted_at": null,
@@ -81,7 +81,7 @@ tombstone：
 {
   "schema_version": 1,
   "entity": "source",
-  "revision": "b6d767d2f8ed5d21a44b0e5886680cb9",
+  "revision": "b6d767d2-f8ed-5d21-a44b-0e5886680cb9",
   "created_at": 1793404800,
   "updated_at": 1793405200,
   "deleted_at": 1793405200,
