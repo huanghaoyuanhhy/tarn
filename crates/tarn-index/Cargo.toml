@@ -8,7 +8,7 @@ license.workspace = true
 
 [dependencies]
 thiserror = "2"
-crc = "3"
+crc-fast = "1.9"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

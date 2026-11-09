@@ -3691,7 +3691,7 @@ dependencies = [
 name = "tarn-index"
 version = "0.1.0"
 dependencies = [
- "crc",
+ "crc-fast",
  "parquet",
  "tarn-core",
  "tarn-format-parquet",

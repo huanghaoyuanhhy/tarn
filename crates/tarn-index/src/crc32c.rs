@@ -1,20 +1,20 @@
 //! CRC-32C (Castagnoli) over little-endian byte streams.
 //!
-//! Thin wrapper over the `crc` crate's `CRC_32_ISCSI` algorithm, which is
-//! already in the dependency tree. The index formats use CRC32C for
-//! corruption detection only: it is not a content identity and not an
-//! authenticity check (TIDX design §1.3). The wrapper exists so call sites
-//! stay stable if the implementation later swaps to a hardware-accelerated
-//! backend.
+//! Thin wrapper over the `crc-fast` crate's `Crc32Iscsi` algorithm, which is
+//! already in the dependency tree (S3 Flexible Checksums via opendal). Its
+//! SIMD folding keeps chunk verification cheap; the plain `crc` reference
+//! implementation runs at ~1/30th the throughput. The index formats use
+//! CRC32C for corruption detection only: it is not a content identity and
+//! not an authenticity check (TIDX design §1.3). The wrapper exists so call
+//! sites stay stable if the backend swaps again, and so the crate's `u64`
+//! checksum width is narrowed at this boundary rather than at each caller.
 
-use crc::{CRC_32_ISCSI, Crc};
-
-static ALGORITHM: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+use crc_fast::{CrcAlgorithm, Digest};
 
 /// Running CRC-32C state between [`finish`](Crc32c::finish) calls, so
 /// writers can checksum a stream without holding it in memory.
 pub struct Crc32c {
-    state: crc::Digest<'static, u32>,
+    state: Digest,
 }
 
 impl std::fmt::Debug for Crc32c {
@@ -28,7 +28,7 @@ impl Crc32c {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            state: ALGORITHM.digest(),
+            state: Digest::new(CrcAlgorithm::Crc32Iscsi),
         }
     }
 
@@ -40,7 +40,7 @@ impl Crc32c {
     /// The checksum over everything fed so far.
     #[must_use]
     pub fn finish(self) -> u32 {
-        self.state.finalize()
+        narrow(self.state.finalize())
     }
 }
 
@@ -64,7 +64,13 @@ impl std::io::Write for Crc32c {
 /// One-shot CRC-32C of a byte slice.
 #[must_use]
 pub fn crc32c(bytes: &[u8]) -> u32 {
-    ALGORITHM.checksum(bytes)
+    crc_fast::crc32_iscsi(bytes)
+}
+
+/// `crc-fast` reports checksums as `u64` because one entry point serves its
+/// 16-, 32- and 64-bit algorithms; CRC-32C results are 32-bit by definition.
+fn narrow(checksum: u64) -> u32 {
+    u32::try_from(checksum).expect("CRC-32C results fit in u32")
 }
 
 #[cfg(test)]
