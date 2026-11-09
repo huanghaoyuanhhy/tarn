@@ -1115,7 +1115,11 @@ fn validate_occupancy(
         spans.push((section.offset, section.offset + section.stored_len));
     }
     for chunk in chunks {
-        spans.push((chunk.offset, chunk.offset + chunk.stored_len));
+        let end = chunk
+            .offset
+            .checked_add(chunk.stored_len)
+            .ok_or(TidxError::Overflow("chunk end"))?;
+        spans.push((chunk.offset, end));
     }
     spans.sort_unstable();
     for (index, span) in spans.iter().enumerate() {

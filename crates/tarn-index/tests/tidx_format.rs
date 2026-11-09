@@ -640,6 +640,30 @@ fn structural_tampering_is_caught_after_resigning() {
 }
 
 #[test]
+fn chunk_occupancy_rejects_overflow_and_out_of_bounds_offsets() {
+    let bytes = committed_fixture();
+    let chunk_entry = 16_936 + 8;
+    // The first chunk occupies 4096 bytes. Keep its offset aligned so
+    // validation reaches the occupied-span calculation after CRC checks.
+    for offset in [u64::MAX - 4095, u64::MAX - 8191, 20_480] {
+        let mut tampered = bytes.clone();
+        tampered[chunk_entry + 24..chunk_entry + 32].copy_from_slice(&offset.to_le_bytes());
+        resign_tidx(&mut tampered);
+        let error = TidxReader::open(
+            &tampered,
+            &fixture_identity(tampered.len() as u64),
+            ReadLimits::default(),
+        )
+        .unwrap_err();
+        if offset == u64::MAX - 4095 {
+            assert_eq!(error, TidxError::Overflow("chunk end"));
+        } else {
+            assert!(matches!(error, TidxError::Corrupt(_)));
+        }
+    }
+}
+
+#[test]
 fn resource_limits_reject_valid_but_oversized_objects() {
     let bytes = committed_fixture();
     let limits = ReadLimits {
