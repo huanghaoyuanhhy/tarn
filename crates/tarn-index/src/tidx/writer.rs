@@ -20,7 +20,7 @@ use crate::routing::ClusterRouting;
 
 use super::records::{
     ChunkDirEntry, ChunkRowSpec, ClusterDirEntry, FileManifest, ManifestFile, VectorConfig,
-    build_chunk_payload, encode_f32_section, validate_identity, validate_row,
+    build_chunk_payload, chunk_payload_len, encode_f32_section, validate_identity, validate_row,
 };
 use super::{
     CHUNK_ALIGN, FOOTER_HEADER_LEN, FORMAT_MAJOR, FORMAT_MINOR, MAGIC, SECTION_ALIGN,
@@ -102,6 +102,10 @@ pub struct SegmentWriter<W: std::io::Write> {
     cluster_row_start: u64,
     total_vectors: u64,
     next_chunk_id: u32,
+    /// Set once a sink write has failed mid-chunk: the sink may then hold a
+    /// partially written payload at an unknown position, so no further
+    /// progress can produce a readable object.
+    poisoned: bool,
 }
 
 impl<W: std::io::Write> SegmentWriter<W> {
@@ -196,6 +200,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
             cluster_row_start: 0,
             total_vectors: 0,
             next_chunk_id: 0,
+            poisoned: false,
         })
     }
 
@@ -205,11 +210,28 @@ impl<W: std::io::Write> SegmentWriter<W> {
     /// from the running row count of its cluster. An empty `rows` vector
     /// declares the cluster empty and must be its only chunk.
     ///
+    /// Recoverable failures — out-of-order clusters, row invariant
+    /// violations, a payload over the writer limit, arithmetic overflow —
+    /// are all checked before any logical state changes or any byte is
+    /// written, so the writer is exactly as it was before the call and a
+    /// retry with corrected input reuses the same chunk id and cluster
+    /// state. Sink I/O failures are unrecoverable: a partial payload may
+    /// already sit in the sink, so the writer is poisoned and every later
+    /// call on it fails rather than continuing onto a corrupt object.
+    ///
     /// # Errors
     /// Out-of-order clusters, row invariant violations, payload size over
-    /// the writer limit, arithmetic overflow, sink I/O errors.
+    /// the writer limit, arithmetic overflow, sink I/O errors (poisoning).
     pub fn write_chunk(&mut self, chunk: &EncodedChunk) -> Result<(), TidxError> {
-        match self.current_cluster {
+        if self.poisoned {
+            return Err(TidxError::Io(
+                "a previous sink write failed; the segment object is unfinished \
+                 and this writer cannot continue"
+                    .to_owned(),
+            ));
+        }
+        // Ordering validation reads the state without mutating it.
+        let advancing = match self.current_cluster {
             None => {
                 if chunk.cluster != 0 {
                     return Err(TidxError::Corrupt(format!(
@@ -217,8 +239,9 @@ impl<W: std::io::Write> SegmentWriter<W> {
                         chunk.cluster
                     )));
                 }
+                true
             }
-            Some(current) if chunk.cluster == current => {}
+            Some(current) if chunk.cluster == current => false,
             Some(current) => {
                 if chunk.cluster != current + 1 {
                     return Err(TidxError::Corrupt(format!(
@@ -226,60 +249,81 @@ impl<W: std::io::Write> SegmentWriter<W> {
                         current, chunk.cluster
                     )));
                 }
+                true
+            }
+        };
+        let row_start = if advancing { 0 } else { self.cluster_row_start };
+        // An empty declaration commits only the ordering state.
+        if chunk.rows.is_empty() {
+            self.current_cluster = Some(chunk.cluster);
+            if advancing {
                 self.cluster_row_start = 0;
             }
-        }
-        self.current_cluster = Some(chunk.cluster);
-        if chunk.rows.is_empty() {
             return Ok(());
         }
         for row in &chunk.rows {
             validate_row(row, self.spec.dimension, self.spec.metric, &self.spec.files)?;
         }
-        let (mut payload, row_count) = build_chunk_payload(
-            chunk.cluster,
-            self.cluster_row_start,
-            &chunk.rows,
-            self.spec.dimension,
-        )?;
-        let chunk_id = self.next_chunk_id;
-        self.next_chunk_id = chunk_id
-            .checked_add(1)
-            .ok_or(TidxError::Overflow("chunk ids exhausted the u32 range"))?;
-        payload[0..4].copy_from_slice(&chunk_id.to_le_bytes());
-        let payload_len = payload.len() as u64;
+        // Compute the payload layout and check every limit and overflow
+        // before allocating the payload: a failure here must not consume a
+        // chunk id or disturb the cluster bookkeeping.
+        let row_count = u32::try_from(chunk.rows.len())
+            .map_err(|_| TidxError::Overflow("row_count exceeds u32"))?;
+        let payload_len = chunk_payload_len(row_count, self.spec.dimension)?;
         if payload_len > self.limits.max_chunk_payload_bytes {
             return Err(TidxError::Limit(format!(
                 "chunk payload of {payload_len} bytes exceeds the writer limit {}",
                 self.limits.max_chunk_payload_bytes
             )));
         }
+        let chunk_id = self.next_chunk_id;
+        let next_chunk_id = chunk_id
+            .checked_add(1)
+            .ok_or(TidxError::Overflow("chunk ids exhausted the u32 range"))?;
+        let stored_len =
+            align_up(payload_len, CHUNK_ALIGN).ok_or(TidxError::Overflow("stored_len"))?;
+        let total_vectors = self
+            .total_vectors
+            .checked_add(u64::from(row_count))
+            .ok_or(TidxError::Overflow("total vectors"))?;
+        let row_end = row_start
+            .checked_add(u64::from(row_count))
+            .ok_or(TidxError::Overflow("cluster rows"))?;
+
+        let (mut payload, _) =
+            build_chunk_payload(chunk.cluster, row_start, &chunk.rows, self.spec.dimension)?;
+        payload[0..4].copy_from_slice(&chunk_id.to_le_bytes());
         debug_assert_eq!(self.position % CHUNK_ALIGN, 0, "chunks are 4 KiB aligned");
         let mut crc = Crc32c::new();
         crc.update(&payload);
-        let stored_len =
-            align_up(payload_len, CHUNK_ALIGN).ok_or(TidxError::Overflow("stored_len"))?;
-        self.sink
+        // The first sink byte opens the unrecoverable window: from here a
+        // failure poisons the writer instead of leaving a half-written
+        // payload behind a directory entry.
+        let written = self
+            .sink
             .write_all(&payload)
-            .map_err(|err| TidxError::Io(err.to_string()))?;
-        write_padding(&mut self.sink, stored_len - payload_len)?;
+            .map_err(|err| TidxError::Io(err.to_string()))
+            .and_then(|()| write_padding(&mut self.sink, stored_len - payload_len));
+        if let Err(err) = written {
+            self.poisoned = true;
+            return Err(err);
+        }
         let offset = self.position;
         self.position += stored_len;
+        self.current_cluster = Some(chunk.cluster);
+        self.cluster_row_start = row_end;
+        self.next_chunk_id = next_chunk_id;
+        self.total_vectors = total_vectors;
         self.chunks.push(ChunkDirEntry {
             chunk_id,
             cluster_id: chunk.cluster,
-            cluster_row_start: self.cluster_row_start,
+            cluster_row_start: row_start,
             row_count,
             offset,
             payload_len,
             stored_len,
             payload_crc32c: crc.finish(),
         });
-        self.cluster_row_start += u64::from(row_count);
-        self.total_vectors = self
-            .total_vectors
-            .checked_add(u64::from(row_count))
-            .ok_or(TidxError::Overflow("total vectors"))?;
         Ok(())
     }
 
@@ -289,8 +333,16 @@ impl<W: std::io::Write> SegmentWriter<W> {
     ///
     /// # Errors
     /// Missing clusters, an empty partition (an empty partition publishes
-    /// no TIDX at all), arithmetic overflow, sink I/O errors.
+    /// no TIDX at all), a poisoned writer (an earlier sink write failed),
+    /// arithmetic overflow, sink I/O errors.
     pub fn finish(mut self) -> Result<u64, TidxError> {
+        if self.poisoned {
+            return Err(TidxError::Io(
+                "a previous sink write failed; the segment object is unfinished \
+                 and cannot be completed"
+                    .to_owned(),
+            ));
+        }
         if self.current_cluster != Some(self.interval_len - 1) {
             return Err(TidxError::Corrupt(format!(
                 "clusters not fully written: {:?}/{}",

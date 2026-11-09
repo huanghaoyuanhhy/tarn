@@ -301,21 +301,29 @@ impl<'a> TidxReader<'a> {
     }
 
     /// The publish-gate pass: re-verify every section payload and every
-    /// chunk (structure was already validated at open).
+    /// chunk (structure was already validated at open). The centroid and
+    /// rotation sections additionally run their full semantic contract —
+    /// shape, finiteness and, when declared, the identity transform —
+    /// through the same decoders the accessors use: a checksum only proves
+    /// the bytes match what was written, and a segment whose centroids
+    /// went NaN or whose identity rotation was altered before publication
+    /// must fail the gate here, not at first query (TIDX design §10.2).
     ///
     /// # Errors
-    /// The first checksum or structural failure encountered.
+    /// The first checksum, structural or semantic failure encountered.
     pub fn verify(&self) -> Result<(), TidxError> {
         for kind in [
             SectionKind::VectorConfig,
             SectionKind::FileManifest,
-            SectionKind::Centroids,
-            SectionKind::Transform,
             SectionKind::ClusterDirectory,
             SectionKind::ChunkDirectory,
         ] {
             self.section_payload(kind)?;
         }
+        // The hot sections' semantic checks live in their decoders, which
+        // re-locate, re-checksum and validate the payload end to end.
+        self.centroids()?;
+        self.transform()?;
         for entry in &self.chunks {
             self.read_chunk(entry.chunk_id)?;
         }

@@ -772,17 +772,6 @@ pub struct ChunkData {
     pub locators: Vec<(u32, u32)>,
 }
 
-/// Build one chunk payload: the full 64-byte header (chunk id left as a
-/// zero placeholder the writer patches), the sub-section directory and
-/// the four vector sub-sections, each hot array 64 B aligned relative to
-/// the chunk start. Internal padding belongs to the payload and
-/// participates in its CRC.
-///
-/// Returns the payload and its row count.
-///
-/// # Errors
-/// Overflow in the layout arithmetic, a `row_count` beyond `u32`, or an
-/// empty row set.
 /// The computed sub-section layout of one chunk payload, all values in
 /// `u64` checked arithmetic bounded by `payload_len`.
 struct ChunkPlan {
@@ -828,6 +817,23 @@ fn compute_chunk_layout(row_count: u32, dimension: u32) -> Result<ChunkPlan, Tid
         locators_offset,
         payload_len,
     })
+}
+
+/// Compute one chunk's payload length from its row count and dimension
+/// without allocating the payload: writers check resource limits against
+/// this value before building the bytes, so an over-limit row set is a
+/// recoverable rejection that consumes nothing.
+///
+/// # Errors
+/// Overflow in the layout arithmetic, or a zero `row_count` (chunks
+/// always hold at least one row).
+pub fn chunk_payload_len(row_count: u32, dimension: u32) -> Result<u64, TidxError> {
+    if row_count == 0 {
+        return Err(TidxError::Corrupt(
+            "chunks always hold at least one row".to_owned(),
+        ));
+    }
+    Ok(compute_chunk_layout(row_count, dimension)?.payload_len)
 }
 
 /// Build one chunk payload: the full 64-byte header (chunk id left as a

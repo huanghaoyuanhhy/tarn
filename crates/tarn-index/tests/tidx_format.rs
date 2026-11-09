@@ -951,3 +951,275 @@ fn committed_fixture_matches_cluster_directory_values() {
     assert_eq!(&bytes[entry(3)..entry(3) + 4], &7u32.to_le_bytes());
     assert_eq!(&bytes[entry(3) + 4..entry(3) + 24], &[0; 20]);
 }
+
+/// The smallest possible segment: D=1, K=S=1, one file. With D=1 the chunk
+/// payload is header(192) + the four 64 B-aligned sub-sections, so one row
+/// occupies exactly 392 bytes and two rows 400 — the boundary the limit
+/// regression uses.
+fn unit_spec() -> SegmentSpec {
+    SegmentSpec {
+        index_generation: IndexGeneration::from_bytes(fixed_uuid(0xA0)),
+        segment_id: SegmentId::from_bytes(fixed_uuid(0xB1)),
+        training_id: TrainingId::from_bytes(fixed_uuid(0xC2)),
+        vector_field_id: 4,
+        dimension: 1,
+        metric: Metric::SquaredL2,
+        normalization: Normalization::None,
+        zero_vector_policy: ZeroVectorPolicy::RawScanFallback,
+        transform_kind: TransformKind::Identity,
+        routing: ClusterRouting::new(1, 1).expect("1 <= S <= K"),
+        segment_ordinal: 0,
+        files: vec![ManifestFile {
+            uri: "data/unit.parquet".to_owned(),
+            object_identity: "test-identity-unit".to_owned(),
+            byte_len: 1_000,
+            physical_row_count: 1_000,
+            sequence_number: 1,
+        }],
+        rotation: vec![1.0],
+        centroids: vec![0.0],
+    }
+}
+
+/// A sink that accepts a fixed byte budget and then fails with a partial
+/// write, so the bytes already in the sink no longer form a valid prefix
+/// of anything.
+struct FailingSink {
+    buf: Vec<u8>,
+    budget: u64,
+}
+
+impl std::io::Write for FailingSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let room = usize::try_from(self.budget.saturating_sub(self.buf.len() as u64)).unwrap_or(0);
+        if bytes.len() <= room {
+            self.buf.extend_from_slice(bytes);
+            Ok(bytes.len())
+        } else {
+            self.buf.extend_from_slice(&bytes[..room]);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "sink full",
+            ))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The byte range of one section's payload, located through the footer
+/// catalog independently of the reader.
+fn section_payload_span(bytes: &[u8], kind_code: u16) -> (usize, usize) {
+    let trailer_offset = bytes.len() - 64;
+    let footer_offset = u64::from_le_bytes(
+        bytes[trailer_offset + 8..trailer_offset + 16]
+            .try_into()
+            .expect("trailer layout"),
+    ) as usize;
+    let section_count = u32::from_le_bytes(
+        bytes[footer_offset + 48..footer_offset + 52]
+            .try_into()
+            .expect("footer header"),
+    ) as usize;
+    for index in 0..section_count {
+        let base = footer_offset + 64 + index * 64;
+        if u16::from_le_bytes(bytes[base + 4..base + 6].try_into().expect("entry")) == kind_code {
+            let offset =
+                u64::from_le_bytes(bytes[base + 16..base + 24].try_into().expect("entry")) as usize;
+            let payload_len =
+                u64::from_le_bytes(bytes[base + 24..base + 32].try_into().expect("entry")) as usize;
+            return (offset, payload_len);
+        }
+    }
+    panic!("section kind {kind_code} absent");
+}
+
+/// A chunk rejected by the writer limit must not consume its chunk id or
+/// disturb the cluster bookkeeping: the retried row set produces chunk 0
+/// again, and the finished object reads back and verifies in full. Two D=1
+/// rows build a 400-byte payload against the 392-byte limit; the single-row
+/// retry builds exactly 392 and is accepted.
+#[test]
+fn limit_rejection_keeps_the_chunk_id_for_the_retry() {
+    let limits = WriterLimits {
+        max_chunk_payload_bytes: 392,
+    };
+    let mut sink = VecSink { buf: Vec::new() };
+    {
+        let mut writer = SegmentWriter::new(&mut sink, unit_spec(), limits).unwrap();
+        let error = writer
+            .write_chunk(&EncodedChunk {
+                cluster: 0,
+                rows: vec![
+                    row(0b0000_0001, 1.0, 2.0, 0, 0),
+                    row(0b0000_0000, 0.5, 3.0, 0, 1),
+                ],
+            })
+            .unwrap_err();
+        assert!(matches!(error, TidxError::Limit(_)), "{error}");
+        writer
+            .write_chunk(&EncodedChunk {
+                cluster: 0,
+                rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
+            })
+            .expect("the retry carries the same state as a fresh writer");
+        writer.finish().unwrap();
+    }
+    let reader = TidxReader::open(
+        &sink.buf,
+        &fixture_identity(sink.buf.len() as u64),
+        ReadLimits::default(),
+    )
+    .expect("the retried object opens");
+    reader
+        .verify()
+        .expect("the retried object verifies end to end");
+    let chunk = reader.read_chunk(0).expect("chunk 0 exists and reads");
+    assert_eq!(chunk.row_count, 1);
+    assert_eq!(chunk.locators, vec![(0, 0)]);
+}
+
+/// Row-invariant and ordering rejections are recoverable: they must leave
+/// the writer untouched, so the corrected retry writes a fully readable
+/// segment starting at chunk 0.
+#[test]
+fn recoverable_input_failures_leave_the_writer_untouched() {
+    let mut sink = VecSink { buf: Vec::new() };
+    {
+        let mut writer =
+            SegmentWriter::new(&mut sink, unit_spec(), WriterLimits::default()).unwrap();
+        // Cluster ids start at 0.
+        let error = writer
+            .write_chunk(&EncodedChunk {
+                cluster: 1,
+                rows: vec![row(1, 1.0, 1.0, 0, 0)],
+            })
+            .unwrap_err();
+        assert!(matches!(error, TidxError::Corrupt(_)), "{error}");
+        // A locator beyond the manifest's row range.
+        let error = writer
+            .write_chunk(&EncodedChunk {
+                cluster: 0,
+                rows: vec![row(1, 1.0, 1.0, 0, 1_000)],
+            })
+            .unwrap_err();
+        assert!(matches!(error, TidxError::Corrupt(_)), "{error}");
+        // A wrong code length.
+        let error = writer
+            .write_chunk(&EncodedChunk {
+                cluster: 0,
+                rows: vec![ChunkRowSpec {
+                    code: vec![1, 2],
+                    bias: 1.0,
+                    multiplier: 1.0,
+                    file_id: 0,
+                    physical_row_offset: 0,
+                }],
+            })
+            .unwrap_err();
+        assert!(matches!(error, TidxError::Corrupt(_)), "{error}");
+        // The corrected retry writes chunk 0 as the first chunk.
+        writer
+            .write_chunk(&EncodedChunk {
+                cluster: 0,
+                rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
+            })
+            .unwrap();
+        writer.finish().unwrap();
+    }
+    let reader = TidxReader::open(
+        &sink.buf,
+        &fixture_identity(sink.buf.len() as u64),
+        ReadLimits::default(),
+    )
+    .expect("the corrected object opens");
+    reader
+        .verify()
+        .expect("the corrected object verifies end to end");
+    assert_eq!(reader.read_chunk(0).unwrap().row_count, 1);
+}
+
+/// A sink failure mid-chunk is unrecoverable: the object may be partially
+/// written at an unknown position, so the writer poisons itself and every
+/// later call fails instead of finishing a corrupt segment.
+#[test]
+fn sink_failure_poisons_the_writer() {
+    // The prefix (4 KiB) fits; the first chunk's payload is cut off after
+    // 100 bytes.
+    let mut sink = FailingSink {
+        buf: Vec::new(),
+        budget: 4_096 + 100,
+    };
+    let mut writer = SegmentWriter::new(&mut sink, unit_spec(), WriterLimits::default()).unwrap();
+    let error = writer
+        .write_chunk(&EncodedChunk {
+            cluster: 0,
+            rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
+        })
+        .unwrap_err();
+    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    // Even a trivial empty-cluster declaration is refused after the poison.
+    let error = writer
+        .write_chunk(&EncodedChunk {
+            cluster: 0,
+            rows: vec![],
+        })
+        .unwrap_err();
+    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    let error = writer.finish().unwrap_err();
+    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    // No retry wrote further bytes into the poisoned sink.
+    assert_eq!(sink.buf.len(), 4_096 + 100);
+}
+
+/// A repaired-CRC object whose centroid went NaN must still fail the
+/// publish gate: the checksum proves the bytes match what was written, not
+/// that the content is decodable (TIDX design §10.2).
+#[test]
+fn verify_rejects_non_finite_centroids_after_resigning() {
+    let mut tampered = committed_fixture();
+    let (offset, _) = section_payload_span(&tampered, 3); // Centroids
+    tampered[offset..offset + 4].copy_from_slice(&f32::NAN.to_le_bytes());
+    resign_tidx(&mut tampered);
+    let reader = TidxReader::open(
+        &tampered,
+        &fixture_identity(tampered.len() as u64),
+        ReadLimits::default(),
+    )
+    .expect("opening stays structural; semantics are the gate's job");
+    assert!(matches!(
+        reader.centroids().unwrap_err(),
+        TidxError::Corrupt(_)
+    ));
+    assert!(
+        reader.verify().is_err(),
+        "the publish gate must reject non-finite centroids"
+    );
+}
+
+/// A declared identity transform that is no longer the identity fails the
+/// publish gate even after every checksum is repaired.
+#[test]
+fn verify_rejects_a_broken_identity_transform_after_resigning() {
+    let mut tampered = committed_fixture();
+    let (offset, _) = section_payload_span(&tampered, 4); // Transform
+    // The rotation is the D*D row-major identity; break element [0][1].
+    tampered[offset + 4..offset + 8].copy_from_slice(&1.0_f32.to_le_bytes());
+    resign_tidx(&mut tampered);
+    let reader = TidxReader::open(
+        &tampered,
+        &fixture_identity(tampered.len() as u64),
+        ReadLimits::default(),
+    )
+    .expect("opening stays structural; semantics are the gate's job");
+    assert!(matches!(
+        reader.transform().unwrap_err(),
+        TidxError::Corrupt(_)
+    ));
+    assert!(
+        reader.verify().is_err(),
+        "the publish gate must reject a broken identity transform"
+    );
+}
