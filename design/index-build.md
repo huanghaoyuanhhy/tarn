@@ -11,9 +11,10 @@ These are design contracts. Phase 1 of §15 is implemented in
 and spill encodings, and the minimal pure-vector TIDX writer/reader with
 fixed-format fixtures and the phase-1 feasibility experiment. Phase 2 has
 landed its first slice — the durable build plan and the §4.1 revision gate
-(the server binary's `index_build` module: one-shot resolution with both
-catalog revisions, plan capture and immutable persistence, load validation,
-and recovery) — while the sampled trainer, Map/Reduce orchestration,
+in `tarn-index-build` (plan capture and immutable persistence, load validation,
+and recovery). The server binary only adapts its one-shot Mount/Source/table
+resolution to the library's `BuildResolver` seam, while the sampled trainer,
+Map/Reduce orchestration,
 acceptance manifests, CAS publication, and the query path remain future
 phases; the phase table below marks what landed.
 
@@ -166,10 +167,11 @@ deletion vectors retain the reader's explicit error behavior.
 
 The build resolution (`MountService::resolve_build`) supplies the once-only
 resolution pattern and retains both catalog revisions plus the
-metadata/snapshot, schema, and file identities a durable plan pins. The first
-slice of plan persistence and the §4.1 gate lives in the server binary's
-`index_build` module; Map task assignment, sampling, and the training
-parameter freeze land with their own stages.
+metadata/snapshot, schema, and file identities a durable plan pins. The
+server adapts that resolution to `tarn-index-build::BuildResolver`. Plan
+persistence and the §4.1 gate live in `tarn-index-build`; Map task
+assignment, sampling, and the training parameter freeze land with their own
+stages.
 
 ### 4.1. Revision validation and invalidation
 

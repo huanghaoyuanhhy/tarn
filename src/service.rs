@@ -15,6 +15,7 @@ use tarn_core::schema::{DataType, Schema};
 use tarn_core::source::SourceName;
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapshot};
 use tarn_format_parquet::ParquetScannerFactory;
+use tarn_index_build::ResolvedBuild;
 use tarn_query::scan::{ByteLimiter, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
 use tarn_storage::data_plane::DataPlane;
@@ -279,9 +280,8 @@ impl MountService {
     /// Request-level failures (`NotFound`, catalog faults) and every observed
     /// failure: a missing table, a missing Source, an invalid vector column,
     /// corrupt metadata or an unreachable store.
-    // Consumed by the stage-0 build-planning seam (`index_build`); the build
-    // driver that drives it arrives with the next milestone.
-    #[allow(dead_code)]
+    // `src/index_build.rs` adapts this once-only resolution to the build
+    // library without exposing provider or credential configuration there.
     pub async fn resolve_build(&self, path: &MountPath) -> Result<ResolvedBuild, MountError> {
         let entity = self
             .catalog
@@ -354,20 +354,6 @@ impl ResolvedMount {
             position_deletes: self.position_deletes.clone(),
         }
     }
-}
-
-/// The one-shot resolution an index build plan is captured from (index
-/// build design §4): both catalog records with their revisions, plus the
-/// table's current snapshot and the metadata document it was read from.
-/// The plan pins these; recovery later compares revisions against fresh
-/// reads of the same records.
-// Consumed by the stage-0 build-planning seam (`index_build`); the build
-// driver that drives it arrives with the next milestone.
-#[allow(dead_code)]
-pub struct ResolvedBuild {
-    pub mount: MountEntity,
-    pub source: SourceEntity,
-    pub snapshot: TableSnapshot,
 }
 
 /// Search failure categories: mount resolution (mapped per search design §10)

@@ -3618,7 +3618,7 @@ dependencies = [
  "tarn-core",
  "tarn-format-iceberg",
  "tarn-format-parquet",
- "tarn-index",
+ "tarn-index-build",
  "tarn-query",
  "tarn-storage",
  "tempfile",
@@ -3695,6 +3695,22 @@ dependencies = [
  "parquet",
  "tarn-core",
  "tarn-format-parquet",
+ "tarn-storage",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "tarn-index-build"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tarn-catalog",
+ "tarn-core",
+ "tarn-format-iceberg",
+ "tarn-index",
  "tarn-storage",
  "thiserror",
  "tokio",
