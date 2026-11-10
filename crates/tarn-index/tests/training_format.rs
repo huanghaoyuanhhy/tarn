@@ -142,10 +142,42 @@ fn reader_parses_the_committed_fixture_and_restores_contexts() {
         (7 * 5 + 4) as f32 % 11.0 - 5.0
     );
     assert!(artifact.centroid(8).is_err());
-    // Restored contexts validate and score.
+    // Cluster 3 is [-1, 0, 1, 2, 3], so the probe's residual is
+    // [1.5, -1, 1, 1.5, -5.5]: positive signs 0b0000_1101, ||r||^2 = 36.75,
+    // ||r||_1 = 10.5 and therefore multiplier = 3.5 * sqrt(5). These are
+    // hand-derived from the definition, not copied from the encoder.
     let quantizer = artifact.quantizer(3).unwrap();
     let encoded = quantizer.encode(&[0.5, -1.0, 2.0, 3.5, -2.5]).unwrap();
-    assert!(encoded.factors()[1] >= 0.0);
+    assert_eq!(encoded.sign_bits(), &[0b0000_1101]);
+    assert_eq!(encoded.factors()[0], 36.75);
+    // The formula is evaluated in f64, then rounded once into f32.
+    #[allow(clippy::cast_possible_truncation)]
+    let expected_multiplier = (3.5 * 5.0_f64.sqrt()) as f32;
+    assert_eq!(encoded.factors()[1], expected_multiplier);
+
+    // A code re-attached from its persisted bytes scores identically.
+    let prepared = quantizer.prepare_query(&[0.25; 5]).unwrap();
+    let direct = prepared.estimate(&encoded).unwrap();
+    let restored = quantizer
+        .restore_code(
+            encoded.sign_bits(),
+            encoded.factors()[0],
+            encoded.factors()[1],
+        )
+        .unwrap();
+    assert_eq!(prepared.estimate(&restored).unwrap(), direct);
+
+    // The same bytes attached to another context are rejected, even for the
+    // same cluster of the same artifact.
+    let other = artifact.quantizer(3).unwrap();
+    assert_eq!(
+        other
+            .prepare_query(&[0.25; 5])
+            .unwrap()
+            .estimate(&encoded)
+            .unwrap_err(),
+        tarn_index::rabitq::Error::ContextMismatch
+    );
 }
 
 #[test]

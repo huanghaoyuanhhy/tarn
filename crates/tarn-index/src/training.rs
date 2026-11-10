@@ -1026,19 +1026,35 @@ mod tests {
     }
 
     #[test]
-    fn rotation_applies_by_rows_with_f64_accumulation() {
-        // R = [[0, 1], [1, 0]] swaps coordinates.
-        let mut s = spec(2, 1);
+    fn rotation_applies_rows_to_the_vector() {
+        // R = [[1, 2, 0], [0, 1, 2], [2, 0, 1]] is deliberately asymmetric:
+        // reading it column-major would yield [7, 4, 7] instead.
+        let mut s = spec(3, 1);
         s.transform_kind = TransformKind::DenseF32RowMajor;
-        s.rotation = vec![0.0, 1.0, 1.0, 0.0];
+        s.rotation = vec![1.0, 2.0, 0.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0];
         let artifact = Training::new(s).unwrap();
         assert_eq!(
-            artifact.apply_rotation(&[3.0, -7.0]).unwrap(),
-            vec![-7.0, 3.0]
+            artifact.apply_rotation(&[1.0, 2.0, 3.0]).unwrap(),
+            vec![5.0, 8.0, 5.0]
         );
         assert_eq!(
             artifact.apply_rotation(&[1.0]).unwrap_err(),
             TrainingError::Invalid("vector dimension mismatch")
+        );
+    }
+
+    #[test]
+    fn rotation_accumulates_in_f64() {
+        // 1e10 and -1e10 are exact in f32 and the only inexact step is the
+        // middle product's partial sum: 1e10 + 1 rounds back to 1e10 in f32,
+        // so a sequential f32 accumulator loses the 1 and returns 0.
+        let mut s = spec(3, 1);
+        s.transform_kind = TransformKind::DenseF32RowMajor;
+        s.rotation = vec![1e10, 1.0, -1e10, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let artifact = Training::new(s).unwrap();
+        assert_eq!(
+            artifact.apply_rotation(&[1.0, 1.0, 1.0]).unwrap(),
+            vec![1.0, 1.0, 1.0]
         );
     }
 }

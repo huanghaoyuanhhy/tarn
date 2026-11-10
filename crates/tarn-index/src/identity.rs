@@ -140,6 +140,15 @@ numeric_id! {
 numeric_id! {
     /// The routing coordinate `floor(cluster * S / K)`; many clusters share
     /// one ordinal and one ordinal may be empty or map to no object yet.
+    ///
+    /// This is deliberately a distinct type from [`SegmentId`]: a Reduce
+    /// retry may mint a new segment UUID for the same ordinal, so passing one
+    /// where the other is expected must not compile.
+    ///
+    /// ```compile_fail
+    /// use tarn_index::identity::{SegmentId, SegmentOrdinal};
+    /// let ordinal: SegmentOrdinal = SegmentId::generate();
+    /// ```
     SegmentOrdinal(u32)
 }
 numeric_id! {
@@ -175,16 +184,5 @@ mod tests {
         assert_eq!(a, b);
         assert!(a < c);
         assert_eq!(a.get(), 7);
-    }
-
-    /// Ordinal and segment UUID must stay distinguishable: the same ordinal
-    /// can be rebuilt under a different UUID across Reduce retries.
-    #[test]
-    fn ordinal_is_not_a_segment_identity() {
-        let ordinal = SegmentOrdinal::new(3);
-        let first = SegmentId::generate();
-        let retried = SegmentId::generate();
-        assert_ne!(first, retried);
-        assert_eq!(ordinal, SegmentOrdinal::new(3));
     }
 }
