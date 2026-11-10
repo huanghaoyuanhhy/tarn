@@ -6,7 +6,10 @@
 //! format revision only.
 
 use common::{bitwise_crc32c, resign_spill};
-use tarn_index::identity::{IndexGeneration, PlanId, SegmentOrdinal, TrainingId};
+use tarn_index::identity::{
+    GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId, SegmentOrdinal,
+    TrainingId,
+};
 use tarn_index::spill::{
     InputFile, SpillBinding, SpillIdentity, SpillLimits, SpillReader, SpillRecord, SpillWriter,
 };
@@ -38,11 +41,11 @@ fn identity() -> SpillIdentity {
 fn files() -> Vec<InputFile> {
     vec![
         InputFile {
-            id: 0,
+            id: InputFileId::new(0),
             identity: "data/part-0000.parquet".to_owned(),
         },
         InputFile {
-            id: 2,
+            id: InputFileId::new(2),
             identity: "data/part-0002.parquet".to_owned(),
         },
     ]
@@ -50,9 +53,9 @@ fn files() -> Vec<InputFile> {
 
 fn record(cluster: u32, file: u32, row: u32, code: u8) -> SpillRecord {
     SpillRecord {
-        global_cluster_id: cluster,
-        input_file_id: file,
-        physical_row_offset: row,
+        global_cluster_id: GlobalClusterId::new(cluster),
+        input_file_id: InputFileId::new(file),
+        physical_row_offset: PhysicalRowOffset::new(row),
         bias: 1.5,
         multiplier: 2.5,
         code: vec![code],
@@ -169,11 +172,11 @@ fn reader_parses_the_committed_fixture() {
     assert_eq!(reader.identity().part_id, 2);
     assert_eq!(reader.input_files()[1].identity, "data/part-0002.parquet");
     let records: Vec<_> = reader.records().collect();
-    assert_eq!(records[0].global_cluster_id, 4);
-    assert_eq!(records[0].input_file_id, 0);
-    assert_eq!(records[0].physical_row_offset, 10);
+    assert_eq!(records[0].global_cluster_id, GlobalClusterId::new(4));
+    assert_eq!(records[0].input_file_id, InputFileId::new(0));
+    assert_eq!(records[0].physical_row_offset, PhysicalRowOffset::new(10));
     assert_eq!(records[0].code, &[0b0001_0101]);
-    assert_eq!(records[2].input_file_id, 0);
+    assert_eq!(records[2].input_file_id, InputFileId::new(0));
     assert_eq!(records[2].code, &[0]);
 }
 

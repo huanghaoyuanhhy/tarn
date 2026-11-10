@@ -13,10 +13,10 @@
 //! allocations — on-disk alignment says nothing about the base address of
 //! in-memory buffers, and this crate has no `unsafe` to claim otherwise.
 
-use crate::identity::{IndexGeneration, SegmentId};
+use crate::identity::{ChunkId, IndexGeneration, LocalFileId, PhysicalRowOffset, SegmentId};
 
 use super::records::{
-    ChunkData, ChunkDirEntry, ChunkRowSpec, ClusterDirEntry, FileManifest, ManifestFile,
+    ChunkData, ChunkDirEntry, ChunkRowRef, ClusterDirEntry, FileManifest, ManifestFile,
     SubsectionLayout, VectorConfig, decode_f32_section, decode_f32_values, validate_identity,
     validate_row,
 };
@@ -246,23 +246,46 @@ impl<'a> TidxReader<'a> {
         Ok(rotation)
     }
 
+    /// Re-validate one chunk's payload without materializing its rows.
+    ///
+    /// # Errors
+    /// Unknown chunk id, limits, checksum, header/directory mismatch,
+    /// sub-section structural violations and row invariant violations.
+    fn validate_chunk(&self, chunk_id: ChunkId) -> Result<(), TidxError> {
+        let (payload, layout, _) = self.chunk_payload(chunk_id)?;
+        validate_chunk_rows(payload, &layout, &self.config, &self.manifest)
+    }
+
     /// Read, checksum and decode one chunk.
     ///
     /// # Errors
     /// Unknown chunk id, checksum failure, header/directory mismatch,
     /// sub-section structural violations, row invariant violations,
     /// limits.
-    pub fn read_chunk(&self, chunk_id: u32) -> Result<ChunkData, TidxError> {
+    pub fn read_chunk(&self, chunk_id: ChunkId) -> Result<ChunkData, TidxError> {
+        let (payload, layout, entry) = self.chunk_payload(chunk_id)?;
+        decode_chunk_rows(payload, &layout, entry, &self.config, &self.manifest)
+    }
+
+    /// Locate, checksum and structurally validate one chunk payload.
+    ///
+    /// # Errors
+    /// Unknown chunk id, limits, checksum failure, header/directory
+    /// mismatch and sub-section structural violations.
+    fn chunk_payload(
+        &self,
+        chunk_id: ChunkId,
+    ) -> Result<(&[u8], ChunkLayout, &ChunkDirEntry), TidxError> {
         let entry = self
             .chunks
-            .get(to_usize(u64::from(chunk_id), "chunk id")?)
+            .get(to_usize(u64::from(chunk_id.get()), "chunk id")?)
             .ok_or_else(|| {
                 TidxError::Corrupt(format!("chunk {chunk_id} is outside the directory"))
             })?;
         if entry.chunk_id != chunk_id {
             return Err(TidxError::Corrupt(format!(
-                "chunk directory entry {} claims chunk id {}",
-                chunk_id, entry.chunk_id
+                "chunk directory entry {chunk_id} claims chunk id {}",
+                entry.chunk_id
             )));
         }
         if entry.payload_len > self.limits.max_chunk_payload_bytes {
@@ -297,7 +320,7 @@ impl<'a> TidxReader<'a> {
                 return Err(TidxError::Corrupt("sub-sections overlap".to_owned()));
             }
         }
-        decode_chunk_rows(payload, &layout, entry, &self.config, &self.manifest)
+        Ok((payload, layout, entry))
     }
 
     /// The publish-gate pass: re-verify every section payload and every
@@ -328,8 +351,9 @@ impl<'a> TidxReader<'a> {
         // and walking the directory's own claims here would let a
         // duplicate id skip a slot that the gate is meant to cover.
         for index in 0..self.chunks.len() {
-            let chunk_id = u32::try_from(index).map_err(|_| TidxError::Overflow("chunk count"))?;
-            self.read_chunk(chunk_id)?;
+            let chunk_id =
+                ChunkId::new(u32::try_from(index).map_err(|_| TidxError::Overflow("chunk count"))?);
+            self.validate_chunk(chunk_id)?;
         }
         Ok(())
     }
@@ -815,8 +839,8 @@ fn validate_chunk_header(payload: &[u8], entry: &ChunkDirEntry) -> Result<(), Ti
                 .expect("bounds checked"),
         )
     };
-    if u32_at(0) != entry.chunk_id
-        || u32_at(4) != entry.cluster_id
+    if u32_at(0) != entry.chunk_id.get()
+        || u32_at(4) != entry.cluster_id.get()
         || u32_at(8) != entry.row_count
         || u64::from_le_bytes(payload[16..24].try_into().expect("bounds checked"))
             != entry.cluster_row_start
@@ -961,16 +985,21 @@ fn parse_subsection_directory(
     Ok(subsections)
 }
 
-/// Decode the four sub-sections into owned row data and validate every
-/// row's `RaBitQ` and locator invariants.
-fn decode_chunk_rows(
-    payload: &[u8],
+/// The four sub-section slices, in `VECTOR_SUBSECTIONS` order. Their
+/// lengths were cross-checked against the row count by
+/// [`parse_chunk_layout`].
+struct ChunkSections<'a> {
+    codes: &'a [u8],
+    bias: &'a [u8],
+    multiplier: &'a [u8],
+    locators: &'a [u8],
+}
+
+fn chunk_sections<'a>(
+    payload: &'a [u8],
     layout: &ChunkLayout,
-    entry: &ChunkDirEntry,
-    config: &VectorConfig,
-    manifest: &FileManifest,
-) -> Result<ChunkData, TidxError> {
-    let take = |slot: usize, what: &'static str| -> Result<&[u8], TidxError> {
+) -> Result<ChunkSections<'a>, TidxError> {
+    let take = |slot: usize, what: &'static str| -> Result<&'a [u8], TidxError> {
         let section = layout.subsections[slot];
         let start = to_usize(section.offset, what)?;
         let end = start
@@ -980,35 +1009,93 @@ fn decode_chunk_rows(
             .get(start..end)
             .ok_or_else(|| TidxError::Corrupt("sub-section out of payload".to_owned()))
     };
-    let codes = take(0, "codes")?.to_vec();
-    let bias = decode_f32_values(take(1, "bias")?, "bias")?;
-    let multiplier = decode_f32_values(take(2, "multiplier")?, "multiplier")?;
-    let locator_bytes = take(3, "locators")?;
-    let mut locators = Vec::with_capacity(to_usize(u64::from(layout.row_count), "row count")?);
-    for chunk_bytes in locator_bytes.as_chunks::<8>().0 {
-        locators.push((
-            u32::from_le_bytes(chunk_bytes[0..4].try_into().expect("locator layout")),
-            u32::from_le_bytes(chunk_bytes[4..8].try_into().expect("locator layout")),
-        ));
+    Ok(ChunkSections {
+        codes: take(0, "codes")?,
+        bias: take(1, "bias")?,
+        multiplier: take(2, "multiplier")?,
+        locators: take(3, "locators")?,
+    })
+}
+
+/// Validate every row's `RaBitQ` and locator invariants straight from
+/// the payload: the publish gate needs the checks, not the owned rows.
+fn validate_chunk_rows(
+    payload: &[u8],
+    layout: &ChunkLayout,
+    config: &VectorConfig,
+    manifest: &FileManifest,
+) -> Result<(), TidxError> {
+    let sections = chunk_sections(payload, layout)?;
+    let mut validated = 0u32;
+    for (((code, bias), multiplier), locator) in sections
+        .codes
+        .chunks_exact(layout.code_len)
+        .zip(sections.bias.as_chunks::<4>().0)
+        .zip(sections.multiplier.as_chunks::<4>().0)
+        .zip(sections.locators.as_chunks::<8>().0)
+    {
+        validate_row(
+            ChunkRowRef {
+                code,
+                bias: f32::from_le_bytes(*bias),
+                multiplier: f32::from_le_bytes(*multiplier),
+                file_id: LocalFileId::new(u32::from_le_bytes(
+                    locator[0..4].try_into().expect("locator layout"),
+                )),
+                physical_row_offset: PhysicalRowOffset::new(u32::from_le_bytes(
+                    locator[4..8].try_into().expect("locator layout"),
+                )),
+            },
+            config.dimension,
+            config.metric,
+            &manifest.files,
+        )?;
+        validated += 1;
     }
-    for (index, (file_id, physical_row_offset)) in locators.iter().enumerate() {
-        let row = ChunkRowSpec {
-            code: codes[index * layout.code_len..(index + 1) * layout.code_len].to_vec(),
-            bias: bias[index],
-            multiplier: multiplier[index],
-            file_id: *file_id,
-            physical_row_offset: *physical_row_offset,
-        };
-        validate_row(&row, config.dimension, config.metric, &manifest.files)?;
+    if validated != layout.row_count {
+        return Err(TidxError::Corrupt(format!(
+            "chunk holds {validated} complete rows, its entry declares {}",
+            layout.row_count
+        )));
     }
+    Ok(())
+}
+
+/// Decode the four sub-sections into owned row data after validating
+/// every row.
+fn decode_chunk_rows(
+    payload: &[u8],
+    layout: &ChunkLayout,
+    entry: &ChunkDirEntry,
+    config: &VectorConfig,
+    manifest: &FileManifest,
+) -> Result<ChunkData, TidxError> {
+    validate_chunk_rows(payload, layout, config, manifest)?;
+    let sections = chunk_sections(payload, layout)?;
+    let locators = sections
+        .locators
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|locator| {
+            (
+                LocalFileId::new(u32::from_le_bytes(
+                    locator[0..4].try_into().expect("locator layout"),
+                )),
+                PhysicalRowOffset::new(u32::from_le_bytes(
+                    locator[4..8].try_into().expect("locator layout"),
+                )),
+            )
+        })
+        .collect();
     Ok(ChunkData {
         chunk_id: entry.chunk_id,
         cluster_id: entry.cluster_id,
         cluster_row_start: entry.cluster_row_start,
         row_count: layout.row_count,
-        codes,
-        bias,
-        multiplier,
+        codes: sections.codes.to_vec(),
+        bias: decode_f32_values(sections.bias, "bias")?,
+        multiplier: decode_f32_values(sections.multiplier, "multiplier")?,
         locators,
     })
 }
@@ -1026,7 +1113,7 @@ fn validate_topology(
     // the chunk actually stored there.
     for (index, chunk) in chunks.iter().enumerate() {
         let expected = u32::try_from(index).map_err(|_| TidxError::Overflow("chunk count"))?;
-        if chunk.chunk_id != expected {
+        if chunk.chunk_id.get() != expected {
             return Err(TidxError::Corrupt(format!(
                 "chunk directory entry {index} claims chunk id {}",
                 chunk.chunk_id
@@ -1042,21 +1129,21 @@ fn validate_topology(
         let expected_global = interval_start
             .checked_add(local)
             .ok_or(TidxError::Overflow("global cluster id"))?;
-        if cluster.global_cluster_id != expected_global {
+        if cluster.global_cluster_id.get() != expected_global {
             return Err(TidxError::Corrupt(format!(
                 "local cluster {local} claims global id {}, expected {expected_global}",
                 cluster.global_cluster_id
             )));
         }
         if cluster.chunk_count == 0 {
-            if cluster.first_chunk_id != 0 || cluster.vector_count != 0 {
+            if cluster.first_chunk_id.get() != 0 || cluster.vector_count != 0 {
                 return Err(TidxError::Corrupt(format!(
                     "empty cluster {local} must use the zero entry convention"
                 )));
             }
             continue;
         }
-        let first = u64::from(cluster.first_chunk_id);
+        let first = u64::from(cluster.first_chunk_id.get());
         let count = u64::from(cluster.chunk_count);
         let end = first
             .checked_add(count)
@@ -1101,7 +1188,7 @@ fn validate_topology(
 fn validate_cluster_chunks(chunks: &[ChunkDirEntry], local: u32) -> Result<u64, TidxError> {
     let mut cluster_rows = 0u64;
     for chunk in chunks {
-        if chunk.cluster_id != local {
+        if chunk.cluster_id.get() != local {
             return Err(TidxError::Corrupt(format!(
                 "chunk {} belongs to cluster {}, expected {local}",
                 chunk.chunk_id, chunk.cluster_id

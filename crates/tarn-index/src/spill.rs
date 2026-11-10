@@ -59,7 +59,10 @@
 use std::collections::BTreeSet;
 
 use crate::crc32c::{Crc32c, crc32c};
-use crate::identity::{IndexGeneration, PlanId, SegmentOrdinal, TrainingId};
+use crate::identity::{
+    GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId, SegmentOrdinal,
+    TrainingId,
+};
 use crate::plan::BITS_PER_DIM;
 use crate::routing::ClusterRouting;
 
@@ -98,7 +101,7 @@ pub struct SpillIdentity {
 /// immutable source-file identity it resolved to.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InputFile {
-    pub id: u32,
+    pub id: InputFileId,
     pub identity: String,
 }
 
@@ -110,9 +113,9 @@ pub struct InputFile {
 /// clear tail bits.
 #[derive(Clone, Debug)]
 pub struct SpillRecord {
-    pub global_cluster_id: u32,
-    pub input_file_id: u32,
-    pub physical_row_offset: u32,
+    pub global_cluster_id: GlobalClusterId,
+    pub input_file_id: InputFileId,
+    pub physical_row_offset: PhysicalRowOffset,
     pub bias: f32,
     pub multiplier: f32,
     pub code: Vec<u8>,
@@ -121,9 +124,9 @@ pub struct SpillRecord {
 /// A borrowed record view over the reader's buffer.
 #[derive(Clone, Copy, Debug)]
 pub struct SpillRecordView<'a> {
-    pub global_cluster_id: u32,
-    pub input_file_id: u32,
-    pub physical_row_offset: u32,
+    pub global_cluster_id: GlobalClusterId,
+    pub input_file_id: InputFileId,
+    pub physical_row_offset: PhysicalRowOffset,
     pub bias: f32,
     pub multiplier: f32,
     pub code: &'a [u8],
@@ -206,7 +209,9 @@ pub struct SpillWriter<W: std::io::Write> {
     sink: W,
     crc: Crc32c,
     identity: SpillIdentity,
-    input_files: Vec<InputFile>,
+    /// Declared input files, indexed for the per-record membership
+    /// check.
+    input_file_ids: BTreeSet<InputFileId>,
     record_len: u32,
     count: u32,
 }
@@ -264,7 +269,7 @@ impl<W: std::io::Write> SpillWriter<W> {
         );
         header.extend_from_slice(&0u64.to_le_bytes());
         for file in input_files {
-            header.extend_from_slice(&file.id.to_le_bytes());
+            header.extend_from_slice(&file.id.get().to_le_bytes());
             let identity_len =
                 u32::try_from(file.identity.len()).map_err(|_| SpillError::Overflow("identity"))?;
             header.extend_from_slice(&identity_len.to_le_bytes());
@@ -278,7 +283,7 @@ impl<W: std::io::Write> SpillWriter<W> {
             sink,
             crc,
             identity,
-            input_files: input_files.to_vec(),
+            input_file_ids: input_files.iter().map(|file| file.id).collect(),
             record_len: record_len(identity.dimension),
             count: 0,
         })
@@ -297,21 +302,17 @@ impl<W: std::io::Write> SpillWriter<W> {
     /// Never: the routing used for the ordinal check was validated at
     /// construction.
     pub fn push(&mut self, record: &SpillRecord) -> Result<(), SpillError> {
-        if record.global_cluster_id >= self.identity.num_clusters {
+        if record.global_cluster_id.get() >= self.identity.num_clusters {
             return Err(SpillError::Invalid("record cluster id out of range"));
         }
         let routing = ClusterRouting::new(self.identity.num_clusters, self.identity.num_segments)
             .expect("validated at construction");
-        if routing.ordinal(record.global_cluster_id) != self.identity.target_ordinal.get() {
+        if routing.ordinal(record.global_cluster_id.get()) != self.identity.target_ordinal.get() {
             return Err(SpillError::Invalid(
                 "record does not route to this part's target ordinal",
             ));
         }
-        if !self
-            .input_files
-            .iter()
-            .any(|file| file.id == record.input_file_id)
-        {
+        if !self.input_file_ids.contains(&record.input_file_id) {
             return Err(SpillError::Invalid("record input_file_id is not declared"));
         }
         let code_len =
@@ -336,9 +337,9 @@ impl<W: std::io::Write> SpillWriter<W> {
             .ok_or(SpillError::Overflow("record_count reached u32::MAX"))?;
         self.count = next;
         let mut row = Vec::with_capacity(self.record_len as usize);
-        row.extend_from_slice(&record.global_cluster_id.to_le_bytes());
-        row.extend_from_slice(&record.input_file_id.to_le_bytes());
-        row.extend_from_slice(&record.physical_row_offset.to_le_bytes());
+        row.extend_from_slice(&record.global_cluster_id.get().to_le_bytes());
+        row.extend_from_slice(&record.input_file_id.get().to_le_bytes());
+        row.extend_from_slice(&record.physical_row_offset.get().to_le_bytes());
         row.extend_from_slice(&record.bias.to_le_bytes());
         row.extend_from_slice(&record.multiplier.to_le_bytes());
         row.extend_from_slice(&record.code);
@@ -400,6 +401,9 @@ pub struct SpillReader<'a> {
     header_len: usize,
     identity: SpillIdentity,
     input_files: Vec<InputFile>,
+    /// Declared input files, indexed for the per-record membership
+    /// check.
+    input_file_ids: BTreeSet<InputFileId>,
     record_count: u32,
     record_len: u32,
 }
@@ -441,6 +445,7 @@ impl<'a> SpillReader<'a> {
             bytes,
             header_len,
             identity,
+            input_file_ids: input_files.iter().map(|file| file.id).collect(),
             input_files,
             record_count,
             record_len,
@@ -482,9 +487,15 @@ impl<'a> SpillReader<'a> {
         let records =
             &self.bytes[self.header_len..self.header_len + record_len * self.record_count as usize];
         records.chunks_exact(record_len).map(|row| SpillRecordView {
-            global_cluster_id: u32::from_le_bytes(row[0..4].try_into().expect("record layout")),
-            input_file_id: u32::from_le_bytes(row[4..8].try_into().expect("record layout")),
-            physical_row_offset: u32::from_le_bytes(row[8..12].try_into().expect("record layout")),
+            global_cluster_id: GlobalClusterId::new(u32::from_le_bytes(
+                row[0..4].try_into().expect("record layout"),
+            )),
+            input_file_id: InputFileId::new(u32::from_le_bytes(
+                row[4..8].try_into().expect("record layout"),
+            )),
+            physical_row_offset: PhysicalRowOffset::new(u32::from_le_bytes(
+                row[8..12].try_into().expect("record layout"),
+            )),
             bias: f32::from_le_bytes(row[12..16].try_into().expect("record layout")),
             multiplier: f32::from_le_bytes(row[16..20].try_into().expect("record layout")),
             code: &row[usize::try_from(RECORD_FIXED_LEN).expect("constant fits usize")..],
@@ -688,7 +699,10 @@ fn parse_input_files(
                 "duplicate input_file_id in the mapping",
             ));
         }
-        input_files.push(InputFile { id, identity });
+        input_files.push(InputFile {
+            id: InputFileId::new(id),
+            identity,
+        });
         cursor = end;
     }
     if cursor != header_len {
@@ -729,19 +743,15 @@ fn validate_record(
 ) -> Result<(), SpillError> {
     let routing = ClusterRouting::new(reader.identity.num_clusters, reader.identity.num_segments)
         .expect("validated at open");
-    if record.global_cluster_id >= reader.identity.num_clusters {
+    if record.global_cluster_id.get() >= reader.identity.num_clusters {
         return Err(SpillError::Invalid("record cluster id out of range"));
     }
-    if routing.ordinal(record.global_cluster_id) != reader.identity.target_ordinal.get() {
+    if routing.ordinal(record.global_cluster_id.get()) != reader.identity.target_ordinal.get() {
         return Err(SpillError::Invalid(
             "record does not route to the part's target ordinal",
         ));
     }
-    if !reader
-        .input_files
-        .iter()
-        .any(|file| file.id == record.input_file_id)
-    {
+    if !reader.input_file_ids.contains(&record.input_file_id) {
         return Err(SpillError::Invalid("record input_file_id is not declared"));
     }
     if !record.bias.is_finite() || !record.multiplier.is_finite() {
@@ -808,11 +818,11 @@ mod tests {
     fn files() -> Vec<InputFile> {
         vec![
             InputFile {
-                id: 0,
+                id: InputFileId::new(0),
                 identity: "data/part-0000.parquet".to_owned(),
             },
             InputFile {
-                id: 3,
+                id: InputFileId::new(3),
                 identity: "data/part-0003.parquet".to_owned(),
             },
         ]
@@ -820,9 +830,9 @@ mod tests {
 
     fn record(cluster: u32, code: Vec<u8>) -> SpillRecord {
         SpillRecord {
-            global_cluster_id: cluster,
-            input_file_id: 0,
-            physical_row_offset: 42,
+            global_cluster_id: GlobalClusterId::new(cluster),
+            input_file_id: InputFileId::new(0),
+            physical_row_offset: PhysicalRowOffset::new(42),
             bias: 1.5,
             multiplier: 2.5,
             code,
@@ -851,12 +861,12 @@ mod tests {
         assert_eq!(reader.input_files().len(), 2);
         assert_eq!(reader.input_files()[1].identity, "data/part-0003.parquet");
         let records: Vec<_> = reader.records().collect();
-        assert_eq!(records[0].global_cluster_id, 2);
-        assert_eq!(records[0].physical_row_offset, 42);
+        assert_eq!(records[0].global_cluster_id, GlobalClusterId::new(2));
+        assert_eq!(records[0].physical_row_offset, PhysicalRowOffset::new(42));
         assert_eq!(records[0].bias, 1.5);
         assert_eq!(records[0].multiplier, 2.5);
         assert_eq!(records[0].code, &[0b0101_0101, 0b0000_0011]);
-        assert_eq!(records[1].global_cluster_id, 3);
+        assert_eq!(records[1].global_cluster_id, GlobalClusterId::new(3));
         assert_eq!(records[1].code, &[0; 2]);
     }
 
@@ -875,7 +885,7 @@ mod tests {
         assert!(writer.push(&record(0, vec![0, 0])).is_err());
         // Undeclared input file.
         let mut bad_file = record(2, vec![0, 0]);
-        bad_file.input_file_id = 5;
+        bad_file.input_file_id = InputFileId::new(5);
         assert!(writer.push(&bad_file).is_err());
         // Wrong code length.
         let bad_code = record(2, vec![0; 3]);
@@ -1009,11 +1019,11 @@ mod tests {
         let id = identity(10);
         let duplicated = vec![
             InputFile {
-                id: 1,
+                id: InputFileId::new(1),
                 identity: "a".to_owned(),
             },
             InputFile {
-                id: 1,
+                id: InputFileId::new(1),
                 identity: "b".to_owned(),
             },
         ];

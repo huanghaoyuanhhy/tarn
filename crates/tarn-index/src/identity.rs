@@ -116,6 +116,11 @@ macro_rules! numeric_id {
 numeric_id! {
     /// A source file inside one build plan (spill records and Map results
     /// use this id; it is *not* a segment-local `FileManifest` index).
+    ///
+    /// ```compile_fail
+    /// use tarn_index::identity::{InputFileId, LocalFileId};
+    /// let input: InputFileId = LocalFileId::new(3);
+    /// ```
     InputFileId(u32)
 }
 numeric_id! {

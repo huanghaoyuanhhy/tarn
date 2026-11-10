@@ -12,7 +12,9 @@ use crate::config::{
     CodeLayout, FactorCodec, LocatorCodec, Metric, Normalization, QuantizerKind, TransformKind,
     ZeroVectorPolicy,
 };
-use crate::identity::TrainingId;
+use crate::identity::{
+    ChunkId, GlobalClusterId, LocalClusterId, LocalFileId, PhysicalRowOffset, TrainingId,
+};
 use crate::plan::BITS_PER_DIM;
 use crate::routing::ClusterRouting;
 
@@ -433,8 +435,8 @@ fn decode_manifest_entry(
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ClusterDirEntry {
-    pub global_cluster_id: u32,
-    pub first_chunk_id: u32,
+    pub global_cluster_id: GlobalClusterId,
+    pub first_chunk_id: ChunkId,
     pub chunk_count: u32,
     pub vector_count: u64,
 }
@@ -444,8 +446,8 @@ impl ClusterDirEntry {
     pub const VERSION: u16 = 1;
     /// The canonical zero entry of an empty local cluster.
     pub const EMPTY: Self = Self {
-        global_cluster_id: 0,
-        first_chunk_id: 0,
+        global_cluster_id: GlobalClusterId::new(0),
+        first_chunk_id: ChunkId::new(0),
         chunk_count: 0,
         vector_count: 0,
     };
@@ -474,8 +476,8 @@ impl ClusterDirEntry {
     #[must_use]
     pub fn encode(&self) -> [u8; 24] {
         let mut out = [0u8; 24];
-        out[0..4].copy_from_slice(&self.global_cluster_id.to_le_bytes());
-        out[4..8].copy_from_slice(&self.first_chunk_id.to_le_bytes());
+        out[0..4].copy_from_slice(&self.global_cluster_id.get().to_le_bytes());
+        out[4..8].copy_from_slice(&self.first_chunk_id.get().to_le_bytes());
         out[8..12].copy_from_slice(&self.chunk_count.to_le_bytes());
         out[16..24].copy_from_slice(&self.vector_count.to_le_bytes());
         out
@@ -525,14 +527,14 @@ impl ClusterDirEntry {
                 ));
             }
             entries.push(Self {
-                global_cluster_id: u32::from_le_bytes(
+                global_cluster_id: GlobalClusterId::new(u32::from_le_bytes(
                     bytes[base..base + 4].try_into().expect("bounds checked"),
-                ),
-                first_chunk_id: u32::from_le_bytes(
+                )),
+                first_chunk_id: ChunkId::new(u32::from_le_bytes(
                     bytes[base + 4..base + 8]
                         .try_into()
                         .expect("bounds checked"),
-                ),
+                )),
                 chunk_count: u32::from_le_bytes(
                     bytes[base + 8..base + 12]
                         .try_into()
@@ -566,8 +568,8 @@ impl ClusterDirEntry {
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkDirEntry {
-    pub chunk_id: u32,
-    pub cluster_id: u32,
+    pub chunk_id: ChunkId,
+    pub cluster_id: LocalClusterId,
     pub cluster_row_start: u64,
     pub row_count: u32,
     pub offset: u64,
@@ -601,8 +603,8 @@ impl ChunkDirEntry {
     #[must_use]
     pub fn encode(&self) -> [u8; 64] {
         let mut out = [0u8; 64];
-        out[0..4].copy_from_slice(&self.chunk_id.to_le_bytes());
-        out[4..8].copy_from_slice(&self.cluster_id.to_le_bytes());
+        out[0..4].copy_from_slice(&self.chunk_id.get().to_le_bytes());
+        out[4..8].copy_from_slice(&self.cluster_id.get().to_le_bytes());
         out[8..16].copy_from_slice(&self.cluster_row_start.to_le_bytes());
         out[16..20].copy_from_slice(&self.row_count.to_le_bytes());
         out[20..22].copy_from_slice(&Self::VERSION.to_le_bytes());
@@ -683,14 +685,14 @@ impl ChunkDirEntry {
                 ));
             }
             entries.push(Self {
-                chunk_id: u32::from_le_bytes(
+                chunk_id: ChunkId::new(u32::from_le_bytes(
                     bytes[base..base + 4].try_into().expect("bounds checked"),
-                ),
-                cluster_id: u32::from_le_bytes(
+                )),
+                cluster_id: LocalClusterId::new(u32::from_le_bytes(
                     bytes[base + 4..base + 8]
                         .try_into()
                         .expect("bounds checked"),
-                ),
+                )),
                 cluster_row_start: u64::from_le_bytes(
                     bytes[base + 8..base + 16]
                         .try_into()
@@ -753,15 +755,40 @@ pub struct ChunkRowSpec {
     pub bias: f32,
     pub multiplier: f32,
     /// Segment-local `FileManifest` index.
-    pub file_id: u32,
-    pub physical_row_offset: u32,
+    pub file_id: LocalFileId,
+    pub physical_row_offset: PhysicalRowOffset,
+}
+
+impl ChunkRowSpec {
+    /// Borrow this row for validation.
+    #[must_use]
+    pub fn row_ref(&self) -> ChunkRowRef<'_> {
+        ChunkRowRef {
+            code: &self.code,
+            bias: self.bias,
+            multiplier: self.multiplier,
+            file_id: self.file_id,
+            physical_row_offset: self.physical_row_offset,
+        }
+    }
+}
+
+/// One row borrowed from a payload or an owned spec: what the row
+/// invariant checks actually read.
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkRowRef<'a> {
+    pub code: &'a [u8],
+    pub bias: f32,
+    pub multiplier: f32,
+    pub file_id: LocalFileId,
+    pub physical_row_offset: PhysicalRowOffset,
 }
 
 /// A parsed chunk's decoded rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkData {
-    pub chunk_id: u32,
-    pub cluster_id: u32,
+    pub chunk_id: ChunkId,
+    pub cluster_id: LocalClusterId,
     pub cluster_row_start: u64,
     pub row_count: u32,
     /// `row_count * code_len` row-major sign bytes.
@@ -769,7 +796,7 @@ pub struct ChunkData {
     pub bias: Vec<f32>,
     pub multiplier: Vec<f32>,
     /// `(file_id, physical_row_offset)` per row.
-    pub locators: Vec<(u32, u32)>,
+    pub locators: Vec<(LocalFileId, PhysicalRowOffset)>,
 }
 
 /// The computed sub-section layout of one chunk payload, all values in
@@ -852,7 +879,7 @@ pub fn chunk_payload_len(row_count: u32, dimension: u32) -> Result<u64, TidxErro
 /// Overflow in the layout arithmetic, a `row_count` beyond `u32`, or an
 /// empty row set.
 pub fn build_chunk_payload(
-    cluster_id: u32,
+    cluster_id: LocalClusterId,
     cluster_row_start: u64,
     rows: &[ChunkRowSpec],
     dimension: u32,
@@ -892,13 +919,13 @@ pub fn build_chunk_payload(
 /// writer patches in.
 fn write_chunk_header_fields(
     payload: &mut [u8],
-    cluster_id: u32,
+    cluster_id: LocalClusterId,
     cluster_row_start: u64,
     row_count: u32,
     payload_len: u64,
 ) -> Result<(), TidxError> {
     payload[0..4].copy_from_slice(&0u32.to_le_bytes());
-    payload[4..8].copy_from_slice(&cluster_id.to_le_bytes());
+    payload[4..8].copy_from_slice(&cluster_id.get().to_le_bytes());
     payload[8..12].copy_from_slice(&row_count.to_le_bytes());
     let subsection_count = u16::try_from(VECTOR_SUBSECTIONS.len())
         .map_err(|_| TidxError::Overflow("sub-section count"))?;
@@ -1019,9 +1046,9 @@ fn copy_chunk_rows(
         payload[multiplier_base..multiplier_base + 4]
             .copy_from_slice(&row.multiplier.to_le_bytes());
         let locator_base = locators_off + index * 8;
-        payload[locator_base..locator_base + 4].copy_from_slice(&row.file_id.to_le_bytes());
+        payload[locator_base..locator_base + 4].copy_from_slice(&row.file_id.get().to_le_bytes());
         payload[locator_base + 4..locator_base + 8]
-            .copy_from_slice(&row.physical_row_offset.to_le_bytes());
+            .copy_from_slice(&row.physical_row_offset.get().to_le_bytes());
     }
     Ok(())
 }
@@ -1032,7 +1059,7 @@ fn copy_chunk_rows(
 /// # Errors
 /// Length, tail-bit, factor, metric and locator violations.
 pub fn validate_row(
-    row: &ChunkRowSpec,
+    row: ChunkRowRef<'_>,
     dimension: u32,
     metric: Metric,
     files: &[ManifestFile],
@@ -1072,13 +1099,19 @@ pub fn validate_row(
             "squared-L2 bias is a squared norm and cannot be negative".to_owned(),
         ));
     }
-    let file = files.get(row.file_id as usize).ok_or_else(|| {
-        TidxError::Corrupt(format!("row file_id {} exceeds the manifest", row.file_id))
+    let file_id = usize::try_from(row.file_id.get()).map_err(|_| TidxError::Overflow("file id"))?;
+    let file = files.get(file_id).ok_or_else(|| {
+        TidxError::Corrupt(format!(
+            "row file_id {} exceeds the manifest",
+            row.file_id.get()
+        ))
     })?;
-    if u64::from(row.physical_row_offset) >= file.physical_row_count {
+    if u64::from(row.physical_row_offset.get()) >= file.physical_row_count {
         return Err(TidxError::Corrupt(format!(
             "row physical offset {} exceeds file {}'s {} physical rows",
-            row.physical_row_offset, file.uri, file.physical_row_count
+            row.physical_row_offset.get(),
+            file.uri,
+            file.physical_row_count
         )));
     }
     Ok(())

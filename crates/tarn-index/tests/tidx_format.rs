@@ -19,7 +19,10 @@ use std::path::PathBuf;
 
 use common::{bitwise_crc32c, resign_chunk_crc, resign_tidx};
 use tarn_index::config::{Metric, Normalization, TransformKind, ZeroVectorPolicy};
-use tarn_index::identity::{IndexGeneration, SegmentId, TrainingId};
+use tarn_index::identity::{
+    ChunkId, GlobalClusterId, IndexGeneration, LocalClusterId, LocalFileId, PhysicalRowOffset,
+    SegmentId, TrainingId,
+};
 use tarn_index::routing::ClusterRouting;
 use tarn_index::tidx::TidxError;
 use tarn_index::tidx::reader::{ReadLimits, SegmentIdentity, TidxReader};
@@ -76,9 +79,29 @@ fn row(code: u8, bias: f32, multiplier: f32, file: u32, offset: u32) -> ChunkRow
         code: vec![code],
         bias,
         multiplier,
-        file_id: file,
-        physical_row_offset: offset,
+        file_id: local_file(file),
+        physical_row_offset: row_offset(offset),
     }
+}
+
+fn local(cluster: u32) -> LocalClusterId {
+    LocalClusterId::new(cluster)
+}
+
+fn global(cluster: u32) -> GlobalClusterId {
+    GlobalClusterId::new(cluster)
+}
+
+fn local_file(file: u32) -> LocalFileId {
+    LocalFileId::new(file)
+}
+
+fn row_offset(offset: u32) -> PhysicalRowOffset {
+    PhysicalRowOffset::new(offset)
+}
+
+fn chunk(id: u32) -> ChunkId {
+    ChunkId::new(id)
 }
 
 fn fixture_chunks() -> Vec<EncodedChunk> {
@@ -88,7 +111,7 @@ fn fixture_chunks() -> Vec<EncodedChunk> {
         // Cluster 4 (local 0), chunk 0: three rows, one of them an exact
         // zero residual (multiplier 0, clear code, zero L2 bias).
         EncodedChunk {
-            cluster: 0,
+            cluster: local(0),
             rows: vec![
                 row(0b0001_0101, 1.5, 2.0, 0, 10),
                 row(0b0000_1010, 2.5, 3.0, 0, 11),
@@ -97,21 +120,21 @@ fn fixture_chunks() -> Vec<EncodedChunk> {
         },
         // Cluster 4 (local 0), chunk 1.
         EncodedChunk {
-            cluster: 0,
+            cluster: local(0),
             rows: vec![row(0b0000_0001, 0.5, 1.0, 0, 13)],
         },
         // Cluster 5 (local 1), chunk 2.
         EncodedChunk {
-            cluster: 1,
+            cluster: local(1),
             rows: vec![row(0b0000_0110, 4.5, 5.0, 0, 99)],
         },
         // Clusters 6 and 7 (local 2, 3) are empty.
         EncodedChunk {
-            cluster: 2,
+            cluster: local(2),
             rows: vec![],
         },
         EncodedChunk {
-            cluster: 3,
+            cluster: local(3),
             rows: vec![],
         },
     ]
@@ -327,22 +350,22 @@ fn reader_accepts_the_committed_fixture_and_decodes_everything() {
     assert_eq!(manifest[0].sequence_number, 7);
     let clusters = reader.cluster_directory();
     assert_eq!(clusters.len(), 4);
-    assert_eq!(clusters[0].global_cluster_id, 4);
-    assert_eq!(clusters[0].first_chunk_id, 0);
+    assert_eq!(clusters[0].global_cluster_id, global(4));
+    assert_eq!(clusters[0].first_chunk_id, chunk(0));
     assert_eq!(clusters[0].chunk_count, 2);
     assert_eq!(clusters[0].vector_count, 4);
-    assert_eq!(clusters[1].global_cluster_id, 5);
+    assert_eq!(clusters[1].global_cluster_id, global(5));
     assert_eq!(clusters[1].chunk_count, 1);
     // Empty local clusters use the zero convention for chunk and vector
     // counts; the global cluster id stays the interval's id.
     for cluster in &clusters[2..4] {
-        assert_eq!(cluster.first_chunk_id, 0);
+        assert_eq!(cluster.first_chunk_id, chunk(0));
         assert_eq!(cluster.chunk_count, 0);
         assert_eq!(cluster.vector_count, 0);
     }
     // Global cluster ids continue the interval: 4, 5, 6, 7.
     for (index, cluster) in clusters.iter().enumerate() {
-        assert_eq!(cluster.global_cluster_id, 4 + index as u32);
+        assert_eq!(cluster.global_cluster_id, global(4 + index as u32));
     }
     let chunks = reader.chunk_directory();
     assert_eq!(chunks.len(), 3);
@@ -351,7 +374,7 @@ fn reader_accepts_the_committed_fixture_and_decodes_everything() {
     assert_eq!(chunks[0].stored_len, 4_096);
     assert_eq!(chunks[1].offset, 8_192);
     assert_eq!(chunks[1].cluster_row_start, 3);
-    assert_eq!(chunks[2].cluster_id, 1); // local id of global cluster 5
+    assert_eq!(chunks[2].cluster_id, local(1)); // local id of global cluster 5
     // Rotation and centroids decode to the spec values.
     let identity = reader.transform().unwrap();
     for (index, &value) in identity.iter().enumerate() {
@@ -364,18 +387,25 @@ fn reader_accepts_the_committed_fixture_and_decodes_everything() {
         .collect();
     assert_eq!(reader.centroids().unwrap(), expected_centroids);
     // Chunk rows round-trip: codes, factors, locators.
-    let first = reader.read_chunk(0).unwrap();
+    let first = reader.read_chunk(chunk(0)).unwrap();
     assert_eq!(first.row_count, 3);
-    assert_eq!(first.cluster_id, 0); // local id of global cluster 4
+    assert_eq!(first.cluster_id, local(0)); // local id of global cluster 4
     assert_eq!(first.cluster_row_start, 0);
     assert_eq!(first.codes, vec![0b0001_0101, 0b0000_1010, 0b0000_0000]);
     assert_eq!(first.bias, vec![1.5, 2.5, 0.0]);
     assert_eq!(first.multiplier, vec![2.0, 3.0, 0.0]);
-    assert_eq!(first.locators, vec![(0, 10), (0, 11), (0, 12)]);
-    let second = reader.read_chunk(1).unwrap();
+    assert_eq!(
+        first.locators,
+        vec![
+            (local_file(0), row_offset(10)),
+            (local_file(0), row_offset(11)),
+            (local_file(0), row_offset(12)),
+        ]
+    );
+    let second = reader.read_chunk(chunk(1)).unwrap();
     assert_eq!(second.cluster_row_start, 3);
-    assert_eq!(second.locators, vec![(0, 13)]);
-    let third = reader.read_chunk(2).unwrap();
+    assert_eq!(second.locators, vec![(local_file(0), row_offset(13))]);
+    let third = reader.read_chunk(chunk(2)).unwrap();
     assert_eq!(third.codes, vec![0b0000_0110]);
     // The whole-object publish gate passes.
     reader.verify().expect("pristine fixture verifies");
@@ -396,14 +426,14 @@ fn payload_corruption_is_detected_per_chunk_and_section() {
     )
     .expect("structure intact");
     assert!(matches!(
-        reader.read_chunk(0).unwrap_err(),
+        reader.read_chunk(chunk(0)).unwrap_err(),
         TidxError::Checksum {
             location: "chunk payload",
             ..
         }
     ));
     // Other chunks still read.
-    assert!(reader.read_chunk(2).is_ok());
+    assert!(reader.read_chunk(chunk(2)).is_ok());
     // Flip a byte inside the VectorConfig section: open fails on the
     // section checksum.
     let mut corrupted = bytes.clone();
@@ -645,7 +675,7 @@ fn structural_tampering_is_caught_after_resigning() {
     )
     .expect("structure stays valid");
     assert!(matches!(
-        reader.read_chunk(0).unwrap_err(),
+        reader.read_chunk(chunk(0)).unwrap_err(),
         TidxError::Corrupt(detail) if detail.contains("tail bits")
     ));
 }
@@ -699,7 +729,7 @@ fn resource_limits_reject_valid_but_oversized_objects() {
     };
     let reader = TidxReader::open(&bytes, &fixture_identity(bytes.len() as u64), limits).unwrap();
     assert!(matches!(
-        reader.read_chunk(0).unwrap_err(),
+        reader.read_chunk(chunk(0)).unwrap_err(),
         TidxError::Limit(_)
     ));
 }
@@ -712,7 +742,7 @@ fn writer_rejects_invalid_input() {
     assert!(
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 2,
+                cluster: local(2),
                 rows: vec![row(1, 1.0, 1.0, 0, 0)]
             })
             .is_err()
@@ -732,7 +762,7 @@ fn writer_rejects_invalid_input() {
     for cluster in 0..4u32 {
         writer
             .write_chunk(&EncodedChunk {
-                cluster,
+                cluster: local(cluster),
                 rows: vec![],
             })
             .unwrap();
@@ -747,7 +777,7 @@ fn writer_rejects_invalid_input() {
     assert!(
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(1, 1.0, 1.0, 0, 1_000)],
             })
             .is_err()
@@ -758,7 +788,7 @@ fn writer_rejects_invalid_input() {
     assert!(
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(1, 1.0, 1.0, 3, 0)],
             })
             .is_err()
@@ -769,7 +799,7 @@ fn writer_rejects_invalid_input() {
     assert!(
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(1, -1.0, 1.0, 0, 0)],
             })
             .is_err()
@@ -780,13 +810,13 @@ fn writer_rejects_invalid_input() {
     assert!(
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![ChunkRowSpec {
                     code: vec![1, 2],
                     bias: 1.0,
                     multiplier: 1.0,
-                    file_id: 0,
-                    physical_row_offset: 0,
+                    file_id: local_file(0),
+                    physical_row_offset: row_offset(0),
                 }],
             })
             .is_err()
@@ -850,20 +880,20 @@ fn scores_survive_the_write_read_cycle() {
             SegmentWriter::new(&mut sink, fixture_spec(), WriterLimits::default()).unwrap();
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![ChunkRowSpec {
                     code: encoded.sign_bits().to_vec(),
                     bias,
                     multiplier,
-                    file_id: 0,
-                    physical_row_offset: 5,
+                    file_id: local_file(0),
+                    physical_row_offset: row_offset(5),
                 }],
             })
             .unwrap();
         for cluster in 1..4u32 {
             writer
                 .write_chunk(&EncodedChunk {
-                    cluster,
+                    cluster: local(cluster),
                     rows: vec![],
                 })
                 .unwrap();
@@ -877,7 +907,7 @@ fn scores_survive_the_write_read_cycle() {
         ReadLimits::default(),
     )
     .unwrap();
-    let chunk = reader.read_chunk(0).unwrap();
+    let chunk = reader.read_chunk(chunk(0)).unwrap();
     assert_eq!(chunk.row_count, 1);
     // Restore the context from the *read-back* artifact and score.
     let restored_quantizer = restored_training.quantizer(4).unwrap();
@@ -1062,7 +1092,7 @@ fn limit_rejection_keeps_the_chunk_id_for_the_retry() {
         let mut writer = SegmentWriter::new(&mut sink, unit_spec(), limits).unwrap();
         let error = writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![
                     row(0b0000_0001, 1.0, 2.0, 0, 0),
                     row(0b0000_0000, 0.5, 3.0, 0, 1),
@@ -1072,7 +1102,7 @@ fn limit_rejection_keeps_the_chunk_id_for_the_retry() {
         assert!(matches!(error, TidxError::Limit(_)), "{error}");
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
             })
             .expect("the retry carries the same state as a fresh writer");
@@ -1087,9 +1117,11 @@ fn limit_rejection_keeps_the_chunk_id_for_the_retry() {
     reader
         .verify()
         .expect("the retried object verifies end to end");
-    let chunk = reader.read_chunk(0).expect("chunk 0 exists and reads");
+    let chunk = reader
+        .read_chunk(chunk(0))
+        .expect("chunk 0 exists and reads");
     assert_eq!(chunk.row_count, 1);
-    assert_eq!(chunk.locators, vec![(0, 0)]);
+    assert_eq!(chunk.locators, vec![(local_file(0), row_offset(0))]);
 }
 
 /// Row-invariant and ordering rejections are recoverable: they must leave
@@ -1104,7 +1136,7 @@ fn recoverable_input_failures_leave_the_writer_untouched() {
         // Cluster ids start at 0.
         let error = writer
             .write_chunk(&EncodedChunk {
-                cluster: 1,
+                cluster: local(1),
                 rows: vec![row(1, 1.0, 1.0, 0, 0)],
             })
             .unwrap_err();
@@ -1112,7 +1144,7 @@ fn recoverable_input_failures_leave_the_writer_untouched() {
         // A locator beyond the manifest's row range.
         let error = writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(1, 1.0, 1.0, 0, 1_000)],
             })
             .unwrap_err();
@@ -1120,13 +1152,13 @@ fn recoverable_input_failures_leave_the_writer_untouched() {
         // A wrong code length.
         let error = writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![ChunkRowSpec {
                     code: vec![1, 2],
                     bias: 1.0,
                     multiplier: 1.0,
-                    file_id: 0,
-                    physical_row_offset: 0,
+                    file_id: local_file(0),
+                    physical_row_offset: row_offset(0),
                 }],
             })
             .unwrap_err();
@@ -1134,7 +1166,7 @@ fn recoverable_input_failures_leave_the_writer_untouched() {
         // The corrected retry writes chunk 0 as the first chunk.
         writer
             .write_chunk(&EncodedChunk {
-                cluster: 0,
+                cluster: local(0),
                 rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
             })
             .unwrap();
@@ -1149,7 +1181,7 @@ fn recoverable_input_failures_leave_the_writer_untouched() {
     reader
         .verify()
         .expect("the corrected object verifies end to end");
-    assert_eq!(reader.read_chunk(0).unwrap().row_count, 1);
+    assert_eq!(reader.read_chunk(chunk(0)).unwrap().row_count, 1);
 }
 
 /// A sink failure mid-chunk is unrecoverable: the object may be partially
@@ -1166,7 +1198,7 @@ fn sink_failure_poisons_the_writer() {
     let mut writer = SegmentWriter::new(&mut sink, unit_spec(), WriterLimits::default()).unwrap();
     let error = writer
         .write_chunk(&EncodedChunk {
-            cluster: 0,
+            cluster: local(0),
             rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
         })
         .unwrap_err();
@@ -1183,7 +1215,7 @@ fn sink_failure_poisons_the_writer() {
     // Even a trivial empty-cluster declaration is refused after the poison.
     let error = writer
         .write_chunk(&EncodedChunk {
-            cluster: 0,
+            cluster: local(0),
             rows: vec![],
         })
         .unwrap_err();

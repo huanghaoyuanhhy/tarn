@@ -15,7 +15,9 @@
 
 use crate::config::{Metric, Normalization, TransformKind, ZeroVectorPolicy};
 use crate::crc32c::Crc32c;
-use crate::identity::{IndexGeneration, SegmentId, TrainingId};
+use crate::identity::{
+    ChunkId, GlobalClusterId, IndexGeneration, LocalClusterId, SegmentId, TrainingId,
+};
 use crate::routing::ClusterRouting;
 
 use super::records::{
@@ -73,7 +75,7 @@ impl Default for WriterLimits {
 #[derive(Clone, Debug, PartialEq)]
 pub struct EncodedChunk {
     /// Local cluster id in `[0, K_local)`.
-    pub cluster: u32,
+    pub cluster: LocalClusterId,
     pub rows: Vec<ChunkRowSpec>,
 }
 
@@ -98,7 +100,7 @@ pub struct SegmentWriter<W: std::io::Write> {
     interval_len: u32,
     limits: WriterLimits,
     chunks: Vec<ChunkDirEntry>,
-    current_cluster: Option<u32>,
+    current_cluster: Option<LocalClusterId>,
     cluster_row_start: u64,
     total_vectors: u64,
     next_chunk_id: u32,
@@ -233,7 +235,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         // Ordering validation reads the state without mutating it.
         let advancing = match self.current_cluster {
             None => {
-                if chunk.cluster != 0 {
+                if chunk.cluster.get() != 0 {
                     return Err(TidxError::Corrupt(format!(
                         "clusters start at local id 0, found {}",
                         chunk.cluster
@@ -243,7 +245,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
             }
             Some(current) if chunk.cluster == current => false,
             Some(current) => {
-                if chunk.cluster != current + 1 {
+                if chunk.cluster.get() != current.get() + 1 {
                     return Err(TidxError::Corrupt(format!(
                         "clusters advance by one: {} -> {}",
                         current, chunk.cluster
@@ -262,7 +264,12 @@ impl<W: std::io::Write> SegmentWriter<W> {
             return Ok(());
         }
         for row in &chunk.rows {
-            validate_row(row, self.spec.dimension, self.spec.metric, &self.spec.files)?;
+            validate_row(
+                row.row_ref(),
+                self.spec.dimension,
+                self.spec.metric,
+                &self.spec.files,
+            )?;
         }
         // Compute the payload layout and check every limit and overflow
         // before allocating the payload: a failure here must not consume a
@@ -315,7 +322,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         self.next_chunk_id = next_chunk_id;
         self.total_vectors = total_vectors;
         self.chunks.push(ChunkDirEntry {
-            chunk_id,
+            chunk_id: ChunkId::new(chunk_id),
             cluster_id: chunk.cluster,
             cluster_row_start: row_start,
             row_count,
@@ -344,7 +351,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
                     .to_owned(),
             });
         }
-        if self.current_cluster != Some(self.interval_len - 1) {
+        if self.current_cluster != Some(LocalClusterId::new(self.interval_len - 1)) {
             return Err(TidxError::Corrupt(format!(
                 "clusters not fully written: {:?}/{}",
                 self.current_cluster, self.interval_len
@@ -472,44 +479,51 @@ impl<W: std::io::Write> SegmentWriter<W> {
     }
 
     /// The cluster directory entries, empty clusters using the zero
-    /// convention.
+    /// convention. Chunks arrive cluster by cluster, so one cursor walks
+    /// the directory once; a leftover chunk means the grouping invariant
+    /// was broken.
     fn cluster_entries(&self) -> Result<Vec<ClusterDirEntry>, TidxError> {
         let mut cluster_entries = Vec::with_capacity(self.interval_len as usize);
+        let mut cursor = 0usize;
         for local in 0..self.interval_len {
-            let global = self.interval_start + local;
-            let count = self
-                .chunks
-                .iter()
-                .filter(|entry| entry.cluster_id == local)
-                .count();
-            let chunk_count =
-                u32::try_from(count).map_err(|_| TidxError::Overflow("cluster chunk count"))?;
+            let first = cursor;
+            let mut vector_count = 0u64;
+            while let Some(entry) = self.chunks.get(cursor) {
+                if entry.cluster_id.get() != local {
+                    break;
+                }
+                vector_count = vector_count
+                    .checked_add(u64::from(entry.row_count))
+                    .ok_or(TidxError::Overflow("cluster vector count"))?;
+                cursor += 1;
+            }
+            let global_cluster_id = GlobalClusterId::new(
+                self.interval_start
+                    .checked_add(local)
+                    .ok_or(TidxError::Overflow("global cluster id"))?,
+            );
+            let chunk_count = u32::try_from(cursor - first)
+                .map_err(|_| TidxError::Overflow("cluster chunk count"))?;
             if chunk_count == 0 {
                 cluster_entries.push(ClusterDirEntry {
-                    global_cluster_id: global,
+                    global_cluster_id,
                     ..ClusterDirEntry::EMPTY
                 });
             } else {
-                let first = self
-                    .chunks
-                    .iter()
-                    .position(|entry| entry.cluster_id == local)
-                    .expect("count above proves presence");
                 let first_chunk_id =
                     u32::try_from(first).map_err(|_| TidxError::Overflow("first chunk id"))?;
-                let vector_count: u64 = self
-                    .chunks
-                    .iter()
-                    .filter(|entry| entry.cluster_id == local)
-                    .map(|entry| u64::from(entry.row_count))
-                    .sum();
                 cluster_entries.push(ClusterDirEntry {
-                    global_cluster_id: global,
-                    first_chunk_id,
+                    global_cluster_id,
+                    first_chunk_id: ChunkId::new(first_chunk_id),
                     chunk_count,
                     vector_count,
                 });
             }
+        }
+        if cursor != self.chunks.len() {
+            return Err(TidxError::Corrupt(
+                "chunk directory is not grouped by ascending local cluster".to_owned(),
+            ));
         }
         Ok(cluster_entries)
     }
