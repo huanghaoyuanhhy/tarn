@@ -405,15 +405,15 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
     let mut rng = SplitMix64::new(seed ^ 0x4B4D_4541_4E53); // "KMEANS"
     let mut init = crate::rng::seeded_subset(&mut rng, vectors.len(), k);
     init.sort_unstable();
-    let mut centroids: Vec<Vec<f64>> = init
-        .iter()
-        .map(|&index| {
-            vectors[index]
-                .iter()
-                .map(|&value| f64::from(value))
-                .collect()
-        })
-        .collect();
+    // One flat `k × dimension` f64 table: centroid `c` is the contiguous
+    // stride slice `c * dimension ..`. The arithmetic per centroid is
+    // unchanged — the same slice, visited in the same lane order — so the
+    // frozen parameters stay bit-identical; only the pointer chase through
+    // `k` separate allocations goes away.
+    let mut centroids: Vec<f64> = Vec::with_capacity(k * dimension);
+    for &index in &init {
+        centroids.extend(vectors[index].iter().map(|&value| f64::from(value)));
+    }
 
     let mut assignments = vec![usize::MAX; vectors.len()];
     let mut iterations = 0u32;
@@ -424,13 +424,12 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
         // instead of inside the (row, cluster) pair loop that would repeat
         // it `vectors.len()` times. Same ascending `f64` expression, so the
         // same score.
-        let norms: Vec<f64> = centroids
-            .iter()
-            .map(|centroid| squared_norm(centroid))
+        let norms: Vec<f64> = (0..k)
+            .map(|cluster| squared_norm(&centroids[cluster * dimension..(cluster + 1) * dimension]))
             .collect();
         let mut changed = false;
         for (row, vector) in vectors.iter().enumerate() {
-            let best = nearest_centroid(vector, &centroids, &norms, metric);
+            let best = nearest_centroid(vector, &centroids, dimension, &norms, metric);
             if assignments[row] != best {
                 assignments[row] = best;
                 changed = true;
@@ -441,28 +440,32 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
         }
         // Means in f64; empty clusters are split off the largest cluster
         // below instead of keeping a centroid no point chose.
-        let mut sums = vec![vec![0.0_f64; dimension]; k];
+        let mut sums = vec![0.0_f64; k * dimension];
         let mut counts = vec![0_usize; k];
         for (vector, &cluster) in vectors.iter().zip(&assignments) {
             counts[cluster] += 1;
-            for (sum, &value) in sums[cluster].iter_mut().zip(vector) {
+            let offset = cluster * dimension;
+            for (sum, &value) in sums[offset..offset + dimension].iter_mut().zip(vector) {
                 *sum += f64::from(value);
             }
         }
-        for (cluster, centroid) in centroids.iter_mut().enumerate() {
-            if counts[cluster] == 0 {
+        for (cluster, &count) in counts.iter().enumerate() {
+            if count == 0 {
                 continue;
             }
-            *centroid = sums[cluster]
-                .iter()
-                .map(|sum| sum / counts[cluster] as f64)
-                .collect();
+            let offset = cluster * dimension;
+            let count = count as f64;
+            for (centroid, sum) in centroids[offset..offset + dimension]
+                .iter_mut()
+                .zip(&sums[offset..offset + dimension])
+            {
+                *centroid = sum / count;
+            }
         }
-        empty_cluster_splits += split_empty_clusters(&mut centroids, &mut counts);
+        empty_cluster_splits += split_empty_clusters(&mut centroids, dimension, &mut counts);
     }
     let flat = centroids
         .into_iter()
-        .flatten()
         .map(|value| {
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -498,9 +501,9 @@ const SPLIT_PERTURBATION: f64 = 1.0 / 1024.0;
 /// (design §6), just not free.
 ///
 /// Returns the number of splits performed.
-fn split_empty_clusters(centroids: &mut [Vec<f64>], counts: &mut [usize]) -> u32 {
+fn split_empty_clusters(centroids: &mut [f64], dimension: usize, counts: &mut [usize]) -> u32 {
     let mut splits = 0;
-    for empty in 0..centroids.len() {
+    for empty in 0..counts.len() {
         if counts[empty] != 0 {
             continue;
         }
@@ -509,15 +512,17 @@ fn split_empty_clusters(centroids: &mut [Vec<f64>], counts: &mut [usize]) -> u32
             // one of them into the empty cell.
             break;
         };
-        let source = centroids[donor].clone();
-        for (coordinate, value) in source.iter().enumerate() {
+        let empty_offset = empty * dimension;
+        let donor_offset = donor * dimension;
+        let source = centroids[donor_offset..donor_offset + dimension].to_vec();
+        for (coordinate, &value) in source.iter().enumerate() {
             let (child_scale, donor_scale) = if coordinate % 2 == 0 {
                 (1.0 + SPLIT_PERTURBATION, 1.0 - SPLIT_PERTURBATION)
             } else {
                 (1.0 - SPLIT_PERTURBATION, 1.0 + SPLIT_PERTURBATION)
             };
-            centroids[empty][coordinate] = value * child_scale;
-            centroids[donor][coordinate] = value * donor_scale;
+            centroids[empty_offset + coordinate] = value * child_scale;
+            centroids[donor_offset + coordinate] = value * donor_scale;
         }
         // Assume an even split of the donor, as FAISS does; the next
         // assignment recounts from the real assignments.
@@ -549,13 +554,18 @@ fn largest_donor(counts: &[usize]) -> Option<usize> {
 /// the lowest cluster id on exact ties.
 fn nearest_centroid(
     vector: &[f32],
-    centroids: &[Vec<f64>],
+    centroids: &[f64],
+    dimension: usize,
     norms: &[f64],
     metric: IndexMetric,
 ) -> usize {
+    if dimension == 0 {
+        // Every score is the same; the lowest id wins, as in the loop below.
+        return 0;
+    }
     let mut best = 0usize;
     let mut best_score = f64::NEG_INFINITY;
-    for (cluster, centroid) in centroids.iter().enumerate() {
+    for (cluster, centroid) in centroids.chunks_exact(dimension).enumerate() {
         let dot = dot(vector, centroid);
         let score = match metric {
             IndexMetric::SquaredL2 => 2.0 * dot - norms[cluster],
@@ -832,25 +842,25 @@ mod tests {
     fn ip_assignment_uses_the_dot_product() {
         // Plain IP retains norms: the nearest centroid by dot product is
         // the longest one pointing the same way, which L2 would reject.
-        let centroids = vec![vec![1.0, 0.0], vec![3.0, 0.0]];
-        let norms: Vec<f64> = centroids.iter().map(|c| squared_norm(c)).collect();
+        let centroids = [1.0, 0.0, 3.0, 0.0];
+        let norms = [1.0, 9.0];
         let vector = vec![1.0, 0.0];
         assert_eq!(
-            nearest_centroid(&vector, &centroids, &norms, IndexMetric::InnerProduct),
+            nearest_centroid(&vector, &centroids, 2, &norms, IndexMetric::InnerProduct),
             1
         );
         assert_eq!(
-            nearest_centroid(&vector, &centroids, &norms, IndexMetric::SquaredL2),
+            nearest_centroid(&vector, &centroids, 2, &norms, IndexMetric::SquaredL2),
             0
         );
     }
 
     #[test]
     fn ties_go_to_the_lowest_cluster_id() {
-        let centroids = vec![vec![1.0, 0.0], vec![1.0, 0.0]];
-        let norms: Vec<f64> = centroids.iter().map(|c| squared_norm(c)).collect();
+        let centroids = [1.0, 0.0, 1.0, 0.0];
+        let norms = [1.0, 1.0];
         assert_eq!(
-            nearest_centroid(&[1.0, 0.0], &centroids, &norms, IndexMetric::SquaredL2),
+            nearest_centroid(&[1.0, 0.0], &centroids, 2, &norms, IndexMetric::SquaredL2),
             0
         );
     }
@@ -864,25 +874,25 @@ mod tests {
     #[test]
     fn empty_cluster_split_copies_perturbs_and_halves_the_largest_donor() {
         let mut centroids = vec![
-            vec![8.0, 20.0, -4.0], // seven points: the donor
-            vec![-1.0, 2.0, 3.0],  // two points: the runner-up
-            vec![0.5, 0.5, 0.5],   // empty: overwritten
+            8.0, 20.0, -4.0, // seven points: the donor
+            -1.0, 2.0, 3.0, // two points: the runner-up
+            0.5, 0.5, 0.5, // empty: overwritten
         ];
         let mut counts = vec![7usize, 2, 0];
-        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 1);
+        assert_eq!(split_empty_clusters(&mut centroids, 3, &mut counts), 1);
         assert_eq!(counts, vec![4, 2, 3], "the donor's seven points split 3/4");
         let eps = SPLIT_PERTURBATION;
         assert_eq!(
-            centroids[2],
-            vec![8.0 * (1.0 + eps), 20.0 * (1.0 - eps), -4.0 * (1.0 + eps)]
+            &centroids[6..9],
+            &[8.0 * (1.0 + eps), 20.0 * (1.0 - eps), -4.0 * (1.0 + eps)]
         );
         assert_eq!(
-            centroids[0],
-            vec![8.0 * (1.0 - eps), 20.0 * (1.0 + eps), -4.0 * (1.0 - eps)]
+            &centroids[0..3],
+            &[8.0 * (1.0 - eps), 20.0 * (1.0 + eps), -4.0 * (1.0 - eps)]
         );
         assert_eq!(
-            centroids[1],
-            vec![-1.0, 2.0, 3.0],
+            &centroids[3..6],
+            &[-1.0, 2.0, 3.0],
             "the runner-up is untouched"
         );
     }
@@ -893,10 +903,10 @@ mod tests {
     /// with an `n > k` assertion; the artifact's empties stay legal).
     #[test]
     fn no_donor_with_two_points_leaves_the_empty_cluster_alone() {
-        let mut centroids = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+        let mut centroids = vec![1.0, 2.0, 3.0, 4.0];
         let mut counts = vec![1usize, 0];
-        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 0);
-        assert_eq!(centroids, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(split_empty_clusters(&mut centroids, 2, &mut counts), 0);
+        assert_eq!(centroids, vec![1.0, 2.0, 3.0, 4.0]);
         assert_eq!(counts, vec![1, 0]);
     }
 
@@ -907,15 +917,15 @@ mod tests {
     /// updates `counts` at all.
     #[test]
     fn successive_splits_halve_the_donor_count() {
-        let mut centroids = vec![vec![10.0], vec![20.0], vec![0.0], vec![0.0]];
+        let mut centroids = vec![10.0, 20.0, 0.0, 0.0];
         let mut counts = vec![8usize, 4, 0, 0];
-        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 2);
+        assert_eq!(split_empty_clusters(&mut centroids, 1, &mut counts), 2);
         let eps = SPLIT_PERTURBATION;
         assert_eq!(counts, vec![2, 4, 4, 2], "8/2 = 4, then 4/2 = 2");
-        assert_eq!(centroids[2], vec![10.0 * (1.0 + eps)]);
-        assert_eq!(centroids[3], vec![10.0 * (1.0 - eps) * (1.0 + eps)]);
-        assert_eq!(centroids[0], vec![10.0 * (1.0 - eps) * (1.0 - eps)]);
-        assert_eq!(centroids[1], vec![20.0], "the runner-up never donates");
+        assert_eq!(centroids[2], 10.0 * (1.0 + eps));
+        assert_eq!(centroids[3], 10.0 * (1.0 - eps) * (1.0 + eps));
+        assert_eq!(centroids[0], 10.0 * (1.0 - eps) * (1.0 - eps));
+        assert_eq!(centroids[1], 20.0, "the runner-up never donates");
     }
 
     /// The split is wired into the loop, not just available: eight identical
