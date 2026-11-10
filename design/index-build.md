@@ -10,11 +10,14 @@ These are design contracts. Phase 1 of §15 is implemented in
 `RANGE_UNIFORM` routing, immutable identities, the frozen training-artifact
 and spill encodings, and the minimal pure-vector TIDX writer/reader with
 fixed-format fixtures and the phase-1 feasibility experiment. Phase 2 has
-landed its first slice — the durable build plan and the §4.1 revision gate
-in `tarn-index-build` (plan capture and immutable persistence, load validation,
-and recovery). The server binary only adapts its one-shot Mount/Source/table
-resolution to the library's `BuildResolver` seam, while the sampled trainer,
-Map/Reduce orchestration,
+landed two slices in `tarn-index-build` — the durable build plan with the
+§4.1 revision gate (plan capture, immutable persistence, load validation,
+recovery), and the first real execution chain from plan capture to training
+completion: budgeted sampling over the pinned snapshot, the deterministic
+trainer behind §5/§6, frozen training artifacts plus per-attempt completion
+records, and the single-process Driver with revision gates, cooperative
+cancellation and record-driven recovery. The root binary exposes the chain
+through `tarn index-build` / `tarn index-resume`. Map/Reduce orchestration,
 acceptance manifests, CAS publication, and the query path remain future
 phases; the phase table below marks what landed.
 
@@ -125,6 +128,38 @@ Plan and manifests support restart without a daemon. Status is not a second
 publication authority. Local samples, sorting runs, and temporary TIDX files are
 disposable; accepted object-store spills are durable until safe reclamation. No
 separate binary cluster-route artifact is produced.
+
+The single-process coordination protocol (implemented for the Stage 0→1
+chain in `tarn-index-build`) fixes the worker/driver contract the later
+stages reuse:
+
+- Worker persistence order: a worker persists its artifacts first (atomic
+  `create_new` under attempt-unique keys), then its completion record (a
+  second atomic `create_new`), and only then reports success. A crash
+  before the record leaves an orphaned artifact and no record — the stage
+  did not complete, and recovery retries it.
+- Task execution success, artifact acceptance and stage completion are
+  three distinct milestones. The driver accepts a result only after an
+  independent verification of the durable truth (identity, length and
+  checksum for every artifact, read fresh from the store) plus a fresh
+  §4.1 revision gate; a result arriving after invalidation is refused.
+- Dispatch: stage tasks run through a `JoinSet` under a concurrency
+  budget; a stop aborts everything still running and reads nothing that
+  already finished. Long stages poll a `StageCheckpoint` — a cheap
+  cancellation probe per item plus one authoritative revision read per
+  bounded cadence.
+- Recovery: the highest attempt whose completion record validates against
+  its artifacts is accepted without re-running the stage; anything else
+  retries with a fresh attempt and artifact identity. One process drives
+  one instance of one build; no distributed lease is claimed. `status.json`
+  is informational only.
+- Map extends this with: exactly one accepted attempt per task selected
+  after all task results, a frozen accepted manifest reducers consume by
+  descriptor (never by prefix listing), and coverage-filtered acceptance.
+  Reduce adds: one selected completion per ordinal including explicit
+  empties, and outputs identified by the accepted manifest they consumed.
+  Neither stage re-opens the worker persistence order or the acceptance
+  rule.
 
 ## 4. Resolve once and save the plan
 
@@ -292,6 +327,24 @@ coverage from an empty sample. A final generation with no indexed vectors uses
 to contain no indexable rows may appear in `indexed_files` with count zero. Build
 artifacts may retain a training result even when the published generation omits it.
 
+The implemented sampler (Stage 1, `tarn-index-build::sampling`) adopts §5's
+explicitly budgeted row-group policy because the reader cannot decode below a
+column chunk. `ROW_GROUP_PRIORITY_V1` gives every row group of every pinned
+file a seeded priority, takes groups greedily while they fit the row /
+decoded-byte / physical-read budgets, and may trim the final group to a
+seeded random subset of its rows; physical byte accounting stays at the
+chunk level regardless of trimming. Position deletes reuse the scan path's
+URI-match and sequence rule verbatim; NULL vectors follow the scanner's
+validity semantics; wrong-dimension vectors fail the stage explicitly;
+valid vectors with non-finite coordinates are excluded as unencodable and
+counted (their files need whole-file fallback once Map lands). An empty
+usable sample over a nonempty pinned input fails the stage with a
+diagnostic and spends the retry budget; only a zero-`N_plan` input declares
+the scan-only outcome. Sampling budgets are driver-level runtime knobs with
+documented defaults, not plan fields: the plan pins inputs, not the
+resources one run spends reading them, and a resumed run may use different
+budgets (the training artifact, not the sample, is the durable contract).
+
 ## 6. Train and freeze index parameters
 
 The immutable training artifact records at least:
@@ -320,6 +373,25 @@ Freeze actual f32 parameters before encoding, with deterministic tie-breaking su
 as smallest cluster ID. Saving only a seed cannot reconstruct the same transform
 across library versions. Reduce `K` for insufficient accepted samples under §4.2
 or reject an explicit incompatible configuration. Empty clusters remain legal.
+
+The implemented trainer (Stage 1, `tarn-index-build::train`) freezes its
+choices into every artifact's diagnostics JSON: `LLOYDS_V1` — full-batch
+Lloyds k-means over the rotated sample, at most 10 iterations, seeded
+distinct random init from the sample, metric-specific assignment with the
+lowest-cluster-id tie-break, empty clusters keeping their previous centroid,
+f64 accumulation throughout; and `GAUSS_GRAM_SCHMIDT_V1` — a seeded `f64`
+Gaussian matrix orthonormalized by Gram–Schmidt, stored row-major `f32`
+(`TransformKind::DenseF32RowMajor`) and applied as `y[i] = Σ_j R[i][j]·v[j]`
+after metric preprocessing. Metric conventions: L2 assigns by maximizing
+`2·dot(x,c) − ||c||²`; plain IP maximizes `dot(x,c)` and keeps vector norms;
+cosine unit-normalizes every vector before the rotation and trains as IP
+over unit vectors (`Normalization::UnitL2`). Zero-norm vectors cannot be
+normalized and leave the sample as unencodable; all-unencodable samples
+fail explicitly. Insufficient samples reduce the frozen parameters per
+§4.2 (`K = min(plan K, floor_power_of_two(sample))`, `S = min(plan S, K)`);
+the immutable plan record is never rewritten — the completion record
+carries the actual routing, and the finalized-plan object Map consumes is
+a later stage's artifact.
 
 Persist the training artifact and finalized build plan, including actual `K`, `S`
 and routing version, before Map starts. Workers verify these bindings and use the
@@ -783,6 +855,16 @@ still choose:
 These choices preserve one frozen parameter set and routing plan, exactly one
 cluster and segment per indexed row, complete file coverage and atomic publication.
 
+The Stage 0→1 implementation froze its share of these choices with tests
+pinning the behavior: the trainer (`LLOYDS_V1`), the rotation generator
+(`GAUSS_GRAM_SCHMIDT_V1`), the metric-specific assignment rules, the
+sampling policy (`ROW_GROUP_PRIORITY_V1`) with driver-level budget knobs
+(documented defaults), the attempt/artifact identity scheme (per-attempt
+completion records and generation-scoped training keys), and the
+user-facing entry points (`tarn index-build` / `tarn index-resume`).
+Still open: measured budget defaults beyond the documented ones, quality
+gates, retention windows, and the publication API.
+
 ## 15. Implementation phases and exit criteria
 
 Deliver five reviewable milestones. The early implementation can restrict supported
@@ -793,7 +875,7 @@ model, not a weaker file-acceptance or durability model.
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
 | 1. Planning and format (implemented 2026-11) | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader — delivered in `tarn-index` (`plan`, `routing`, `identity`, `training`, `spill`, `tidx` modules) with committed fixtures under `tests/fixtures/` and the phase-1 experiment results in `crates/tarn-index/docs/feasibility.md` | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
-| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
+| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries — the Stage 0→1 chain is implemented (2026-11) in `tarn-index-build`: budgeted row-group sampling, the seeded trainer, frozen training artifacts + per-attempt completion records, the single-process Driver (revision gates, bounded periodic checks, cooperative cancellation, record-driven recovery) with the root binary's `tarn index-build`/`tarn index-resume`; Map/Reduce/validation/publication remain | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
 | 3. ANN query integration | Meta binding, centroid selection, arithmetic routing, Chunk loading/cache, RaBitQ candidate generation, Parquet refinement and supplemental scan merge | Compare row identities, exact refinement and fallback with the scan oracle; report recall separately; corruption/stale bindings/unsupported predicates discard all ANN contributions and scan the complete pinned snapshot |
 | 4. Scalar filtering | Complete dictionaries, dense postings, NULL/NaN masks, three-valued predicate execution and optional cluster pruning | Differential tests for full predicates before candidate truncation; high-cardinality workloads respect actual payload and memory budgets, with explicit capability fallback |
 | 5. Multiple workers and performance | Run existing task contracts across hosts, improve bounded scheduling/transfer and measured hot paths | Cross-host retries/crashes preserve unique coverage and immutable outputs; measure throughput, request counts, I/O amplification, tail latency and resource peaks |

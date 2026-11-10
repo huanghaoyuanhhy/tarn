@@ -394,6 +394,64 @@ impl FileScanner for ParquetFileScanner {
     }
 }
 
+/// One row group's sampling-relevant layout (index build design §5): the
+/// physical row count and the compressed byte size of the vector column's
+/// chunk — the physical-read unit budgeted row-group sampling selects on.
+#[derive(Clone, Copy, Debug)]
+pub struct SampleGroupInfo {
+    pub num_rows: usize,
+    pub vector_chunk_bytes: u64,
+}
+
+/// Read a file's footer once and return, per row group, the row count and
+/// the compressed byte size of the vector column's chunk. The vector column
+/// resolves by its stable field id exactly as the scanner resolves it; a
+/// file whose schema does not carry that id is an explicit error, never an
+/// empty layout pretending there is nothing to sample.
+///
+/// # Errors
+/// Footer read/decode failures and an unresolvable vector field id.
+pub async fn vector_sample_layout(
+    store: &ObjectStore,
+    key: &str,
+    vector_field_id: FieldId,
+) -> Result<Vec<SampleGroupInfo>, ScanError> {
+    let metadata = footer::read_footer(store, key).await?;
+    let index = build_index(&metadata, key)?;
+    let Some(leaf) = index.lists.get(&vector_field_id) else {
+        let detail = if index.id_tagged {
+            format!("file has no vector column for field id {vector_field_id}")
+        } else {
+            format!(
+                "file carries no embedded field ids; vector field {vector_field_id} cannot be resolved"
+            )
+        };
+        return Err(ScanError::Unsupported {
+            key: key.to_owned(),
+            detail,
+        });
+    };
+    let corrupt = |detail: String| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail,
+    };
+    let mut groups = Vec::with_capacity(metadata.num_row_groups());
+    for row_group in metadata.row_groups() {
+        let chunk = row_group
+            .columns()
+            .get(leaf.element)
+            .ok_or_else(|| corrupt(format!("row group lacks column ordinal {}", leaf.element)))?;
+        let compressed = chunk.compressed_size();
+        let compressed = u64::try_from(compressed)
+            .map_err(|_| corrupt(format!("row group declares {compressed} compressed bytes")))?;
+        groups.push(SampleGroupInfo {
+            num_rows: row_count(key, row_group.num_rows())?,
+            vector_chunk_bytes: compressed,
+        });
+    }
+    Ok(groups)
+}
+
 /// Resolve the file's columns by the field ids its footer embeds.
 ///
 /// # Errors

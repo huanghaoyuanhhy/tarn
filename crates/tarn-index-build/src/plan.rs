@@ -556,14 +556,18 @@ impl<R: BuildResolver> IndexBuildService<R> {
                 key: key.clone(),
                 detail: err.to_string(),
             })?;
-        if plan.index_id != index_id {
-            return Err(PlanError::Corrupt {
-                key: key.clone(),
-                detail: format!(
-                    "record claims index_id `{}` but is stored under `{index_id}`",
-                    plan.index_id
-                ),
-            });
+        for (field, stored, requested) in [
+            ("index_id", &plan.index_id, index_id),
+            ("plan_id", &plan.plan_id, plan_id),
+        ] {
+            if stored != requested {
+                return Err(PlanError::Corrupt {
+                    key: key.clone(),
+                    detail: format!(
+                        "record claims {field} `{stored}` but is stored under `{requested}`"
+                    ),
+                });
+            }
         }
         plan.validate().map_err(|detail| PlanError::Corrupt {
             key: key.clone(),
@@ -1315,39 +1319,48 @@ mod tests {
         let corrupt = service.load_plan(INDEX, &plan_id(1)).await.unwrap_err();
         assert!(matches!(corrupt, PlanError::Corrupt { .. }), "{corrupt}");
 
-        let mutate = |mutate: &dyn Fn(&mut Value)| -> Vec<u8> {
+        // Persist a doctored record whose plan_id matches its key, so the
+        // case under test is the first (and only) violated invariant.
+        let mutate_for = |id: &str, mutate: &dyn Fn(&mut Value)| -> Vec<u8> {
             let mut value = serde_json::to_value(&captured.record).unwrap();
+            value["plan_id"] = json!(id);
             mutate(&mut value);
             serde_json::to_vec(&value).unwrap()
         };
         // Broken input_file_id mapping.
-        let bytes = mutate(&|value| value["input_files"][0]["input_file_id"] = json!(7));
-        persist(&service, INDEX, &plan_id(2), &bytes).await;
-        let err = service.load_plan(INDEX, &plan_id(2)).await.unwrap_err();
+        let id = plan_id(2);
+        let bytes = mutate_for(&id, &|value| {
+            value["input_files"][0]["input_file_id"] = json!(7);
+        });
+        persist(&service, INDEX, &id, &bytes).await;
+        let err = service.load_plan(INDEX, &id).await.unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("input_file_id")),
             "{err}"
         );
         // Vector identity contradicting the pinned schema.
-        let bytes = mutate(&|value| value["vector_field_id"] = json!(99));
-        persist(&service, INDEX, &plan_id(3), &bytes).await;
-        let err = service.load_plan(INDEX, &plan_id(3)).await.unwrap_err();
+        let id = plan_id(3);
+        let bytes = mutate_for(&id, &|value| value["vector_field_id"] = json!(99));
+        persist(&service, INDEX, &id, &bytes).await;
+        let err = service.load_plan(INDEX, &id).await.unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("vector_field_id")),
             "{err}"
         );
         // A plan id that is not a UUID.
-        let bytes = mutate(&|value| value["plan_id"] = json!("deadbeef"));
-        persist(&service, INDEX, &plan_id(4), &bytes).await;
-        let err = service.load_plan(INDEX, &plan_id(4)).await.unwrap_err();
+        let id = plan_id(4);
+        let bytes = mutate_for(&id, &|value| value["plan_id"] = json!("deadbeef"));
+        persist(&service, INDEX, &id, &bytes).await;
+        let err = service.load_plan(INDEX, &id).await.unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("plan_id")),
             "{err}"
         );
         // n_plan inconsistent with the pinned files.
-        let bytes = mutate(&|value| value["n_plan"] = json!(999));
-        persist(&service, INDEX, &plan_id(5), &bytes).await;
-        let err = service.load_plan(INDEX, &plan_id(5)).await.unwrap_err();
+        let id = plan_id(5);
+        let bytes = mutate_for(&id, &|value| value["n_plan"] = json!(999));
+        persist(&service, INDEX, &id, &bytes).await;
+        let err = service.load_plan(INDEX, &id).await.unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("n_plan")),
             "{err}"
@@ -1362,6 +1375,16 @@ mod tests {
             .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("index_id")),
+            "{err}"
+        );
+        // A record whose plan_id contradicts the key it is stored under.
+        let other_plan_id = plan_id(9);
+        let key = plan_key(INDEX, &other_plan_id);
+        let bytes = serde_json::to_vec(&captured.record).unwrap();
+        store.create_new(&key, &bytes).await.unwrap();
+        let err = service.load_plan(INDEX, &other_plan_id).await.unwrap_err();
+        assert!(
+            matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("plan_id")),
             "{err}"
         );
     }

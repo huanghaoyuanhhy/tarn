@@ -6,12 +6,13 @@
 与读取校验，[Search](search.zh-CN.md) 定义现有扫描路径及其索引接入。这些是设计
 契约。§15 的第一期已在 `tarn-index` 实现：容量规划（`N_plan`/`N_indexed`、
 `K`/`S`）、`RANGE_UNIFORM` 路由、不可变身份、冻结的训练产物与 spill 编码、
-最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。第二期已落地
-其首个切片——`tarn-index-build` 中的持久构建计划与 §4.1 revision 校验
-（计划捕获与不可变持久化、加载校验与恢复）。server 二进制只将 Mount/Source/表的
-一次解析适配到库提供的 `BuildResolver` 接口。抽样训练器、Map/Reduce 编排、
-接受清单、CAS 发布
-与查询路径仍属后续阶段；下表分期标注了已落地内容。
+最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。第二期已在
+`tarn-index-build` 落地两个切片——持久构建计划与 §4.1 revision 校验（计划捕获
+与不可变持久化、加载校验与恢复），以及第一条从计划捕获到训练完成的真实执行链：
+对固定快照的有预算采样、§5/§6 背后的确定性训练器、冻结的训练产物与逐 attempt
+的完成记录，以及带 revision 门禁、协作取消与记录驱动恢复的单进程 Driver。根
+二进制通过 `tarn index-build` / `tarn index-resume` 暴露这条链。Map/Reduce 编排、
+接受清单、CAS 发布与查询路径仍属后续阶段；下表分期标注了已落地内容。
 
 ## 1 范围与决策
 
@@ -106,6 +107,26 @@ tidx_staging/<index_generation>/
 计划和清单支持无常驻进程的恢复，status 不是第二个发布权威。本地样本、排序 runs
 和临时 TIDX 可丢弃；已接受的对象存储 spill 在安全回收前是持久输入。不再生成独立
 二进制簇路由产物。
+
+单进程协调协议（已在 `tarn-index-build` 的 Stage 0→1 链路实现）固定了后续阶段
+复用的 worker/driver 契约：
+
+- worker 持久化顺序：先持久化产物（attempt 专属 key 上的原子 `create_new`），
+  再持久化完成记录（第二次原子 `create_new`），最后才向 driver 报告成功。崩溃
+  若发生在记录写入之前，只留下孤儿产物、没有记录——该阶段未完成，恢复时重试。
+- 任务执行成功、产物被接受、阶段完成是三个不同的里程碑。driver 只有在独立核验
+  持久真相（每个产物的身份、长度、checksum，均从存储现读）并再次通过 §4.1
+  revision 门禁之后才能接受结果；失效后到达的结果一律拒绝。
+- 派发：阶段任务通过并发预算下的 `JoinSet` 运行；一旦停止，所有仍在运行的任务
+  被中止，已完成的输出不再读取。长阶段轮询 `StageCheckpoint`——每项一次廉价的
+  取消探测，加上按有界节奏的一次权威 revision 读取。
+- 恢复：完成记录能与产物互相核验的最高 attempt 无需重跑即被接受；其余情况以
+  全新 attempt 与产物身份重试。同一进程只驱动同一 build 的一个实例；不引入
+  分布式租约。`status.json` 仅供参考。
+- Map 在此之上增加：全部任务结果齐备后为每个任务恰好选择一个成功 attempt，
+  冻结接受清单供 Reducer 按描述符消费（绝不列目录前缀），接受时按文件覆盖
+  过滤。Reduce 增加：每个 ordinal（含显式空）各有一条被选中的完成记录，输出
+  以其消费的接受清单标识。两个阶段都不改动 worker 持久化顺序与接受规则。
 
 ## 4 一次解析并保存计划
 
@@ -237,6 +258,18 @@ NULL 向量沿用扫描路径不可搜索行的行为。维度错误、文件损
 证明无可索引行的文件可保留在 `indexed_files`，计数为零。即使发布元数据省略训练，
 构建记录仍可保留已经生成的训练产物。
 
+已实现的采样器（Stage 1，`tarn-index-build::sampling`）采用 §5 的显式有预算
+row-group 策略，因为读取器无法解码到 column chunk 以下。`ROW_GROUP_PRIORITY_V1`
+为每个固定文件的全部 row group 计算带 seed 的优先级，在行数/解码字节/物理读取
+三项预算内贪婪选取，最后一个组可以裁剪为带 seed 的行子集；无论是否裁剪，物理
+字节按整块计费。position deletes 原样复用扫描路径的 URI 匹配与 sequence 规则；
+NULL 向量沿用扫描器的 validity 语义；维度错误显式失败；有限性被破坏的有效向量
+作为不可编码排除并计数（其文件待 Map 落地后走整文件回退）。非空固定输入上的空
+可用样本显式失败并耗尽重试预算；只有 `N_plan` 为零的输入才声明 scan-only 结果。
+采样预算是 driver 层的运行期旋钮（有文档化的默认值），不是计划字段：计划固定
+的是输入，而不是单次运行读取它们所花的资源，恢复运行可以使用不同预算（持久
+契约是训练产物，不是样本）。
+
 ## 6 训练并冻结索引参数
 
 不可变训练产物至少记录：
@@ -261,6 +294,20 @@ Mini-batch K-Means 是候选 trainer，不代表已冻结库依赖。L2 分配�
 embedding 模型。编码前冻结实际 f32 参数，并明确确定性并列规则，例如最小簇 ID。
 仅保存 seed 不能跨库版本恢复同一变换。样本不足时按 §4.2 降低 `K`，或拒绝显式
 不兼容配置；空簇仍合法。
+
+已实现的训练器（Stage 1，`tarn-index-build::train`）把选择冻结进每个产物的
+诊断 JSON：`LLOYDS_V1`——对旋转后的样本做全批 Lloyds k-means，至多 10 轮，
+从样本中带 seed 选取互异初始质心，按 metric 规则分配并以最小簇 ID 决胜并列，
+空簇保留原质心，全程 f64 累加；`GAUSS_GRAM_SCHMIDT_V1`——带 seed 的 `f64`
+高斯矩阵经 Gram–Schmidt 正交化，按行主序存为 `f32`
+（`TransformKind::DenseF32RowMajor`），在 metric 预处理之后按
+`y[i] = Σ_j R[i][j]·v[j]` 应用。metric 约定：L2 以最大化 `2·dot(x,c) − ||c||²`
+分配；普通 IP 最大化 `dot(x,c)` 并保留向量长度；cosine 在旋转前对每个向量做
+单位 L2 归一化，以单位向量的 IP 训练（`Normalization::UnitL2`）。零范数向量
+无法归一化，作为不可编码离开样本；全部不可编码时显式失败。样本不足时按 §4.2
+下调冻结参数（`K = min(plan K, floor_power_of_two(sample))`、
+`S = min(plan S, K)`）；不可变的计划记录绝不被改写——实际路由写入完成记录，
+Map 消费的最终计划对象属于后续阶段的产物。
 
 Map 前持久化训练产物和最终计划，包括实际 `K/S` 与路由版本。
 
@@ -641,6 +688,13 @@ meta，已固定的在途查询可完成。无 catalog 变更的快照推进保�
 这些选择须保持单一冻结参数集与路由计划，每条索引行唯一归属一个簇和 segment，
 完整文件覆盖，以及原子发布。
 
+Stage 0→1 实现已把其中一部分随测试冻结：训练器（`LLOYDS_V1`）、旋转生成
+（`GAUSS_GRAM_SCHMIDT_V1`）、各 metric 的分配规则、采样策略
+（`ROW_GROUP_PRIORITY_V1`）与 driver 层预算旋钮（默认值已文档化）、
+attempt/产物身份方案（逐 attempt 完成记录 + generation 作用域训练 key），以及
+用户入口（`tarn index-build` / `tarn index-resume`）。仍未决：默认值之外的
+实测预算、质量门槛、保留窗口和发布 API。
+
 ## 15 实现分期与验收条件
 
 按五个可独立评审的里程碑推进。早期可以限制支持的配置，但须如实声明能力，并保持
@@ -650,7 +704,7 @@ meta，已固定的在途查询可完成。无 catalog 变更的快照推进保�
 | 阶段 | 交付内容 | 验收条件 |
 | --- | --- | --- |
 | 1. 规划与格式（2026-11 已实现） | 参数规划、不可变身份、静态路由、训练/spill 编码，以及最小纯向量 TIDX 读写 —— 已在 `tarn-index` 交付（`plan`、`routing`、`identity`、`training`、`spill`、`tidx` 模块），fixtures 提交于 `tests/fixtures/`，第一期实验结果见 `crates/tarn-index/docs/feasibility.md` | 读写 fixtures、损坏/截断检查；覆盖任意支持维度、溢出、空代/分区/簇；明确标量能力声明与未知版本处理 |
-| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
+| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 —— Stage 0→1 链路已实现（2026-11，`tarn-index-build`）：有预算的 row-group 采样、带 seed 的训练器、冻结训练产物 + 逐 attempt 完成记录、单进程 Driver（revision 门禁、有界周期检查、协作取消、记录驱动恢复），根二进制提供 `tarn index-build`/`tarn index-resume`；Map/Reduce/校验/发布仍待实现 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
 | 3. ANN 查询接入 | Meta 绑定、选簇、算术路由、Chunk 读取/缓存、RaBitQ 候选、Parquet 精排与补扫合并 | 与扫描 oracle 比较行身份、精排与回退；召回单独报告；产物损坏、绑定过期或不支持谓词时丢弃全部 ANN 并完整扫描固定快照 |
 | 4. 标量过滤 | 完整字典、Dense postings、NULL/NaN 掩码、三值谓词执行和可选簇剪枝 | 候选截断前执行完整谓词并做差分验收；高基数数据按实际 payload 和内存预算处理，能力降级显式声明 |
 | 5. 多机与性能 | 将已有 task 契约运行在多机上，优化有界调度/传输及实测热点 | 跨机重试/崩溃保持唯一覆盖与不可变输出；测量吞吐、请求数、I/O 放大、尾延迟和资源峰值 |

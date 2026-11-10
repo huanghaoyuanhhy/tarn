@@ -3710,10 +3710,13 @@ dependencies = [
  "tarn-catalog",
  "tarn-core",
  "tarn-format-iceberg",
+ "tarn-format-parquet",
  "tarn-index",
+ "tarn-query",
  "tarn-storage",
  "thiserror",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

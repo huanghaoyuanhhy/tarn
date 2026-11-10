@@ -1,5 +1,6 @@
 //! Tarn entry point: loads the startup configuration, initializes the catalog
-//! over object storage and serves the HTTP API.
+//! over object storage and either serves the HTTP API or drives an index
+//! build from the command line.
 
 mod config;
 mod index_build;
@@ -10,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 
@@ -34,13 +35,44 @@ struct Args {
         default_value = "tarn.toml"
     )]
     config: PathBuf,
+    /// The subcommand to run; absent means `serve`.
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Serve the HTTP API — the default when no subcommand is given.
+    Serve,
+    /// Capture an immutable build plan for one mount and drive the build
+    /// through the implemented chain (plan → training completion). Prints
+    /// the identities a later resume needs.
+    #[command(name = "index-build")]
+    Build {
+        /// The mount path to build an index for, e.g. `/finance/reports`.
+        #[arg(long, value_name = "MOUNT")]
+        mount: String,
+    },
+    /// Resume an existing build by its plan identity: completed stages are
+    /// reused after revalidation, incomplete stages retry with fresh
+    /// attempt identities.
+    #[command(name = "index-resume")]
+    Resume {
+        /// The index identity the build reported.
+        #[arg(long, value_name = "INDEX")]
+        index: String,
+        /// The plan identity the build reported.
+        #[arg(long, value_name = "PLAN")]
+        plan: String,
+    },
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     init_tracing();
     match try_main().await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(err) => {
             error!(%err, "startup failed");
             ExitCode::FAILURE
@@ -54,13 +86,24 @@ fn init_tracing() {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 }
 
-async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
+/// Returns whether the invocation completed successfully; terminal build
+/// outcomes (invalidated, cancelled, failed) report `false` after printing
+/// their reasons.
+async fn try_main() -> Result<bool, Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let path = &args.config;
-    let config = Config::load(path).await?;
+    let config = Config::load(&args.config).await?;
+    match args.command {
+        None | Some(Command::Serve) => serve(config).await.map(|()| true),
+        Some(Command::Build { mount }) => index_build::run_build(&config, &mount).await,
+        Some(Command::Resume { index, plan }) => {
+            index_build::run_resume(&config, &index, &plan).await
+        }
+    }
+}
 
+async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let provider = config.storage.provider_name();
-    info!(path = %path.display(), provider, "loaded config");
+    info!(provider, "loaded config");
     match &config.storage {
         tarn_core::source::SourceSpec::S3(pc) => info!(
             bucket = %pc.bucket,

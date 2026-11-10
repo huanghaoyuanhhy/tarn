@@ -15,6 +15,12 @@ binary.
 crate coordinates those primitives with source data and durable state; the
 query path does not depend on it.
 
-The current implementation covers Stage 0 plan capture and recovery. Sampling,
-training, Map/Reduce, acceptance manifests and CAS publication build on this
-boundary in subsequent phases.
+The current implementation covers the Stage 0→1 chain end to end: plan
+capture and recovery (`plan`), the single-process coordination protocol
+with per-attempt completion records (`stage`), budgeted row-group sampling
+over the pinned snapshot (`sampling`), the deterministic seeded trainer
+that freezes the training artifact (`train`), and the Driver that advances
+durable stage boundaries with revision gates, cooperative cancellation and
+record-driven recovery (`driver`). The root binary exposes it as
+`tarn index-build` / `tarn index-resume`. Map/Reduce, acceptance manifests
+and CAS publication build on this boundary in subsequent phases.

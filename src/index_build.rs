@@ -1,4 +1,5 @@
-//! Adapts mount resolution to the index-build crate.
+//! Adapts mount resolution to the index-build crate and hosts the
+//! command-line build entry points.
 //!
 //! Catalog credentials and provider configuration stay in this composition
 //! layer. Durable plans, revision checks and recovery live in
@@ -6,13 +7,137 @@
 //! the server binary.
 
 use tarn_core::mount::MountPath;
-use tarn_index_build::{BuildResolveError, BuildResolver, ResolvedBuild};
+use tarn_index_build::{
+    BuildDriver, BuildOutcome, BuildResolveError, BuildResolver, BuildState, DriverConfig,
+    IndexBuildConfig, IndexBuildService, ResolvedBuild,
+};
 
+use crate::config::Config;
 use crate::service::MountService;
 
 impl BuildResolver for MountService {
     async fn resolve_build(&self, path: &MountPath) -> Result<ResolvedBuild, BuildResolveError> {
         MountService::resolve_build(self, path).await
+    }
+}
+
+/// The build configuration the CLI freezes into every plan it captures:
+/// the design's mid-range defaults. Sample-based training reduces `K`/`S`
+/// when the accepted sample cannot support them (§4.2).
+fn cli_build_config() -> IndexBuildConfig {
+    IndexBuildConfig {
+        num_clusters: 4096,
+        num_segments: 16,
+        training_seed: 0,
+        segment_target_bytes: 256 * 1024 * 1024,
+        max_segments: 64,
+        chunk_payload_target_bytes: 2 * 1024 * 1024,
+    }
+}
+
+/// Compose the catalog, shared data plane and build driver over the startup
+/// configuration — the same seams `serve` uses.
+fn compose(config: &Config) -> Result<BuildDriver<MountService>, Box<dyn std::error::Error>> {
+    let store = tarn_storage::opendal::ObjectStore::from_source_spec(&config.storage)?;
+    let vault = config.vault.build()?;
+    let catalog = tarn_catalog::repository::Catalog::new(store, vault);
+    // One data plane per process: the resolver and the driver must read
+    // Source data through the same plane (a `ram` Source is process-local).
+    let data_plane = tarn_storage::data_plane::DataPlane::new();
+    let mounts = MountService::new(catalog.clone(), data_plane.clone());
+    let service = IndexBuildService::new(catalog.clone(), mounts, data_plane);
+    Ok(BuildDriver::new(catalog, service, DriverConfig::default()))
+}
+
+/// Run the `build` command: capture a plan and drive it through the
+/// implemented chain. Returns whether the build completed; terminal
+/// outcomes print their reasons and report `false`.
+///
+/// # Errors
+/// Configuration, resolution and store faults — request-level failures,
+/// not observed build states.
+pub async fn run_build(config: &Config, mount: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let path = MountPath::new(mount.to_owned())
+        .map_err(|err| format!("invalid mount path `{mount}`: {err}"))?;
+    let driver = compose(config)?;
+    let outcome = driver.run(&path, cli_build_config()).await?;
+    Ok(report_outcome(&outcome))
+}
+
+/// Run the `resume` command for one build's plan identity.
+///
+/// # Errors
+/// Configuration, plan-load and store faults; observed build states are
+/// reported outcomes.
+pub async fn run_resume(
+    config: &Config,
+    index_id: &str,
+    plan_id: &str,
+) -> Result<bool, Box<dyn std::error::Error>> {
+    let driver = compose(config)?;
+    let outcome = driver.resume(index_id, plan_id).await?;
+    Ok(report_outcome(&outcome))
+}
+
+/// Print the durable outcome and return whether the build completed.
+fn report_outcome(outcome: &BuildOutcome) -> bool {
+    println!(
+        "index={} plan={} generation={}",
+        outcome.index_id, outcome.plan_id, outcome.index_generation
+    );
+    match &outcome.state {
+        BuildState::TrainingComplete {
+            training_id,
+            actual_routing,
+            attempts,
+            sample,
+            diagnostics: _,
+        } => {
+            println!(
+                "completed: stage=training attempts_accepted={} training_id={}",
+                attempts,
+                training_id.as_deref().unwrap_or("<scan-only: no artifact>")
+            );
+            if let Some((k, s)) = actual_routing {
+                println!("frozen routing: K={k} S={s}");
+            }
+            if let Some(sample) = sample {
+                println!(
+                    "sample: {} usable of {} physical rows ({} deleted, {} NULL, {} unencodable), {} row groups, {} bytes read",
+                    sample.rows_sampled,
+                    sample.rows_total,
+                    sample.rows_deleted,
+                    sample.rows_null,
+                    sample.rows_unencodable,
+                    sample.row_groups_selected,
+                    sample.read_bytes
+                );
+            }
+            println!(
+                "resume with: tarn --config <path> index-resume --index {} --plan {}",
+                outcome.index_id, outcome.plan_id
+            );
+            true
+        }
+        BuildState::Invalidated { stage, reason } => {
+            eprintln!("invalidated at stage {stage}: {reason}");
+            eprintln!("a new build requires a new plan; rerun `tarn index-build`");
+            false
+        }
+        BuildState::Cancelled { stage, attempts } => {
+            eprintln!("cancelled at stage {stage} after {attempts} attempts");
+            eprintln!("resume with the same index/plan identities to continue");
+            false
+        }
+        BuildState::Failed {
+            stage,
+            attempts,
+            reason,
+        } => {
+            eprintln!("failed at stage {stage} after {attempts} attempts: {reason}");
+            eprintln!("resume with the same index/plan identities to retry with fresh attempts");
+            false
+        }
     }
 }
 

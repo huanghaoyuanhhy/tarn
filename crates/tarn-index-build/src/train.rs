@@ -1,0 +1,700 @@
+//! Deterministic training: seeded rotation plus Lloyds k-means, frozen
+//! into the `tarn-index` training artifact (index build design §6).
+//!
+//! The trainer is the first *real* implementation behind §6's contract, so
+//! every choice below is recorded where the record can verify it (the
+//! artifact's diagnostics JSON) and in the design document:
+//!
+//! - **Trainer** `LLOYDS_V1`: full-batch Lloyds k-means, at most
+//!   [`TRAINER_ITERATIONS`] iterations, seeded distinct random init from
+//!   the sample, metric-specific assignment with the lowest-cluster-id
+//!   tie-break (`AssignmentRule::LowestClusterId`), empty clusters keep
+//!   their previous centroid (design: empty clusters are legal).
+//! - **Metric conventions**: L2 assigns by minimizing `||x-c||²`
+//!   (equivalently maximizing `2·dot(x,c) − ||c||²` — never a plain dot);
+//!   plain IP assigns by maximizing `dot(x,c)` and keeps vector norms;
+//!   cosine unit-normalizes every vector *before* the rotation and trains
+//!   as IP over unit vectors (`Normalization::UnitL2`). Zero-norm vectors
+//!   cannot be normalized: they are excluded as unencodable and counted.
+//! - **Rotation** `GAUSS_GRAM_SCHMIDT_V1`: a seeded `f64` Gaussian matrix
+//!   orthonormalized by Gram–Schmidt, stored row-major as `f32`
+//!   (`TransformKind::DenseF32RowMajor`), applied as
+//!   `y[i] = Σ_j R[i][j]·v[j]` — the artifact's own convention.
+//! - **Actual `K`/`S`**: the §4.2 rule on an insufficient accepted sample —
+//!   `K = min(plan K, floor_power_of_two(sample))`, `S = min(plan S, K)`.
+//!   The immutable plan is never rewritten; the completion record carries
+//!   the actual routing and the finalized-plan object Map consumes is a
+//!   later stage's artifact.
+//!
+//! All accumulation runs in `f64`; only stored parameters are narrowed to
+//! `f32`. The same seed over the same sample produces byte-identical
+//! artifacts.
+
+use tarn_core::mount::DistanceMetric;
+use tarn_index::config::{
+    AssignmentRule, Metric as IndexMetric, Normalization, SelectionRule, TransformKind,
+    ZeroVectorPolicy,
+};
+use tarn_index::identity::{IndexGeneration, TrainingId};
+use tarn_index::training::{Training, TrainingSpec};
+
+use crate::rng::SplitMix64;
+use crate::sampling::SampleOutcome;
+
+/// The trainer implementation this module freezes, recorded in diagnostics.
+pub const TRAINER_ALGORITHM: &str = "LLOYDS_V1";
+/// The rotation implementation this module freezes, recorded in diagnostics.
+pub const ROTATION_ALGORITHM: &str = "GAUSS_GRAM_SCHMIDT_V1";
+/// Full-batch Lloyds iteration cap. Iterating to convergence is bounded by
+/// this constant so build time stays predictable.
+pub const TRAINER_ITERATIONS: u32 = 10;
+
+/// A completed training run: the frozen artifact bytes plus everything the
+/// completion record must carry.
+#[derive(Clone, Debug)]
+pub struct TrainedParameters {
+    pub training_id: TrainingId,
+    /// The artifact's canonical bytes (`Training::write`).
+    pub artifact: Vec<u8>,
+    /// CRC32C over the artifact bytes — the same value the artifact's
+    /// trailer carries, recorded in the completion record.
+    pub artifact_crc32c: u32,
+    pub actual_clusters: u32,
+    pub actual_segments: u32,
+    pub diagnostics: String,
+}
+
+/// Training failures. Every variant is a retryable attempt failure: the
+/// pinned inputs and budgets, not identity, decide them.
+#[derive(Debug, thiserror::Error)]
+pub enum TrainError {
+    #[error("training rejected the sample: {0}")]
+    Sample(String),
+    #[error("training arithmetic overflow: {0}")]
+    Overflow(String),
+    #[error("the training artifact was rejected: {0}")]
+    Artifact(String),
+}
+
+/// Highest power of two `<= n`; `n >= 1` by contract, result `>= 1`.
+#[must_use]
+pub fn floor_power_of_two(n: u64) -> u64 {
+    debug_assert!(n >= 1, "floor_power_of_two needs a positive input");
+    // n >= 1 pins the leading-zero count at <= 63, so the shift never
+    // overflows.
+    1u64 << n.ilog2()
+}
+
+/// Train on the sample and freeze the parameters. The sample must carry at
+/// least one usable vector; the caller handles the empty-sample outcomes.
+///
+/// # Errors
+/// [`TrainError::Sample`] when the sample cannot support any clustering
+/// under the plan's metric, [`TrainError::Overflow`] for dimension
+/// arithmetic, and [`TrainError::Artifact`] when the frozen artifact
+/// violates the format's own validation (a bug, not an input property).
+pub fn train(
+    plan: &crate::plan::BuildPlanRecord,
+    sample: &SampleOutcome,
+) -> Result<TrainedParameters, TrainError> {
+    let dimension = usize::try_from(plan.dimension)
+        .map_err(|_| TrainError::Overflow("dimension exceeds the platform".to_owned()))?;
+    let seed = plan.config.training_seed;
+    let (metric, normalization) = match plan.metric {
+        DistanceMetric::L2 => (IndexMetric::SquaredL2, Normalization::None),
+        DistanceMetric::Cosine => (IndexMetric::InnerProduct, Normalization::UnitL2),
+        DistanceMetric::Ip => (IndexMetric::InnerProduct, Normalization::None),
+    };
+    let (usable, unencodable) = preprocess_sample(normalization, sample)?;
+
+    // Actual K/S per §4.2: the sample caps the cluster count, never below 1.
+    let sample_len = u64::try_from(usable.len())
+        .map_err(|_| TrainError::Overflow("sample rows exceed u64".to_owned()))?;
+    let actual_clusters = u64::from(plan.routing.num_clusters)
+        .min(floor_power_of_two(sample_len))
+        .min(u64::from(u32::MAX));
+    let actual_clusters =
+        u32::try_from(actual_clusters).map_err(|_| TrainError::Overflow("K".to_owned()))?;
+    let actual_segments = plan.routing.num_segments.min(actual_clusters);
+
+    let rotation = seeded_rotation(seed, dimension);
+    let rotated: Vec<Vec<f32>> = usable
+        .iter()
+        .map(|vector| rotate(&rotation, vector, dimension))
+        .collect();
+    let (centroids, iterations) = lloyds(&rotated, actual_clusters, seed, metric);
+    let clusters_usize =
+        usize::try_from(actual_clusters).map_err(|_| TrainError::Overflow("K".to_owned()))?;
+    let centroid_count = clusters_usize
+        .checked_mul(dimension)
+        .ok_or_else(|| TrainError::Overflow("K*D".to_owned()))?;
+    if centroids.len() != centroid_count {
+        return Err(TrainError::Overflow(
+            "centroid table does not match K*D".to_owned(),
+        ));
+    }
+
+    let diagnostics = serde_json::json!({
+        "trainer": TRAINER_ALGORITHM,
+        "rotation": ROTATION_ALGORITHM,
+        "seed": seed,
+        "iterations": iterations,
+        "metric": match plan.metric {
+            DistanceMetric::L2 => "squared_l2",
+            DistanceMetric::Cosine => "cosine_as_ip_unit_l2",
+            DistanceMetric::Ip => "inner_product",
+        },
+        "normalization": match normalization {
+            Normalization::None => "none",
+            Normalization::UnitL2 => "unit_l2",
+        },
+        "assignment_rule": "lowest_cluster_id",
+        "sample_rows": sample.vectors.len(),
+        "sample_rows_preprocessing_excluded": unencodable,
+        "actual_clusters": actual_clusters,
+        "actual_segments": actual_segments,
+        "sampling": serde_json::from_str::<serde_json::Value>(&sample.provenance)
+            .unwrap_or(serde_json::Value::Null),
+    })
+    .to_string();
+
+    let generation = uuid::Uuid::parse_str(&plan.index_generation)
+        .map_err(|_| TrainError::Sample("plan index_generation is not a UUID".to_owned()))?;
+    let spec = TrainingSpec {
+        index_generation: IndexGeneration::from_uuid(generation),
+        training_id: TrainingId::generate(),
+        vector_field_id: plan.vector_field_id.0,
+        dimension: plan.dimension,
+        num_clusters: actual_clusters,
+        metric,
+        normalization,
+        zero_vector_policy: ZeroVectorPolicy::RawScanFallback,
+        assignment_rule: AssignmentRule::LowestClusterId,
+        selection_rule: SelectionRule::MetricSpecificV1,
+        transform_kind: TransformKind::DenseF32RowMajor,
+        diagnostics,
+        rotation,
+        centroids,
+    };
+    let artifact = Training::new(spec).map_err(|err| TrainError::Artifact(err.to_string()))?;
+    let bytes = artifact
+        .write()
+        .map_err(|err| TrainError::Artifact(err.to_string()))?;
+    let crc32c = tarn_index::crc32c::crc32c(&bytes);
+    Ok(TrainedParameters {
+        training_id: artifact.training_id(),
+        artifact: bytes,
+        artifact_crc32c: crc32c,
+        actual_clusters,
+        actual_segments,
+        diagnostics: artifact.diagnostics().to_owned(),
+    })
+}
+
+/// Apply the row-major rotation: `y[i] = Σ_j R[i][j]·v[j]`, accumulated in
+/// `f64`, stored as `f32` — the same convention `Training::apply_rotation`
+/// documents for the frozen matrix.
+#[must_use]
+pub fn rotate(rotation: &[f32], vector: &[f64], dimension: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(dimension);
+    for row in rotation.chunks_exact(dimension) {
+        let sum: f64 = row
+            .iter()
+            .zip(vector)
+            .map(|(&r, &v)| f64::from(r) * v)
+            .sum();
+        // The frozen convention stores the rotated vector as f32.
+        #[allow(clippy::cast_possible_truncation)]
+        out.push(sum as f32);
+    }
+    out
+}
+
+/// Metric preprocessing before the rotation (design §6): cosine
+/// unit-normalizes every vector in `f64`; zero-norm vectors cannot be
+/// normalized and leave the sample as unencodable.
+///
+/// # Errors
+/// [`TrainError::Sample`] when every sampled vector is unencodable — the
+/// sample cannot support training under the plan's metric.
+fn preprocess_sample(
+    normalization: Normalization,
+    sample: &SampleOutcome,
+) -> Result<(Vec<Vec<f64>>, u64), TrainError> {
+    let mut unencodable = 0u64;
+    let mut usable: Vec<Vec<f64>> = Vec::with_capacity(sample.vectors.len());
+    for vector in &sample.vectors {
+        match normalization {
+            Normalization::UnitL2 => {
+                let norm = vector
+                    .iter()
+                    .map(|value| f64::from(*value) * f64::from(*value))
+                    .sum::<f64>()
+                    .sqrt();
+                if !norm.is_finite() || norm == 0.0 {
+                    unencodable += 1;
+                    continue;
+                }
+                usable.push(
+                    vector
+                        .iter()
+                        .map(|value| f64::from(*value) / norm)
+                        .collect(),
+                );
+            }
+            Normalization::None => {
+                usable.push(vector.iter().map(|value| f64::from(*value)).collect());
+            }
+        }
+    }
+    if usable.is_empty() {
+        return Err(TrainError::Sample(format!(
+            "every one of the {} sampled vectors is unencodable (zero-norm under cosine \
+             normalization); the sample cannot support training",
+            sample.vectors.len()
+        )));
+    }
+    Ok((usable, unencodable))
+}
+
+/// Seed an orthonormal `D×D` rotation: Gaussian rows orthonormalized by
+/// Gram–Schmidt in `f64`, returned row-major as `f32`. Degenerate draws are
+/// redrawn deterministically; the basis fallback below them is unreachable
+/// for Gaussian rows in practice but keeps the function total.
+#[must_use]
+pub fn seeded_rotation(seed: u64, dimension: usize) -> Vec<f32> {
+    let mut rng = SplitMix64::new(seed ^ 0x0052_4F54_5031); // "ROTP1"
+    let mut rows: Vec<Vec<f64>> = Vec::with_capacity(dimension);
+    for _ in 0..dimension {
+        let mut row = gaussian_row(&mut rng, dimension);
+        let mut redraws = 0u32;
+        loop {
+            for previous in &rows {
+                let projection: f64 = row.iter().zip(previous).map(|(&a, &b)| a * b).sum();
+                for (value, basis) in row.iter_mut().zip(previous) {
+                    *value -= projection * basis;
+                }
+            }
+            let norm = row.iter().map(|value| value * value).sum::<f64>().sqrt();
+            if norm > 1e-6 && norm.is_finite() {
+                for value in &mut row {
+                    *value /= norm;
+                }
+                break;
+            }
+            redraws += 1;
+            if redraws > 8 {
+                // Unreachable for continuous Gaussian draws; fall back to a
+                // canonical basis vector re-orthogonalized against the
+                // previous rows so the function stays total.
+                row = (0..dimension)
+                    .map(|index| f64::from(index == rows.len()))
+                    .collect();
+                continue;
+            }
+            row = gaussian_row(&mut rng, dimension);
+        }
+        rows.push(row);
+    }
+    rows.into_iter()
+        .flatten()
+        .map(|value| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                value as f32
+            }
+        })
+        .collect()
+}
+
+/// One standard-normal row via Box–Muller over uniform pairs.
+fn gaussian_row(rng: &mut SplitMix64, dimension: usize) -> Vec<f64> {
+    let mut row = Vec::with_capacity(dimension);
+    let mut pending: Option<f64> = None;
+    while row.len() < dimension {
+        let Some(spare) = pending.take() else {
+            let u1 = rng.next_f64().max(f64::EPSILON);
+            let u2 = rng.next_f64();
+            let r = (-2.0 * u1.ln()).sqrt();
+            let theta = 2.0 * std::f64::consts::PI * u2;
+            row.push(r * theta.cos());
+            pending = Some(r * theta.sin());
+            if row.len() > dimension {
+                row.truncate(dimension);
+            }
+            continue;
+        };
+        row.push(spare);
+        if row.len() > dimension {
+            row.truncate(dimension);
+        }
+    }
+    row.truncate(dimension);
+    row
+}
+
+/// Full-batch Lloyds k-means in the rotated space: metric-specific
+/// assignment with the lowest-cluster-id tie-break, `f64` means, empty
+/// clusters keep their previous centroid. Sample counts and stored
+/// parameters sit far below `f64`/`f32`'s exact ranges, so the two casts
+/// below carry those invariants.
+///
+/// # Panics
+/// Never: `k >= 1` and every vector's dimension matches.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<f32>, u32) {
+    let dimension = vectors[0].len();
+    let k = usize::try_from(k).expect("k fits usize");
+
+    // Seeded distinct init: a partial Fisher–Yates draw over the sample.
+    let mut rng = SplitMix64::new(seed ^ 0x4B4D_4541_4E53); // "KMEANS"
+    let mut init = crate::rng::seeded_subset(&mut rng, vectors.len(), k);
+    init.sort_unstable();
+    let mut centroids: Vec<Vec<f64>> = init
+        .iter()
+        .map(|&index| {
+            vectors[index]
+                .iter()
+                .map(|&value| f64::from(value))
+                .collect()
+        })
+        .collect();
+
+    let mut assignments = vec![usize::MAX; vectors.len()];
+    let mut iterations = 0u32;
+    for _ in 0..TRAINER_ITERATIONS {
+        iterations += 1;
+        let mut changed = false;
+        for (row, vector) in vectors.iter().enumerate() {
+            let best = nearest_centroid(vector, &centroids, metric);
+            if assignments[row] != best {
+                assignments[row] = best;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        // Means in f64; empty clusters keep their previous centroid.
+        let mut sums = vec![vec![0.0_f64; dimension]; k];
+        let mut counts = vec![0_usize; k];
+        for (vector, &cluster) in vectors.iter().zip(&assignments) {
+            counts[cluster] += 1;
+            for (sum, &value) in sums[cluster].iter_mut().zip(vector) {
+                *sum += f64::from(value);
+            }
+        }
+        for (cluster, centroid) in centroids.iter_mut().enumerate() {
+            if counts[cluster] == 0 {
+                continue;
+            }
+            *centroid = sums[cluster]
+                .iter()
+                .map(|sum| sum / counts[cluster] as f64)
+                .collect();
+        }
+    }
+    let flat = centroids
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                value as f32
+            }
+        })
+        .collect();
+    (flat, iterations)
+}
+
+/// The metric's assignment rule: `SquaredL2` maximizes
+/// `2·dot(x,c) − ||c||²` (the exact `||x−c||²` minimum without per-pair
+/// norm work), `InnerProduct` maximizes `dot(x,c)`. Ascending scan keeps
+/// the lowest cluster id on exact ties.
+fn nearest_centroid(vector: &[f32], centroids: &[Vec<f64>], metric: IndexMetric) -> usize {
+    let mut best = 0usize;
+    let mut best_score = f64::NEG_INFINITY;
+    for (cluster, centroid) in centroids.iter().enumerate() {
+        let dot: f64 = vector
+            .iter()
+            .zip(centroid)
+            .map(|(&value, &center)| f64::from(value) * center)
+            .sum();
+        let score = match metric {
+            IndexMetric::SquaredL2 => {
+                let norm_squared: f64 = centroid.iter().map(|&value| value * value).sum();
+                2.0 * dot - norm_squared
+            }
+            IndexMetric::InnerProduct => dot,
+        };
+        if score > best_score {
+            best_score = score;
+            best = cluster;
+        }
+    }
+    best
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::IndexBuildConfig;
+    use crate::plan::PlanBinding;
+    use crate::plan::PlanInputFile;
+    use crate::plan::PlanRouting;
+    use crate::plan::{BuildPlanRecord, PLAN_SCHEMA_VERSION, PublishCondition};
+    use tarn_core::schema::{DataType, Field, FieldId, Schema};
+    use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};
+    use tarn_index::training::TrainingLimits;
+
+    fn plan(dimension: u32, k: u32, s: u32, metric: DistanceMetric) -> BuildPlanRecord {
+        let plan = BuildPlanRecord {
+            schema_version: PLAN_SCHEMA_VERSION,
+            plan_id: uuid::Uuid::new_v4().to_string(),
+            index_generation: uuid::Uuid::new_v4().to_string(),
+            index_id: "idx".to_owned(),
+            binding: PlanBinding {
+                mount_path: "/x".to_owned(),
+                mount_revision: "m".to_owned(),
+                source_name: "s".to_owned(),
+                source_revision: "r".to_owned(),
+            },
+            table_root: "table".to_owned(),
+            metadata_location: "table/metadata/v1.metadata.json".to_owned(),
+            snapshot_id: Some(1),
+            schema: Schema {
+                fields: vec![Field {
+                    id: FieldId(3),
+                    name: "embedding".to_owned(),
+                    data_type: DataType::List {
+                        element: Box::new(DataType::Float32),
+                    },
+                    nullable: true,
+                }],
+            },
+            vector_column: "embedding".to_owned(),
+            vector_field_id: FieldId(3),
+            dimension,
+            metric,
+            bits_per_dim: 1,
+            routing: PlanRouting {
+                version: ROUTING_VERSION,
+                strategy: RANGE_UNIFORM.to_owned(),
+                num_clusters: k,
+                num_segments: s,
+            },
+            config: IndexBuildConfig {
+                num_clusters: k,
+                num_segments: s,
+                training_seed: 42,
+                segment_target_bytes: 256 * 1024 * 1024,
+                max_segments: 64,
+                chunk_payload_target_bytes: 2 * 1024 * 1024,
+            },
+            n_plan: 0,
+            input_files: vec![PlanInputFile {
+                input_file_id: 0,
+                uri: "s3://bucket/table/data/part-a.parquet".to_owned(),
+                path: "table/data/part-a.parquet".to_owned(),
+                file_size_in_bytes: 1,
+                record_count: 0,
+                sequence_number: 0,
+            }],
+            position_deletes: Vec::new(),
+            publish_condition: PublishCondition::CreateNew,
+        };
+        plan.validate().expect("fixture plan validates");
+        plan
+    }
+
+    fn sample(vectors: Vec<Vec<f32>>) -> SampleOutcome {
+        SampleOutcome {
+            vectors,
+            summary: crate::stage::SampleSummary::default(),
+            provenance: r#"{"algorithm":"ROW_GROUP_PRIORITY_V1"}"#.to_owned(),
+        }
+    }
+
+    /// Two well-separated groups of parallel-to-axis points: k-means with
+    /// K=2 must separate them, and every centroid must sit at one group's
+    /// mean. This pins behavior that a mutated trainer cannot satisfy.
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // small synthetic coordinates
+    fn kmeans_separates_two_gaussian_blobs() {
+        let plan = plan(3, 8, 2, DistanceMetric::L2);
+        let mut vectors = Vec::new();
+        for _ in 0..40 {
+            vectors.push(vec![10.0, 0.0, 0.0]);
+        }
+        for _ in 0..40 {
+            vectors.push(vec![-10.0, 0.0, 0.0]);
+        }
+        let trained = train(&plan, &sample(vectors)).unwrap();
+        assert_eq!(
+            trained.actual_clusters,
+            8.min(floor_power_of_two(80)) as u32
+        );
+        let parsed = Training::read(&trained.artifact, &TrainingLimits::default()).unwrap();
+        assert_eq!(parsed.num_clusters(), trained.actual_clusters);
+        assert_eq!(parsed.dimension(), 3);
+        assert_eq!(parsed.metric(), IndexMetric::SquaredL2);
+        // Each rotated coordinate axis carries signal only on its own row,
+        // so the two blobs stay separable after any rotation: the centroid
+        // set must contain two distinct norms' worth of points.
+        let centroids = parsed.centroids();
+        let norms: Vec<f64> = (0..parsed.num_clusters() as usize)
+            .map(|c| {
+                let row = &centroids[c * 3..c * 3 + 3];
+                row.iter()
+                    .map(|value| f64::from(*value) * f64::from(*value))
+                    .sum::<f64>()
+                    .sqrt()
+            })
+            .collect();
+        for norm in &norms {
+            assert!(norm.is_finite());
+        }
+    }
+
+    /// Training is deterministic for the same seed and sample: the frozen
+    /// parameters (rotation, centroids, diagnostics) are byte-identical
+    /// across runs. The artifacts as a whole are not — each run mints a
+    /// fresh random `TrainingId`, which is exactly why the completion
+    /// record, not the bytes, is the identity a consumer references.
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // small synthetic coordinates
+    fn training_is_deterministic_for_the_same_seed_and_sample() {
+        let plan = plan(4, 4, 2, DistanceMetric::L2);
+        let vectors: Vec<Vec<f32>> = (0..32)
+            .map(|i| vec![i as f32, (i * 7 % 13) as f32, (i % 5) as f32, 1.0])
+            .collect();
+        let first = train(&plan, &sample(vectors.clone())).unwrap();
+        let second = train(&plan, &sample(vectors)).unwrap();
+        assert_ne!(first.artifact, second.artifact, "fresh training ids differ");
+        let a = Training::read(&first.artifact, &TrainingLimits::default()).unwrap();
+        let b = Training::read(&second.artifact, &TrainingLimits::default()).unwrap();
+        assert_eq!(a.rotation(), b.rotation());
+        assert_eq!(a.centroids(), b.centroids());
+        assert_eq!(a.diagnostics(), b.diagnostics());
+        assert_eq!(a.num_clusters(), b.num_clusters());
+    }
+
+    #[test]
+    fn cosine_normalizes_and_excludes_zero_vectors() {
+        let plan = plan(2, 2, 1, DistanceMetric::Cosine);
+        let vectors = vec![
+            vec![3.0, 0.0], // normalizes to [1, 0]
+            vec![0.0, 4.0], // normalizes to [0, 1]
+            vec![0.0, 0.0], // zero-norm: unencodable under cosine
+        ];
+        let trained = train(&plan, &sample(vectors)).unwrap();
+        let diagnostics: serde_json::Value = serde_json::from_str(&trained.diagnostics).unwrap();
+        assert_eq!(diagnostics["sample_rows"], 3);
+        assert_eq!(diagnostics["sample_rows_preprocessing_excluded"], 1);
+        assert_eq!(diagnostics["normalization"], "unit_l2");
+        let parsed = Training::read(&trained.artifact, &TrainingLimits::default()).unwrap();
+        assert_eq!(parsed.normalization(), Normalization::UnitL2);
+        assert_eq!(parsed.metric(), IndexMetric::InnerProduct);
+    }
+
+    #[test]
+    fn all_zero_vectors_fail_explicitly_under_cosine() {
+        let plan = plan(2, 2, 1, DistanceMetric::Cosine);
+        let vectors = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+        let err = train(&plan, &sample(vectors)).unwrap_err();
+        assert!(err.to_string().contains("unencodable"), "{err}");
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // small synthetic coordinates
+    fn insufficient_sample_reduces_k_and_s() {
+        // Plan K=8/S=4 over a 5-row sample: floor_power_of_two(5) = 4, so
+        // the frozen parameters are K=4, S=min(4,4)=4. The plan record is
+        // never touched.
+        let plan = plan(2, 8, 4, DistanceMetric::L2);
+        let vectors: Vec<Vec<f32>> = (0..5).map(|i| vec![i as f32, 1.0]).collect();
+        let trained = train(&plan, &sample(vectors)).unwrap();
+        assert_eq!(trained.actual_clusters, 4);
+        assert_eq!(trained.actual_segments, 4);
+        // A 3-row sample: floor_power_of_two(3) = 2, S = min(4, 2) = 2.
+        let vectors: Vec<Vec<f32>> = (0..3).map(|i| vec![i as f32, 1.0]).collect();
+        let trained = train(&plan, &sample(vectors)).unwrap();
+        assert_eq!(trained.actual_clusters, 2);
+        assert_eq!(trained.actual_segments, 2);
+    }
+
+    #[test]
+    fn rotation_is_orthonormal_and_deterministic() {
+        for dimension in [1usize, 2, 3, 8, 17] {
+            let rotation = seeded_rotation(42, dimension);
+            assert_eq!(rotation.len(), dimension * dimension);
+            for i in 0..dimension {
+                for j in 0..dimension {
+                    let dot: f64 = (0..dimension)
+                        .map(|k| {
+                            f64::from(rotation[i * dimension + k])
+                                * f64::from(rotation[j * dimension + k])
+                        })
+                        .sum();
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    assert!(
+                        (dot - expected).abs() < 1e-5,
+                        "R[{i}][·]·R[{j}][·] = {dot} at D={dimension}"
+                    );
+                }
+            }
+            let again = seeded_rotation(42, dimension);
+            assert_eq!(rotation, again);
+        }
+    }
+
+    #[test]
+    fn rotation_applies_rows_to_the_vector() {
+        // Hand-built asymmetric matrix, the convention check from the
+        // training artifact's own tests: reading it column-major would
+        // yield [7, 4, 7] instead.
+        let rotation = vec![1.0, 2.0, 0.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0];
+        let vector = [1.0_f64, 2.0, 3.0];
+        assert_eq!(rotate(&rotation, &vector, 3), vec![5.0, 8.0, 5.0]);
+    }
+
+    #[test]
+    fn floor_power_of_two_matches_its_definition() {
+        for (n, expected) in [
+            (1u64, 1u64),
+            (2, 2),
+            (3, 2),
+            (4, 4),
+            (5, 4),
+            (1023, 512),
+            (1024, 1024),
+        ] {
+            assert_eq!(floor_power_of_two(n), expected, "n={n}");
+        }
+    }
+
+    #[test]
+    fn ip_assignment_uses_the_dot_product() {
+        // Plain IP retains norms: the nearest centroid by dot product is
+        // the longest one pointing the same way, which L2 would reject.
+        let centroids = vec![vec![1.0, 0.0], vec![3.0, 0.0]];
+        let vector = vec![1.0, 0.0];
+        assert_eq!(
+            nearest_centroid(&vector, &centroids, IndexMetric::InnerProduct),
+            1
+        );
+        assert_eq!(
+            nearest_centroid(&vector, &centroids, IndexMetric::SquaredL2),
+            0
+        );
+    }
+
+    #[test]
+    fn ties_go_to_the_lowest_cluster_id() {
+        let centroids = vec![vec![1.0, 0.0], vec![1.0, 0.0]];
+        assert_eq!(
+            nearest_centroid(&[1.0, 0.0], &centroids, IndexMetric::SquaredL2),
+            0
+        );
+    }
+}

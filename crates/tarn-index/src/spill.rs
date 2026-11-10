@@ -205,6 +205,11 @@ pub fn record_len(dimension: u32) -> u32 {
 
 /// Streaming writer for one spill part. Records are written and
 /// checksummed incrementally; the writer never holds the whole part.
+///
+/// The writer is *poisoned* by its first sink failure: a partially written
+/// object can never satisfy the exact length/CRC contract a reader checks,
+/// so every later call fails with the recorded error instead of letting
+/// `finish` produce a seemingly valid trailer over corrupt bytes.
 pub struct SpillWriter<W: std::io::Write> {
     sink: W,
     crc: Crc32c,
@@ -214,6 +219,8 @@ pub struct SpillWriter<W: std::io::Write> {
     input_file_ids: BTreeSet<InputFileId>,
     record_len: u32,
     count: u32,
+    /// The first sink failure, retained to fail every later call.
+    failed: Option<SpillError>,
 }
 
 impl<W: std::io::Write> SpillWriter<W> {
@@ -232,6 +239,11 @@ impl<W: std::io::Write> SpillWriter<W> {
         ClusterRouting::new(identity.num_clusters, identity.num_segments).map_err(|_| {
             SpillError::Invalid("num_clusters/num_segments must satisfy 1 <= S <= K")
         })?;
+        // The reader refuses a zero dimension before allocating; the writer
+        // must refuse it too so both sides agree on the record length.
+        if identity.dimension == 0 {
+            return Err(SpillError::Limit("dimension outside the allowed range"));
+        }
         let mapping_len: usize = input_files.iter().try_fold(0usize, |len, file| {
             len.checked_add(8)
                 .and_then(|len| len.checked_add(file.identity.len()))
@@ -286,7 +298,15 @@ impl<W: std::io::Write> SpillWriter<W> {
             input_file_ids: input_files.iter().map(|file| file.id).collect(),
             record_len: record_len(identity.dimension),
             count: 0,
+            failed: None,
         })
+    }
+
+    /// The sink failure recorded by an earlier call, if any. A failed writer
+    /// refuses every later operation: its object is already partially
+    /// written and cannot satisfy the exact length/CRC contract.
+    fn poisoned(&self) -> Option<SpillError> {
+        self.failed.clone()
     }
 
     /// Append one record. The record must belong to this part's target
@@ -302,6 +322,30 @@ impl<W: std::io::Write> SpillWriter<W> {
     /// Never: the routing used for the ordinal check was validated at
     /// construction.
     pub fn push(&mut self, record: &SpillRecord) -> Result<(), SpillError> {
+        if let Some(err) = self.poisoned() {
+            return Err(err);
+        }
+        let result = self.push_validated(record);
+        if let Err(err @ SpillError::Io { .. }) = &result {
+            // A sink failure leaves the object truncated mid-record: the
+            // writer must never finish "successfully" from here.
+            self.failed = Some(err.clone());
+        }
+        result
+    }
+
+    /// Validate and append one record, the writer's failure-free path.
+    ///
+    /// # Errors
+    /// [`SpillError::Invalid`] for routing or encoding invariant
+    /// violations, [`SpillError::Overflow`] at the `u32` record-count cap,
+    /// and sink I/O errors. Byte-budget based part switching is an
+    /// orchestration decision (phase 2) and stays with the caller.
+    ///
+    /// # Panics
+    /// Never: the routing used for the ordinal check was validated at
+    /// construction.
+    fn push_validated(&mut self, record: &SpillRecord) -> Result<(), SpillError> {
         if record.global_cluster_id.get() >= self.identity.num_clusters {
             return Err(SpillError::Invalid("record cluster id out of range"));
         }
@@ -319,6 +363,16 @@ impl<W: std::io::Write> SpillWriter<W> {
             u32::try_from(record.code.len()).map_err(|_| SpillError::Overflow("code length"))?;
         if code_len != record_code_len(self.identity.dimension) {
             return Err(SpillError::Invalid("record code length mismatch"));
+        }
+        // The reader rejects set tail bits, so the writer must too: both
+        // sides of the format agree on what a stored code may contain.
+        let used = self.identity.dimension % 8;
+        if used != 0 {
+            let keep = (1u16 << used) - 1;
+            let last = record.code[record.code.len() - 1];
+            if (u16::from(last) & !keep) != 0 {
+                return Err(SpillError::Invalid("record code tail bits are set"));
+            }
         }
         if !record.bias.is_finite() || !record.multiplier.is_finite() {
             return Err(SpillError::Invalid("record factors must be finite"));
@@ -353,22 +407,27 @@ impl<W: std::io::Write> SpillWriter<W> {
     /// count).
     ///
     /// # Errors
-    /// Sink I/O errors.
+    /// A poisoned writer (an earlier sink failure), or sink I/O errors
+    /// while writing the trailer.
     pub fn finish(mut self) -> Result<(W, SpillSummary), SpillError> {
+        if let Some(err) = self.poisoned() {
+            return Err(err);
+        }
         let crc = self.crc.finish();
         let mut trailer = Vec::with_capacity(TRAILER_LEN);
         trailer.extend_from_slice(&self.count.to_le_bytes());
         trailer.extend_from_slice(&crc.to_le_bytes());
         trailer.extend_from_slice(&TRAILER_MAGIC);
         trailer.extend_from_slice(&0u32.to_le_bytes());
+        // finish consumes the writer, so its own trailer failure is terminal
+        // by construction; the poisoned guard above covers the earlier
+        // failures that would otherwise finish over a truncated object.
         self.sink.write_all(&trailer)?;
-        Ok((
-            self.sink,
-            SpillSummary {
-                record_count: self.count,
-                crc32c: crc,
-            },
-        ))
+        let summary = SpillSummary {
+            record_count: self.count,
+            crc32c: crc,
+        };
+        Ok((self.sink, summary))
     }
 }
 
@@ -1033,6 +1092,84 @@ mod tests {
             SpillReader::open(&bytes, &binding(&id), &SpillLimits::default()).unwrap_err(),
             SpillError::Invalid("duplicate input_file_id in the mapping")
         );
+    }
+
+    #[test]
+    fn writer_rejects_set_code_tail_bits() {
+        let id = identity(10);
+        let mut writer = SpillWriter::new(Vec::new(), id, &files()).unwrap();
+        // Dimension 10 uses 2 bits of the last code byte; the high six must
+        // stay clear, exactly as the reader requires.
+        assert_eq!(
+            writer
+                .push(&record(2, vec![0b0101_0101, 0b1111_1111]))
+                .unwrap_err(),
+            SpillError::Invalid("record code tail bits are set")
+        );
+    }
+
+    /// A sink that fails partway through: after one failed record write the
+    /// writer is poisoned and `finish` refuses instead of emitting a valid
+    /// trailer over the truncated object.
+    #[derive(Debug)]
+    struct FailingSink {
+        written: usize,
+        fail_at: usize,
+    }
+
+    impl std::io::Write for FailingSink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // Consume up to the failure point, then fail — the shape of a
+            // short write into a full local file.
+            let remaining = self.fail_at.saturating_sub(self.written);
+            let take = buf.len().min(remaining);
+            self.written += take;
+            if take == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "sink is full",
+                ));
+            }
+            Ok(take)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_sink_poisons_the_writer() {
+        let id = identity(10);
+        let header_len = MIN_HEADER_LEN + files()[0].identity.len() * 2 + 8 * 2;
+        // The header succeeds; the first record write fails.
+        let mut writer = SpillWriter::new(
+            FailingSink {
+                written: 0,
+                fail_at: header_len,
+            },
+            id,
+            &files(),
+        )
+        .unwrap();
+        let record = record(2, vec![0b0101_0101, 0b0000_0011]);
+        let err = writer.push(&record).unwrap_err();
+        assert!(matches!(err, SpillError::Io { .. }), "{err}");
+        // Every later call fails with the recorded error — including the
+        // trailer write that would otherwise report a valid count/CRC.
+        let err = writer.push(&record).unwrap_err();
+        assert!(matches!(err, SpillError::Io { .. }), "{err}");
+        let err = writer.finish().unwrap_err();
+        assert!(matches!(err, SpillError::Io { .. }), "{err}");
+    }
+
+    #[test]
+    fn zero_dimension_is_rejected_by_the_writer() {
+        let id = identity(0);
+        let result = SpillWriter::new(Vec::new(), id, &files());
+        assert!(matches!(
+            result,
+            Err(SpillError::Limit("dimension outside the allowed range"))
+        ));
     }
 
     /// Recompute the trailer checksum after mutating header/record bytes.
