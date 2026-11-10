@@ -83,6 +83,22 @@ pub enum SectionKind {
 }
 
 impl SectionKind {
+    /// Every kind in on-disk code order, so `ALL[i].code() == i + 1`.
+    pub const ALL: [Self; 12] = [
+        Self::VectorConfig,
+        Self::FileManifest,
+        Self::Centroids,
+        Self::Transform,
+        Self::ScalarFieldDir,
+        Self::ScalarDicts,
+        Self::ClusterEquality,
+        Self::ClusterDirectory,
+        Self::ChunkDirectory,
+        Self::ClusterMinMax,
+        Self::ChunkMinMax,
+        Self::ScalarValues,
+    ];
+
     /// Static name for error messages.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -285,6 +301,10 @@ mod tests {
         }
         assert!(SectionKind::from_code(0).is_none());
         assert!(SectionKind::from_code(13).is_none());
+        assert_eq!(SectionKind::ALL.len(), 12);
+        for (index, kind) in SectionKind::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(kind.code()), index + 1, "ALL is in code order");
+        }
         // Required set of the pure-vector release.
         assert!(SectionKind::VectorConfig.is_required());
         assert!(SectionKind::ChunkDirectory.is_required());

@@ -556,8 +556,10 @@ fn structural_tampering_is_caught_after_resigning() {
         .unwrap_err(),
         TidxError::Corrupt(_)
     ));
-    // A required section re-labelled as an unknown optional kind makes
-    // the required kind missing.
+    // A required section re-labelled as a reserved *optional* kind: kind 10
+    // (ClusterMinMax) is known to the code table but not implemented by this
+    // release, so skipping it is legal and the required kind is simply
+    // missing.
     let mut tampered = bytes.clone();
     let transform_entry = 17_136 + 64 + 3 * 64;
     tampered[transform_entry + 4..transform_entry + 6].copy_from_slice(&10u16.to_le_bytes());
@@ -584,16 +586,25 @@ fn structural_tampering_is_caught_after_resigning() {
         TidxError::UnsupportedComponent { kind: 99, .. }
     ));
     // A reserved-but-known kind required by this file is also unsupported:
-    // kinds 10..12 are not emitted by this release.
+    // kind 10 (ClusterMinMax) is not emitted by this release, and a required
+    // component the reader cannot honour must fail loudly instead of being
+    // dropped and resurfacing as a missing required kind.
     let mut tampered = bytes.clone();
     let transform_entry = 17_136 + 64 + 3 * 64;
     tampered[transform_entry + 4..transform_entry + 6].copy_from_slice(&10u16.to_le_bytes());
     resign_tidx(&mut tampered);
-    assert!(matches!(
-        TidxReader::open(&tampered, &fixture_identity(tampered.len() as u64), ReadLimits::default())
-            .unwrap_err(),
-        TidxError::Corrupt(detail) if detail.contains("missing required section kind 4")
-    ));
+    assert_eq!(
+        TidxReader::open(
+            &tampered,
+            &fixture_identity(tampered.len() as u64),
+            ReadLimits::default()
+        )
+        .unwrap_err(),
+        TidxError::UnsupportedComponent {
+            kind: 10,
+            version: 1
+        }
+    );
     // Offset/length overflow in a section entry.
     let mut tampered = bytes.clone();
     let config_entry = 17_136 + 64;

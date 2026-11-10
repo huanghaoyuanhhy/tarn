@@ -514,14 +514,17 @@ fn parse_section_catalog(
             "section entry offset",
         )?;
         let entry = parse_section_entry(&footer[base..base + 64], footer_offset)?;
-        validate_entry_uniqueness(&entry, &mut seen_ids, &mut seen_kinds)?;
+        validate_entry(&entry, &mut seen_ids, &mut seen_kinds)?;
         sections.push(entry);
     }
     validate_required_kinds(&sections)?;
     Ok(sections)
 }
 
-fn validate_entry_uniqueness(
+/// Per-entry rules: ids and kinds are unique, a kind this release does not
+/// implement may only be skipped, and unknown kinds are skippable only when
+/// optional.
+fn validate_entry(
     entry: &SectionEntry,
     seen_ids: &mut std::collections::BTreeSet<u32>,
     seen_kinds: &mut std::collections::BTreeSet<u16>,
@@ -532,42 +535,48 @@ fn validate_entry_uniqueness(
             entry.section_id
         )));
     }
-    match SectionKind::from_code(entry.kind_code) {
-        Some(_) => {
-            if !seen_kinds.insert(entry.kind_code) {
-                return Err(TidxError::Corrupt(format!(
-                    "duplicate section kind {}",
-                    entry.kind_code
-                )));
-            }
-            if entry.version != 1 {
-                return Err(TidxError::UnsupportedComponent {
-                    kind: u32::from(entry.kind_code),
-                    version: entry.version,
-                });
-            }
-        }
+    let Some(kind) = SectionKind::from_code(entry.kind_code) else {
         // Unknown kinds are skippable only when optional.
-        None if entry.required => {
+        if entry.required {
             return Err(TidxError::UnsupportedComponent {
                 kind: u32::from(entry.kind_code),
                 version: entry.version,
             });
         }
-        None => {}
+        return Ok(());
+    };
+    if !seen_kinds.insert(entry.kind_code) {
+        return Err(TidxError::Corrupt(format!(
+            "duplicate section kind {}",
+            entry.kind_code
+        )));
+    }
+    if entry.version != 1 {
+        return Err(TidxError::UnsupportedComponent {
+            kind: u32::from(entry.kind_code),
+            version: entry.version,
+        });
+    }
+    // This release implements exactly the required pure-vector kinds. The
+    // remaining known kinds (scalar 5..=7, MinMax 10..=12) are reserved:
+    // carrying one as a required component would force the reader to honour
+    // a section it does not understand, so only an optional entry may be
+    // skipped — and silently dropping a required one would be misreported
+    // later as a missing required kind.
+    if entry.required && !kind.is_required() {
+        return Err(TidxError::UnsupportedComponent {
+            kind: u32::from(entry.kind_code),
+            version: entry.version,
+        });
     }
     Ok(())
 }
 
 fn validate_required_kinds(sections: &[SectionEntry]) -> Result<(), TidxError> {
-    for kind in [
-        SectionKind::VectorConfig,
-        SectionKind::FileManifest,
-        SectionKind::Centroids,
-        SectionKind::Transform,
-        SectionKind::ClusterDirectory,
-        SectionKind::ChunkDirectory,
-    ] {
+    for kind in SectionKind::ALL {
+        if !kind.is_required() {
+            continue;
+        }
         if !sections.iter().any(|entry| entry.kind_code == kind.code()) {
             return Err(TidxError::Corrupt(format!(
                 "missing required section kind {}",
