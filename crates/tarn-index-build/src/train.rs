@@ -5,14 +5,18 @@
 //! every choice below is recorded where the record can verify it (the
 //! artifact's diagnostics JSON) and in the design document:
 //!
-//! - **Trainer** `LLOYDS_V2`: full-batch Lloyds k-means, at most
+//! - **Trainer** `LLOYDS_V1`: full-batch Lloyds k-means, at most
 //!   [`TRAINER_ITERATIONS`] iterations, seeded distinct random init from
 //!   the sample, metric-specific assignment with the lowest-cluster-id
-//!   tie-break (`AssignmentRule::LowestClusterId`), empty clusters keep
-//!   their previous centroid (design: empty clusters are legal). `V2` is
-//!   `V1` with the dot products summed in eight independent `f64` lanes
-//!   instead of one ascending chain, which is the shape the backend can
-//!   vectorize without a `target_feature` gate (see [`dot`]).
+//!   tie-break (`AssignmentRule::LowestClusterId`). Empty clusters are
+//!   refilled after every mean update the way FAISS does it: the largest
+//!   cluster is split in two by copying its centroid and perturbing the
+//!   pair symmetrically, so the next assignment sees two distinct
+//!   centroids; a cluster no donor can spare (fewer than two points) keeps
+//!   its previous centroid, so empty clusters remain legal. Dot products
+//!   are summed in eight independent `f64` lanes instead of one ascending
+//!   chain, which is the shape the backend can vectorize without a
+//!   `target_feature` gate (see [`dot`]).
 //! - **Metric conventions**: L2 assigns by minimizing `||x-c||²`
 //!   (equivalently maximizing `2·dot(x,c) − ||c||²` — never a plain dot);
 //!   plain IP assigns by maximizing `dot(x,c)` and keeps vector norms;
@@ -47,7 +51,9 @@ use crate::rng::SplitMix64;
 use crate::sampling::SampleOutcome;
 
 /// The trainer implementation this module freezes, recorded in diagnostics.
-pub const TRAINER_ALGORITHM: &str = "LLOYDS_V2";
+pub const TRAINER_ALGORITHM: &str = "LLOYDS_V1";
+/// The empty-cluster policy this module freezes, recorded in diagnostics.
+pub const EMPTY_CLUSTER_POLICY: &str = "FAISS_SPLIT_V1";
 /// The rotation implementation this module freezes, recorded in diagnostics.
 pub const ROTATION_ALGORITHM: &str = "GAUSS_GRAM_SCHMIDT_V1";
 /// Full-batch Lloyds iteration cap. Iterating to convergence is bounded by
@@ -127,7 +133,8 @@ pub fn train(
         .iter()
         .map(|vector| rotate(&rotation, vector, dimension))
         .collect();
-    let (centroids, iterations) = lloyds(&rotated, actual_clusters, seed, metric);
+    let (centroids, iterations, empty_cluster_splits) =
+        lloyds(&rotated, actual_clusters, seed, metric);
     let clusters_usize =
         usize::try_from(actual_clusters).map_err(|_| TrainError::Overflow("K".to_owned()))?;
     let centroid_count = clusters_usize
@@ -154,6 +161,8 @@ pub fn train(
             Normalization::UnitL2 => "unit_l2",
         },
         "assignment_rule": "lowest_cluster_id",
+        "empty_cluster_policy": EMPTY_CLUSTER_POLICY,
+        "empty_cluster_splits": empty_cluster_splits,
         "sample_rows": sample.vectors.len(),
         "sample_rows_preprocessing_excluded": unencodable,
         "actual_clusters": actual_clusters,
@@ -376,15 +385,19 @@ fn gaussian_row(rng: &mut SplitMix64, dimension: usize) -> Vec<f64> {
 }
 
 /// Full-batch Lloyds k-means in the rotated space: metric-specific
-/// assignment with the lowest-cluster-id tie-break, `f64` means, empty
-/// clusters keep their previous centroid. Sample counts and stored
-/// parameters sit far below `f64`/`f32`'s exact ranges, so the two casts
-/// below carry those invariants.
+/// assignment with the lowest-cluster-id tie-break, `f64` means, and empty
+/// clusters split off the largest cluster after every mean update (see
+/// [`split_empty_clusters`]). Sample counts and stored parameters sit far
+/// below `f64`/`f32`'s exact ranges, so the two casts below carry those
+/// invariants.
+///
+/// Returns the flattened centroids, the number of iterations run and the
+/// total number of empty-cluster splits performed.
 ///
 /// # Panics
 /// Never: `k >= 1` and every vector's dimension matches.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<f32>, u32) {
+fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<f32>, u32, u32) {
     let dimension = vectors[0].len();
     let k = usize::try_from(k).expect("k fits usize");
 
@@ -404,6 +417,7 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
 
     let mut assignments = vec![usize::MAX; vectors.len()];
     let mut iterations = 0u32;
+    let mut empty_cluster_splits = 0u32;
     for _ in 0..TRAINER_ITERATIONS {
         iterations += 1;
         // ||c||² moves with the means, so it is rebuilt once per iteration
@@ -425,7 +439,8 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
         if !changed {
             break;
         }
-        // Means in f64; empty clusters keep their previous centroid.
+        // Means in f64; empty clusters are split off the largest cluster
+        // below instead of keeping a centroid no point chose.
         let mut sums = vec![vec![0.0_f64; dimension]; k];
         let mut counts = vec![0_usize; k];
         for (vector, &cluster) in vectors.iter().zip(&assignments) {
@@ -443,6 +458,7 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
                 .map(|sum| sum / counts[cluster] as f64)
                 .collect();
         }
+        empty_cluster_splits += split_empty_clusters(&mut centroids, &mut counts);
     }
     let flat = centroids
         .into_iter()
@@ -454,7 +470,77 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
             }
         })
         .collect();
-    (flat, iterations)
+    (flat, iterations, empty_cluster_splits)
+}
+
+/// Perturbation applied to a split pair, FAISS's own constant: "a bit above
+/// machine epsilon for float16". The child scales up where the donor scales
+/// down, coordinate by coordinate, so the pair stays centered on the donor
+/// centroid while becoming distinguishable to the next assignment.
+const SPLIT_PERTURBATION: f64 = 1.0 / 1024.0;
+
+/// Refill empty clusters the way FAISS's `split_clusters` does: copy the
+/// largest cluster's centroid into the empty slot, perturb the pair
+/// symmetrically by [`SPLIT_PERTURBATION`] with the sign alternating by
+/// coordinate index, and book an even split of the donor's count so later
+/// splits in the same pass see the reduced population.
+///
+/// The perturbation is what makes the copy useful: for `SquaredL2` the
+/// bisection plane between the pair passes through the donor centroid, so
+/// the split cuts the donor's region instead of duplicating it. FAISS draws
+/// the donor with probability proportional to its population (from an RNG
+/// seeded 1234) and falls back to the largest cluster; this trainer always
+/// takes the largest, lowest id on ties, so the frozen parameters depend
+/// only on the plan's seed and the sample.
+///
+/// A donor must own at least two points. When no cluster can spare one, the
+/// empty clusters keep their previous centroids: empty clusters are legal
+/// (design §6), just not free.
+///
+/// Returns the number of splits performed.
+fn split_empty_clusters(centroids: &mut [Vec<f64>], counts: &mut [usize]) -> u32 {
+    let mut splits = 0;
+    for empty in 0..centroids.len() {
+        if counts[empty] != 0 {
+            continue;
+        }
+        let Some(donor) = largest_donor(counts) else {
+            // Every cluster owns at most one point, so no split can move
+            // one of them into the empty cell.
+            break;
+        };
+        let source = centroids[donor].clone();
+        for (coordinate, value) in source.iter().enumerate() {
+            let (child_scale, donor_scale) = if coordinate % 2 == 0 {
+                (1.0 + SPLIT_PERTURBATION, 1.0 - SPLIT_PERTURBATION)
+            } else {
+                (1.0 - SPLIT_PERTURBATION, 1.0 + SPLIT_PERTURBATION)
+            };
+            centroids[empty][coordinate] = value * child_scale;
+            centroids[donor][coordinate] = value * donor_scale;
+        }
+        // Assume an even split of the donor, as FAISS does; the next
+        // assignment recounts from the real assignments.
+        counts[empty] = counts[donor] / 2;
+        counts[donor] -= counts[empty];
+        splits += 1;
+    }
+    splits
+}
+
+/// The donor for a split: the largest cluster, the lowest id on ties.
+/// Clusters with fewer than two points cannot spare one and are never
+/// donors.
+fn largest_donor(counts: &[usize]) -> Option<usize> {
+    let mut donor = None;
+    let mut largest = 1; // a donor needs at least two points
+    for (cluster, &count) in counts.iter().enumerate() {
+        if count > largest {
+            donor = Some(cluster);
+            largest = count;
+        }
+    }
+    donor
 }
 
 /// The metric's assignment rule: `SquaredL2` maximizes
@@ -766,6 +852,118 @@ mod tests {
         assert_eq!(
             nearest_centroid(&[1.0, 0.0], &centroids, &norms, IndexMetric::SquaredL2),
             0
+        );
+    }
+
+    /// FAISS's split, pinned with hand-derived values: the child copies the
+    /// largest donor, the pair is scaled apart coordinate by coordinate (even
+    /// coordinates scale the child up and the donor down, odd coordinates the
+    /// reverse) and the donor's count is halved. Dropping the perturbation,
+    /// picking the runner-up, or keeping the stale centroid fails an
+    /// assertion here.
+    #[test]
+    fn empty_cluster_split_copies_perturbs_and_halves_the_largest_donor() {
+        let mut centroids = vec![
+            vec![8.0, 20.0, -4.0], // seven points: the donor
+            vec![-1.0, 2.0, 3.0],  // two points: the runner-up
+            vec![0.5, 0.5, 0.5],   // empty: overwritten
+        ];
+        let mut counts = vec![7usize, 2, 0];
+        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 1);
+        assert_eq!(counts, vec![4, 2, 3], "the donor's seven points split 3/4");
+        let eps = SPLIT_PERTURBATION;
+        assert_eq!(
+            centroids[2],
+            vec![8.0 * (1.0 + eps), 20.0 * (1.0 - eps), -4.0 * (1.0 + eps)]
+        );
+        assert_eq!(
+            centroids[0],
+            vec![8.0 * (1.0 - eps), 20.0 * (1.0 + eps), -4.0 * (1.0 - eps)]
+        );
+        assert_eq!(
+            centroids[1],
+            vec![-1.0, 2.0, 3.0],
+            "the runner-up is untouched"
+        );
+    }
+
+    /// A donor must own at least two points. With one point per cluster no
+    /// split can move a point, so the empty cluster keeps its previous
+    /// centroid instead of duplicating a singleton (FAISS rejects this case
+    /// with an `n > k` assertion; the artifact's empties stay legal).
+    #[test]
+    fn no_donor_with_two_points_leaves_the_empty_cluster_alone() {
+        let mut centroids = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
+        let mut counts = vec![1usize, 0];
+        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 0);
+        assert_eq!(centroids, vec![vec![1.0, 2.0], vec![3.0, 4.0]]);
+        assert_eq!(counts, vec![1, 0]);
+    }
+
+    /// Two empty clusters split the same donor twice: after the first split
+    /// the donor's booked count halves, so the second pass re-picks it on the
+    /// 4/4 tie with its own child (lowest id) and the perturbation stacks on
+    /// the first one. This is FAISS's bookkeeping, and the reason the helper
+    /// updates `counts` at all.
+    #[test]
+    fn successive_splits_halve_the_donor_count() {
+        let mut centroids = vec![vec![10.0], vec![20.0], vec![0.0], vec![0.0]];
+        let mut counts = vec![8usize, 4, 0, 0];
+        assert_eq!(split_empty_clusters(&mut centroids, &mut counts), 2);
+        let eps = SPLIT_PERTURBATION;
+        assert_eq!(counts, vec![2, 4, 4, 2], "8/2 = 4, then 4/2 = 2");
+        assert_eq!(centroids[2], vec![10.0 * (1.0 + eps)]);
+        assert_eq!(centroids[3], vec![10.0 * (1.0 - eps) * (1.0 + eps)]);
+        assert_eq!(centroids[0], vec![10.0 * (1.0 - eps) * (1.0 - eps)]);
+        assert_eq!(centroids[1], vec![20.0], "the runner-up never donates");
+    }
+
+    /// The split is wired into the loop, not just available: eight identical
+    /// vectors give two centroids on the same point, so the first assignment
+    /// leaves cluster 1 empty and the split must replace its stale centroid
+    /// with the perturbed copy of the donor. Without the split the frozen
+    /// slot is the duplicated init point and the pair never differs.
+    #[test]
+    fn lloyds_splits_empty_clusters_inside_the_iteration_loop() {
+        let vectors = vec![vec![10.0_f32, 10.0]; 8];
+        let (centroids, iterations, splits) = lloyds(&vectors, 2, 7, IndexMetric::SquaredL2);
+        assert_eq!(iterations, 2, "the second assignment finds no change");
+        assert_eq!(splits, 1, "exactly one empty cluster on the first update");
+        assert_eq!(
+            centroids,
+            vec![
+                9.990_234_f32, // 10 * (1 - 1/1024), stored as f32
+                10.009_766,    // 10 * (1 + 1/1024), stored as f32
+                10.009_766,    // 10 * (1 + 1/1024), stored as f32
+                9.990_234,     // 10 * (1 - 1/1024), stored as f32
+            ],
+            "the frozen pair is the perturbed donor, not the stale duplicate"
+        );
+    }
+
+    /// The artifact records the policy and the split count, and the frozen
+    /// centroids come out perturbed: three identical vectors under `K = 2`
+    /// force an empty cluster on the first update, so at least one split
+    /// runs and the two frozen centroid rows differ.
+    #[test]
+    fn training_records_and_applies_the_empty_cluster_split() {
+        let plan = plan(2, 2, 1, DistanceMetric::L2);
+        let vectors = vec![vec![10.0_f32, 10.0]; 3];
+        let trained = train(&plan, &sample(vectors)).unwrap();
+        assert_eq!(trained.actual_clusters, 2);
+        let diagnostics: serde_json::Value = serde_json::from_str(&trained.diagnostics).unwrap();
+        assert_eq!(diagnostics["trainer"], TRAINER_ALGORITHM);
+        assert_eq!(diagnostics["empty_cluster_policy"], EMPTY_CLUSTER_POLICY);
+        assert!(
+            diagnostics["empty_cluster_splits"].as_u64().unwrap_or(0) >= 1,
+            "the first update leaves a cluster empty: {diagnostics}"
+        );
+        let parsed = Training::read(&trained.artifact, &TrainingLimits::default()).unwrap();
+        let centroids = parsed.centroids();
+        assert_ne!(
+            centroids[0..2],
+            centroids[2..4],
+            "an empty split pair would be identical"
         );
     }
 }

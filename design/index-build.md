@@ -382,16 +382,26 @@ space; do not describe the RaBitQ rotation as an embedding model being trained.
 Freeze actual f32 parameters before encoding, with deterministic tie-breaking such
 as smallest cluster ID. Saving only a seed cannot reconstruct the same transform
 across library versions. Reduce `K` for insufficient accepted samples under §4.2
-or reject an explicit incompatible configuration. Empty clusters remain legal.
+or reject an explicit incompatible configuration. Empty clusters remain legal:
+the trainer refills them by splitting the largest cluster, and only an empty
+cluster no donor can spare keeps its previous centroid.
 
 The implemented trainer (Stage 1, `tarn-index-build::train`) freezes its
-choices into every artifact's diagnostics JSON: `LLOYDS_V2` — full-batch
+choices into every artifact's diagnostics JSON: `LLOYDS_V1` — full-batch
 Lloyds k-means over the rotated sample, at most 10 iterations, seeded
 distinct random init from the sample, metric-specific assignment with the
-lowest-cluster-id tie-break, empty clusters keeping their previous centroid,
-f64 accumulation throughout, with every dot product summed in eight
-independent f64 lanes so the backend can vectorize without a target-feature
-gate (V2 differs from V1 only in that summation order); and
+lowest-cluster-id tie-break, f64 accumulation throughout, with every dot
+product summed in eight independent f64 lanes so the backend can vectorize
+without a target-feature gate, plus FAISS-style empty-cluster splitting
+(`FAISS_SPLIT_V1`): after every mean update each empty cluster takes a
+copy of the largest cluster's centroid, the pair is scaled symmetrically
+by ±1/1024 with the sign alternating by coordinate index, and the
+donor's booked count is halved, so the next assignment sees two distinct
+centroids (for L2 the bisection plane passes through the donor centroid);
+the donor is the
+largest count with the lowest id on ties — FAISS draws it proportionally
+from an RNG seeded 1234 — and an empty cluster no donor can spare (no
+cluster owns two points) keeps its previous centroid; and
 `GAUSS_GRAM_SCHMIDT_V1` — a seeded `f64`
 Gaussian matrix orthonormalized by Gram–Schmidt, stored row-major `f32`
 (`TransformKind::DenseF32RowMajor`) and applied as `y[i] = Σ_j R[i][j]·v[j]`
@@ -931,7 +941,7 @@ These choices preserve one frozen parameter set and routing plan, exactly one
 cluster and segment per indexed row, complete file coverage and atomic publication.
 
 The Stage 0→1 implementation froze its share of these choices with tests
-pinning the behavior: the trainer (`LLOYDS_V2`), the rotation generator
+pinning the behavior: the trainer (`LLOYDS_V1`), the rotation generator
 (`GAUSS_GRAM_SCHMIDT_V1`), the metric-specific assignment rules, the
 sampling policy (`ROW_GROUP_PRIORITY_V1`) with driver-level budget knobs
 (documented defaults), the attempt/artifact identity scheme (per-attempt
