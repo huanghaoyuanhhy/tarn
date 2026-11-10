@@ -348,6 +348,16 @@ pub enum PlanValidity {
     Invalidated(InvalidationReason),
 }
 
+/// The §4.1 revision gate's answer. The enclosing `Result` carries the
+/// third outcome: a catalog read that failed, which is neither a match
+/// nor a proven invalidation, so the gate refuses to answer.
+enum BindingCheck {
+    /// Both live records match the plan's names/paths and revisions.
+    Valid(CurrentRecords),
+    /// The plan provably no longer binds: the build must stop.
+    Invalidated(InvalidationReason),
+}
+
 /// A recovered build: the pinned plan plus access re-acquired from the
 /// current Source record after the revision gate passed (design §4 — no
 /// stored handle or credentials are ever reused).
@@ -573,8 +583,8 @@ impl<R: BuildResolver> IndexBuildService<R> {
     /// proven invalidation (design §4.1), so the gate refuses to answer.
     pub async fn check_validity(&self, plan: &BuildPlanRecord) -> Result<PlanValidity, PlanError> {
         Ok(match self.current_binding(plan).await? {
-            Ok(_) => PlanValidity::Valid,
-            Err(reason) => PlanValidity::Invalidated(reason),
+            BindingCheck::Valid(_) => PlanValidity::Valid,
+            BindingCheck::Invalidated(reason) => PlanValidity::Invalidated(reason),
         })
     }
 
@@ -590,8 +600,8 @@ impl<R: BuildResolver> IndexBuildService<R> {
     pub async fn recover(&self, index_id: &str, plan_id: &str) -> Result<Recovery, PlanError> {
         let plan = self.load_plan(index_id, plan_id).await?;
         let records = match self.current_binding(&plan).await? {
-            Ok(records) => records,
-            Err(reason) => return Ok(Recovery::Invalidated(reason)),
+            BindingCheck::Valid(records) => records,
+            BindingCheck::Invalidated(reason) => return Ok(Recovery::Invalidated(reason)),
         };
         // Re-acquire access from the current record (design §4): the plan
         // carries no storage configuration, so the operator is resolved from
@@ -601,13 +611,11 @@ impl<R: BuildResolver> IndexBuildService<R> {
     }
 
     /// Compare the plan's binding against fresh reads of both live records.
-    /// `Ok(records)` is the §4.1 "both match" row; `Err(reason)` is the
-    /// "invalidated" row; store/catalog faults propagate as `Err(PlanError)`
-    /// — the "retry or fail, never skip the gate" row.
-    async fn current_binding(
-        &self,
-        plan: &BuildPlanRecord,
-    ) -> Result<Result<CurrentRecords, InvalidationReason>, PlanError> {
+    /// [`BindingCheck::Valid`] is the §4.1 "both match" row;
+    /// [`BindingCheck::Invalidated`] is the "invalidated" row; store/catalog
+    /// faults propagate as `Err(PlanError)` — the "retry or fail, never skip
+    /// the gate" row.
+    async fn current_binding(&self, plan: &BuildPlanRecord) -> Result<BindingCheck, PlanError> {
         let path =
             MountPath::new(plan.binding.mount_path.clone()).map_err(|_| PlanError::Corrupt {
                 key: plan_key(&plan.index_id, &plan.plan_id),
@@ -619,26 +627,32 @@ impl<R: BuildResolver> IndexBuildService<R> {
         let mount = match self.catalog.mounts().get(&path).await {
             Ok(mount) => mount,
             Err(RepoError::NotFound) => {
-                return Ok(Err(InvalidationReason::MountMissing {
-                    mount_path: plan.binding.mount_path.clone(),
-                }));
+                return Ok(BindingCheck::Invalidated(
+                    InvalidationReason::MountMissing {
+                        mount_path: plan.binding.mount_path.clone(),
+                    },
+                ));
             }
             Err(err) => return Err(err.into()),
         };
         if mount.revision != plan.binding.mount_revision {
-            return Ok(Err(InvalidationReason::MountRevisionChanged {
-                mount_path: plan.binding.mount_path.clone(),
-                planned: plan.binding.mount_revision.clone(),
-                current: mount.revision,
-            }));
+            return Ok(BindingCheck::Invalidated(
+                InvalidationReason::MountRevisionChanged {
+                    mount_path: plan.binding.mount_path.clone(),
+                    planned: plan.binding.mount_revision.clone(),
+                    current: mount.revision,
+                },
+            ));
         }
         // The revision comparison already covers re-binding, but the name
         // identity is the gate's contract, not an inference.
         if mount.spec.source.to_string() != plan.binding.source_name {
-            return Ok(Err(InvalidationReason::SourceUnbound {
-                mount_path: plan.binding.mount_path.clone(),
-                source_name: plan.binding.source_name.clone(),
-            }));
+            return Ok(BindingCheck::Invalidated(
+                InvalidationReason::SourceUnbound {
+                    mount_path: plan.binding.mount_path.clone(),
+                    source_name: plan.binding.source_name.clone(),
+                },
+            ));
         }
         let name = tarn_core::source::SourceName::new(&plan.binding.source_name).map_err(|_| {
             PlanError::Corrupt {
@@ -649,20 +663,24 @@ impl<R: BuildResolver> IndexBuildService<R> {
         let source = match self.catalog.sources().get(&name).await {
             Ok(source) => source,
             Err(RepoError::NotFound) => {
-                return Ok(Err(InvalidationReason::SourceMissing {
-                    name: plan.binding.source_name.clone(),
-                }));
+                return Ok(BindingCheck::Invalidated(
+                    InvalidationReason::SourceMissing {
+                        name: plan.binding.source_name.clone(),
+                    },
+                ));
             }
             Err(err) => return Err(err.into()),
         };
         if source.revision != plan.binding.source_revision {
-            return Ok(Err(InvalidationReason::SourceRevisionChanged {
-                name: plan.binding.source_name.clone(),
-                planned: plan.binding.source_revision.clone(),
-                current: source.revision,
-            }));
+            return Ok(BindingCheck::Invalidated(
+                InvalidationReason::SourceRevisionChanged {
+                    name: plan.binding.source_name.clone(),
+                    planned: plan.binding.source_revision.clone(),
+                    current: source.revision,
+                },
+            ));
         }
-        Ok(Ok(CurrentRecords { source }))
+        Ok(BindingCheck::Valid(CurrentRecords { source }))
     }
 }
 

@@ -57,6 +57,56 @@ pub enum MountError {
     Repo(#[from] RepoError),
 }
 
+/// A failure observed while resolving a mount: the Source record, the
+/// table reader and the store. Search and build resolution both observe
+/// exactly these; a query's dimension check is a *request* error and
+/// lives on [`MountError`] only, so build resolution cannot name one.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveFault {
+    #[error("source {0} is not registered; the mount cannot be resolved")]
+    SourceMissing(SourceName),
+    #[error("no table metadata found under `{0}`")]
+    TableNotFound(String),
+    #[error("invalid mount: {0}")]
+    InvalidMount(String),
+    #[error("corrupt table metadata: {0}")]
+    Corrupt(String),
+    #[error("{0}")]
+    Unsupported(String),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error(transparent)]
+    Repo(#[from] RepoError),
+}
+
+impl From<ResolveFault> for MountError {
+    fn from(fault: ResolveFault) -> Self {
+        match fault {
+            ResolveFault::SourceMissing(name) => Self::SourceMissing(name),
+            ResolveFault::TableNotFound(root) => Self::TableNotFound(root),
+            ResolveFault::InvalidMount(detail) => Self::InvalidMount(detail),
+            ResolveFault::Corrupt(detail) => Self::Corrupt(detail),
+            ResolveFault::Unsupported(detail) => Self::Unsupported(detail),
+            ResolveFault::Store(err) => Self::Store(err),
+            ResolveFault::Repo(err) => Self::Repo(err),
+        }
+    }
+}
+
+impl From<ResolveFault> for tarn_index_build::BuildResolveError {
+    fn from(fault: ResolveFault) -> Self {
+        match fault {
+            ResolveFault::SourceMissing(name) => Self::SourceMissing(name),
+            ResolveFault::TableNotFound(root) => Self::TableNotFound(root),
+            ResolveFault::InvalidMount(detail) => Self::InvalidMount(detail),
+            ResolveFault::Corrupt(detail) => Self::CorruptTable(detail),
+            ResolveFault::Unsupported(detail) => Self::Unsupported(detail),
+            ResolveFault::Store(err) => Self::Store(err),
+            ResolveFault::Repo(err) => Self::Repo(err),
+        }
+    }
+}
+
 /// Resolves logical mount paths against the catalog and the table-format
 /// readers. Cheaply cloneable; clones and every service composed over the
 /// same [`DataPlane`] read a Source through the same operators.
@@ -160,19 +210,21 @@ impl MountService {
     ) -> Result<TableSnapshot, MountError> {
         let source = self.resolve_source(entity).await?;
         let store = self.data_plane.store(&source.spec)?.with_meter(meter);
-        self.observe(entity, &source, store).await
+        self.observe(entity, &source, store)
+            .await
+            .map_err(MountError::from)
     }
 
     /// The Source record a mount names, or `SourceMissing` when it was
     /// deleted out from under the mount.
-    async fn resolve_source(&self, entity: &MountEntity) -> Result<SourceEntity, MountError> {
+    async fn resolve_source(&self, entity: &MountEntity) -> Result<SourceEntity, ResolveFault> {
         self.catalog
             .sources()
             .get(&entity.spec.source)
             .await
             .map_err(|err| match err {
-                RepoError::NotFound => MountError::SourceMissing(entity.spec.source.clone()),
-                other => MountError::Repo(other),
+                RepoError::NotFound => ResolveFault::SourceMissing(entity.spec.source.clone()),
+                other => ResolveFault::Repo(other),
             })
     }
 
@@ -184,7 +236,7 @@ impl MountService {
         entity: &MountEntity,
         source: &SourceEntity,
         store: ObjectStore,
-    ) -> Result<TableSnapshot, MountError> {
+    ) -> Result<TableSnapshot, ResolveFault> {
         let snapshot = self.current_snapshot(entity, source, store).await?;
         validate_vector_column(&entity.spec, &snapshot)?;
         Ok(snapshot)
@@ -195,7 +247,7 @@ impl MountService {
         entity: &MountEntity,
         source: &SourceEntity,
         store: ObjectStore,
-    ) -> Result<TableSnapshot, MountError> {
+    ) -> Result<TableSnapshot, ResolveFault> {
         let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let reader = IcebergReader::new(store, resolver);
         reader
@@ -282,26 +334,30 @@ impl MountService {
     /// refusal (design §5) rather than a silently empty input.
     ///
     /// # Errors
-    /// Request-level failures (`NotFound`, catalog faults) and every observed
-    /// failure: a missing table, a missing Source, an invalid vector column,
-    /// corrupt metadata or an unreachable store.
+    /// A missing mount, and every observed failure: a missing table, a
+    /// missing Source, an invalid vector column, corrupt metadata or an
+    /// unreachable store. A query's dimension check is not among them: it
+    /// is a search-request error, so this signature cannot name one.
     // `src/index_build.rs` adapts this once-only resolution to the build
     // library without exposing provider or credential configuration there.
-    pub async fn resolve_build(&self, path: &MountPath) -> Result<ResolvedBuild, MountError> {
+    pub async fn resolve_build(
+        &self,
+        path: &MountPath,
+    ) -> Result<ResolvedBuild, tarn_index_build::BuildResolveError> {
         let entity = self
             .catalog
             .mounts()
             .get(path)
             .await
             .map_err(|err| match err {
-                RepoError::NotFound => MountError::NotFound,
-                other => MountError::Repo(other),
+                RepoError::NotFound => tarn_index_build::BuildResolveError::MountMissing,
+                other => tarn_index_build::BuildResolveError::Repo(other),
             })?;
         if matches!(
             entity.spec.format,
             TableFormat::Parquet | TableFormat::MilvusBackup
         ) {
-            return Err(MountError::Unsupported(format!(
+            return Err(tarn_index_build::BuildResolveError::Unsupported(format!(
                 "format {:?} has no index build reader yet",
                 entity.spec.format
             )));
@@ -317,15 +373,15 @@ impl MountService {
     }
 }
 
-fn map_reader_error(err: ReaderError) -> MountError {
+fn map_reader_error(err: ReaderError) -> ResolveFault {
     match err {
-        ReaderError::TableNotFound(root) => MountError::TableNotFound(root),
+        ReaderError::TableNotFound(root) => ResolveFault::TableNotFound(root),
         ReaderError::ObjectNotFound(key) => {
-            MountError::Corrupt(format!("table references missing object `{key}`"))
+            ResolveFault::Corrupt(format!("table references missing object `{key}`"))
         }
-        ReaderError::Corrupt(detail) => MountError::Corrupt(detail),
-        ReaderError::Unsupported(detail) => MountError::Unsupported(detail),
-        ReaderError::Store(store_err) => MountError::Store(store_err),
+        ReaderError::Corrupt(detail) => ResolveFault::Corrupt(detail),
+        ReaderError::Unsupported(detail) => ResolveFault::Unsupported(detail),
+        ReaderError::Store(store_err) => ResolveFault::Store(store_err),
     }
 }
 
@@ -436,13 +492,13 @@ impl SearchService {
 
 /// The declared vector column must be a `list<float>` field of the table
 /// schema, or the mount cannot serve searches.
-fn validate_vector_column(spec: &MountSpec, snapshot: &TableSnapshot) -> Result<(), MountError> {
+fn validate_vector_column(spec: &MountSpec, snapshot: &TableSnapshot) -> Result<(), ResolveFault> {
     let field = snapshot.schema.field_by_name(&spec.vector_schema.column);
     let is_float_list = field.map(|field| &field.data_type).is_some_and(|data_type| {
         matches!(data_type, DataType::List { element } if **element == DataType::Float32)
     });
     if !is_float_list {
-        return Err(MountError::InvalidMount(format!(
+        return Err(ResolveFault::InvalidMount(format!(
             "vector column `{}` must be a list<float32> field of the table schema",
             spec.vector_schema.column
         )));

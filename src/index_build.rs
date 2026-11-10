@@ -8,26 +8,11 @@
 use tarn_core::mount::MountPath;
 use tarn_index_build::{BuildResolveError, BuildResolver, ResolvedBuild};
 
-use crate::service::{MountError, MountService};
+use crate::service::MountService;
 
 impl BuildResolver for MountService {
     async fn resolve_build(&self, path: &MountPath) -> Result<ResolvedBuild, BuildResolveError> {
-        let resolved = MountService::resolve_build(self, path)
-            .await
-            .map_err(|err| match err {
-                MountError::NotFound => BuildResolveError::MountMissing,
-                MountError::SourceMissing(name) => BuildResolveError::SourceMissing(name),
-                MountError::InvalidMount(detail) => BuildResolveError::InvalidMount(detail),
-                MountError::TableNotFound(root) => BuildResolveError::TableNotFound(root),
-                MountError::Corrupt(detail) => BuildResolveError::CorruptTable(detail),
-                MountError::Unsupported(detail) => BuildResolveError::Unsupported(detail),
-                MountError::DimensionMismatch { .. } => BuildResolveError::InvalidMount(
-                    "dimension mismatch cannot occur without a query".to_owned(),
-                ),
-                MountError::Store(err) => BuildResolveError::Store(err),
-                MountError::Repo(err) => BuildResolveError::Repo(err),
-            })?;
-        Ok(resolved)
+        MountService::resolve_build(self, path).await
     }
 }
 
