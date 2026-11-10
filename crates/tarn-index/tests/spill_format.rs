@@ -196,6 +196,43 @@ fn record_corruption_is_detected() {
     ));
 }
 
+/// A sink that refuses every byte with a chosen kind, standing in for a
+/// store that rejected the upload (a missing bucket, a revoked key).
+struct RefusingSink;
+
+impl std::io::Write for RefusingSink {
+    fn write(&mut self, _bytes: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied by the store",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn sink_error_kind_is_preserved() {
+    // The sink's `ErrorKind` reaches the caller instead of being flattened
+    // into the message, so a driver can tell a vanished object from a
+    // denied one without parsing text.
+    let Err(error) = SpillWriter::new(RefusingSink, identity(), &files()) else {
+        panic!("a refusing sink must fail the header write");
+    };
+    assert!(
+        matches!(
+            error,
+            tarn_index::spill::SpillError::Io {
+                kind: std::io::ErrorKind::PermissionDenied,
+                ..
+            }
+        ),
+        "{error}"
+    );
+}
+
 fn binding() -> SpillBinding {
     SpillBinding {
         index_generation: IndexGeneration::from_bytes(fixed_uuid(0xA0)),

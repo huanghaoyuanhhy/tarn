@@ -186,8 +186,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         prefix[6..8].copy_from_slice(&FORMAT_MINOR.to_le_bytes());
         prefix[8..12].copy_from_slice(&16u32.to_le_bytes());
         // 12..16 reserved zeros from the initialization.
-        sink.write_all(&prefix)
-            .map_err(|err| TidxError::Io(err.to_string()))?;
+        sink.write_all(&prefix)?;
         Ok(Self {
             position: CHUNK_ALIGN,
             sink,
@@ -224,11 +223,12 @@ impl<W: std::io::Write> SegmentWriter<W> {
     /// the writer limit, arithmetic overflow, sink I/O errors (poisoning).
     pub fn write_chunk(&mut self, chunk: &EncodedChunk) -> Result<(), TidxError> {
         if self.poisoned {
-            return Err(TidxError::Io(
-                "a previous sink write failed; the segment object is unfinished \
-                 and this writer cannot continue"
+            return Err(TidxError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: "a previous sink write failed; the segment object is \
+                          unfinished and this writer cannot continue"
                     .to_owned(),
-            ));
+            });
         }
         // Ordering validation reads the state without mutating it.
         let advancing = match self.current_cluster {
@@ -302,7 +302,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         let written = self
             .sink
             .write_all(&payload)
-            .map_err(|err| TidxError::Io(err.to_string()))
+            .map_err(TidxError::from)
             .and_then(|()| write_padding(&mut self.sink, stored_len - payload_len));
         if let Err(err) = written {
             self.poisoned = true;
@@ -337,11 +337,12 @@ impl<W: std::io::Write> SegmentWriter<W> {
     /// arithmetic overflow, sink I/O errors.
     pub fn finish(mut self) -> Result<u64, TidxError> {
         if self.poisoned {
-            return Err(TidxError::Io(
-                "a previous sink write failed; the segment object is unfinished \
-                 and cannot be completed"
+            return Err(TidxError::Io {
+                kind: std::io::ErrorKind::Other,
+                message: "a previous sink write failed; the segment object is \
+                          unfinished and cannot be completed"
                     .to_owned(),
-            ));
+            });
         }
         if self.current_cluster != Some(self.interval_len - 1) {
             return Err(TidxError::Corrupt(format!(
@@ -375,9 +376,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         let mut crc = Crc32c::new();
         crc.update(&trailer);
         trailer[36..40].copy_from_slice(&crc.finish().to_le_bytes());
-        self.sink
-            .write_all(&trailer)
-            .map_err(|err| TidxError::Io(err.to_string()))?;
+        self.sink.write_all(&trailer)?;
         Ok(file_len)
     }
 
@@ -400,9 +399,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
                 super::align_up(payload_len, alignment).ok_or(TidxError::Overflow("stored_len"))?;
             let mut crc = Crc32c::new();
             crc.update(payload);
-            self.sink
-                .write_all(payload)
-                .map_err(|err| TidxError::Io(err.to_string()))?;
+            self.sink.write_all(payload)?;
             write_padding(&mut self.sink, stored_len - payload_len)?;
             self.position += stored_len;
             stored.push(StoredSection {
@@ -575,9 +572,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
         let footer_len = footer.len() as u64;
         let mut crc = Crc32c::new();
         crc.update(&footer);
-        self.sink
-            .write_all(&footer)
-            .map_err(|err| TidxError::Io(err.to_string()))?;
+        self.sink.write_all(&footer)?;
         self.position += footer_len;
         Ok((footer_offset, footer_len, crc.finish()))
     }
@@ -588,8 +583,7 @@ fn write_padding(sink: &mut impl std::io::Write, bytes: u64) -> Result<(), TidxE
     let mut remaining = bytes;
     while remaining > 0 {
         let take = usize::try_from(remaining.min(ZEROES.len() as u64)).expect("capped at 4096");
-        sink.write_all(&ZEROES[..take])
-            .map_err(|err| TidxError::Io(err.to_string()))?;
+        sink.write_all(&ZEROES[..take])?;
         remaining -= take as u64;
     }
     Ok(())

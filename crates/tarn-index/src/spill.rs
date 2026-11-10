@@ -150,8 +150,22 @@ pub enum SpillError {
     Limit(&'static str),
     #[error("spill arithmetic overflow: {0}")]
     Overflow(&'static str),
-    #[error("spill sink I/O error: {0}")]
-    Io(String),
+    /// The sink rejected a write; `kind` and `message` come straight from
+    /// the underlying [`std::io::Error`].
+    #[error("spill sink I/O error: {message}")]
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+}
+
+impl From<std::io::Error> for SpillError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io {
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
 }
 
 /// Reader resource caps, checked before allocating from declared counts.
@@ -259,8 +273,7 @@ impl<W: std::io::Write> SpillWriter<W> {
         debug_assert_eq!(header.len(), header_len as usize);
         let mut crc = Crc32c::new();
         crc.update(&header);
-        sink.write_all(&header)
-            .map_err(|err| SpillError::Io(err.to_string()))?;
+        sink.write_all(&header)?;
         Ok(Self {
             sink,
             crc,
@@ -330,9 +343,7 @@ impl<W: std::io::Write> SpillWriter<W> {
         row.extend_from_slice(&record.multiplier.to_le_bytes());
         row.extend_from_slice(&record.code);
         self.crc.update(&row);
-        self.sink
-            .write_all(&row)
-            .map_err(|err| SpillError::Io(err.to_string()))?;
+        self.sink.write_all(&row)?;
         Ok(())
     }
 
@@ -349,9 +360,7 @@ impl<W: std::io::Write> SpillWriter<W> {
         trailer.extend_from_slice(&crc.to_le_bytes());
         trailer.extend_from_slice(&TRAILER_MAGIC);
         trailer.extend_from_slice(&0u32.to_le_bytes());
-        self.sink
-            .write_all(&trailer)
-            .map_err(|err| SpillError::Io(err.to_string()))?;
+        self.sink.write_all(&trailer)?;
         Ok((
             self.sink,
             SpillSummary {

@@ -273,10 +273,25 @@ pub enum TidxError {
         stored: u32,
         computed: u32,
     },
-    #[error("TIDX sink I/O error: {0}")]
-    Io(String),
+    /// The sink rejected a write; `kind` and `message` come straight from
+    /// the underlying [`std::io::Error`]. Poisoned-writer refusals use
+    /// `ErrorKind::Other`, because no new I/O is attempted.
+    #[error("TIDX sink I/O error: {message}")]
+    Io {
+        kind: std::io::ErrorKind,
+        message: String,
+    },
     #[error(transparent)]
     UnknownCode(#[from] config::UnknownCode),
+}
+
+impl From<std::io::Error> for TidxError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io {
+            kind: err.kind(),
+            message: err.to_string(),
+        }
+    }
 }
 
 #[cfg(test)]

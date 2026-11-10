@@ -1170,7 +1170,16 @@ fn sink_failure_poisons_the_writer() {
             rows: vec![row(0b0000_0001, 1.0, 2.0, 0, 0)],
         })
         .unwrap_err();
-    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    assert!(
+        matches!(
+            error,
+            TidxError::Io {
+                kind: std::io::ErrorKind::WriteZero,
+                ..
+            }
+        ),
+        "{error}"
+    );
     // Even a trivial empty-cluster declaration is refused after the poison.
     let error = writer
         .write_chunk(&EncodedChunk {
@@ -1178,9 +1187,27 @@ fn sink_failure_poisons_the_writer() {
             rows: vec![],
         })
         .unwrap_err();
-    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    assert!(
+        matches!(
+            error,
+            TidxError::Io {
+                kind: std::io::ErrorKind::Other,
+                ..
+            }
+        ),
+        "{error}"
+    );
     let error = writer.finish().unwrap_err();
-    assert!(matches!(error, TidxError::Io(_)), "{error}");
+    assert!(
+        matches!(
+            error,
+            TidxError::Io {
+                kind: std::io::ErrorKind::Other,
+                ..
+            }
+        ),
+        "{error}"
+    );
     // No retry wrote further bytes into the poisoned sink.
     assert_eq!(sink.buf.len(), 4_096 + 100);
 }
