@@ -3740,6 +3740,7 @@ dependencies = [
  "tarn-core",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

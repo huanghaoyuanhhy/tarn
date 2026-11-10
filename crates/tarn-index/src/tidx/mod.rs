@@ -23,6 +23,7 @@
 
 pub mod reader;
 pub mod records;
+pub mod verify;
 pub mod writer;
 
 use crate::config;

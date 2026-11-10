@@ -66,6 +66,16 @@ pub fn status_key(index_id: &str, plan_id: &str) -> String {
     format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/status.json")
 }
 
+/// The current unix time. Every record's completion timestamp comes from
+/// this one helper so call sites share the same clock convention.
+#[must_use]
+pub(crate) fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_secs()
+}
+
 /// Why a running stage stopped before completing. Cancelled and
 /// Invalidated are terminal for the build; Failed is retryable with a fresh
 /// attempt identity.

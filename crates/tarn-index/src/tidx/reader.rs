@@ -62,17 +62,19 @@ impl Default for ReadLimits {
 
 /// One parsed footer section entry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SectionEntry {
-    section_id: u32,
-    kind_code: u16,
-    version: u16,
-    required: bool,
-    alignment_log2: u8,
-    offset: u64,
-    payload_len: u64,
-    stored_len: u64,
-    item_count: u64,
-    payload_crc32c: u32,
+/// One parsed footer section entry: the bounded-readback view exposes the
+/// same fields the whole-object reader validates.
+pub(crate) struct SectionEntry {
+    pub(crate) section_id: u32,
+    pub(crate) kind_code: u16,
+    pub(crate) version: u16,
+    pub(crate) required: bool,
+    pub(crate) alignment_log2: u8,
+    pub(crate) offset: u64,
+    pub(crate) payload_len: u64,
+    pub(crate) stored_len: u64,
+    pub(crate) item_count: u64,
+    pub(crate) payload_crc32c: u32,
 }
 
 /// A validated segment over an in-memory object. Object-store range
@@ -388,6 +390,19 @@ fn validate_prefix(buf: &[u8]) -> Result<(), TidxError> {
 /// Returns `(footer_offset, footer_len, stored footer crc)`.
 fn validate_trailer(buf: &[u8], file_len: u64) -> Result<(u64, u64, u32), TidxError> {
     let trailer = &buf[to_usize(file_len - TRAILER_LEN, "trailer offset")?..];
+    validate_trailer_bytes(trailer, file_len)
+}
+
+/// The same validation over an already-extracted 64-byte trailer slice —
+/// the bounded-readback path (`verify.rs`) parses the suffix without the
+/// whole object resident.
+pub(crate) fn validate_trailer_bytes(
+    trailer: &[u8],
+    file_len: u64,
+) -> Result<(u64, u64, u32), TidxError> {
+    if trailer.len() != usize::try_from(TRAILER_LEN).map_err(|_| TidxError::Overflow("trailer"))? {
+        return Err(TidxError::Truncated("trailer".to_owned()));
+    }
     if trailer[60..64] != MAGIC {
         return Err(TidxError::BadMagic);
     }
@@ -475,7 +490,7 @@ fn validate_footer_envelope(
 
 /// Parse and validate the footer header and every section entry
 /// (TIDX design §3.2, §3.3, §3.5), including the required-kind check.
-fn parse_section_catalog(
+pub(crate) fn parse_section_catalog(
     footer: &[u8],
     footer_offset: u64,
 ) -> Result<Vec<SectionEntry>, TidxError> {

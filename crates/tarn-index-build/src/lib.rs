@@ -4,27 +4,51 @@
 //! [`stage`] defines the single-process coordination protocol — worker
 //! persistence order, completion records, and the checkpoint vocabulary.
 //! [`sampling`] and [`train`] implement the budgeted Stage-1 chain over the
-//! plan's pinned inputs; [`driver`] advances the durable stage boundaries.
-//! Mount/Source resolution stays at the composition site through
+//! plan's pinned inputs; [`map`] implements Stage 2 — the frozen task
+//! assignment, the one full scan, bounded spill persistence and per-task
+//! completion records; [`manifest`] owns the immutable accepted manifest
+//! that binds Reduce; [`reduce`] implements Stage 3 — the bounded merge of
+//! accepted spills into immutable TIDX segments with explicit empty results,
+//! the bounded upload and remote readback, per-ordinal completion records
+//! and the frozen output list; [`driver`] advances the durable stage
+//! boundaries. Mount/Source resolution stays at the composition site through
 //! [`BuildResolver`]; this crate depends on the catalog, table reader and
-//! object-store protocols, never on the server binary. Map/Reduce stages
-//! build on the same durable plan without moving these contracts back into
-//! transport or configuration code.
+//! object-store protocols, never on the server binary.
 
 mod driver;
+mod manifest;
+mod map;
 mod plan;
+mod reduce;
 mod resolve;
 mod rng;
 mod sampling;
 mod stage;
 mod train;
 
-pub use driver::{BuildDriver, BuildOutcome, BuildState, DriverConfig, DriverError};
+pub use driver::{
+    BuildDriver, BuildOutcome, BuildState, DriverConfig, DriverError, SegmentSummary,
+};
+pub use manifest::{
+    AcceptedIndexedFile, AcceptedManifest, AcceptedScanFile, AcceptedSpill, AcceptedTask,
+    MANIFEST_SCHEMA_VERSION, accepted_manifest_key, accepted_prefix,
+};
+pub use map::{
+    MAP_ASSIGNMENT_RULE, MAP_ASSIGNMENT_SCHEMA_VERSION, MAP_RECORD_SCHEMA_VERSION, MapAssignment,
+    MapBudget, MapFileDecision, MapRouting, MapTaskAssignment, MapTaskRecord, MapWorker,
+    SpillDescriptor, map_assignment_key, map_record_key, map_results_prefix, spill_part_key,
+};
 pub use plan::{
     BuildPlanRecord, CapturedPlan, INDEXES_PREFIX, IndexBuildConfig, IndexBuildService,
     InvalidationReason, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile,
     PlanRouting, PlanValidity, PublishCondition, RecoveredBuild, Recovery, index_meta_key,
     plan_key,
+};
+pub use reduce::{
+    AcceptedOutput, OUTPUTS_SCHEMA_VERSION, OutputsManifest, REDUCE_RECORD_SCHEMA_VERSION,
+    ReduceBudget, ReduceFileCount, ReduceOutcome, ReduceTaskRecord, ReduceWorker,
+    completed_outputs_key, reduce_ordinal_prefix, reduce_record_key, reduce_results_prefix,
+    segment_object_key,
 };
 pub use resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 pub use sampling::{SampleBudget, SampleError};

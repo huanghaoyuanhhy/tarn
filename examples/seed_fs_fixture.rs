@@ -7,7 +7,7 @@
 //!
 //! Writes the same objects as the in-process build tests: the Iceberg
 //! metadata under `<root>/table/` plus the Parquet data file its manifest
-//! promises (24 rows of 3-dimensional embeddings in two row groups). The
+//! promises (3 rows of 3-dimensional embeddings). The
 //! table URIs use `file://<root>` so an `fs` Source rooted there resolves
 //! them.
 
@@ -44,26 +44,26 @@ async fn main() {
     println!("  table/data/part-a.parquet ({} bytes)", parquet.len());
 }
 
-/// The Parquet data file the fixture manifest promises: 24 rows with
-/// 3-dimensional embeddings in two row groups, one NULL vector and one
-/// zero vector so the sampling counts are visible in the build report.
+/// The Parquet data file the fixture manifest promises: exactly its
+/// `record_count` 3 rows with 3-dimensional embeddings in one row group,
+/// one NULL vector so the sampling and Map counts are visible in the build
+/// report. Every non-NULL vector is encodable, so the build exercises the
+/// whole chain through Reduce's segment outputs instead of stopping at a
+/// whole-file fallback.
 fn searchable_data_file() -> Vec<u8> {
-    let mut rows: Vec<Option<Vec<Option<f32>>>> = (0..22)
-        .map(|i| {
-            Some(vec![
-                Some(i as f32),
-                Some((i % 7) as f32 - 3.0),
-                Some(if i % 2 == 0 { 1.0 } else { -1.0 }),
-            ])
-        })
-        .collect();
-    rows.push(None); // a NULL vector: non-searchable
-    rows.push(Some(vec![Some(0.0), Some(0.0), Some(0.0)])); // zero vector
+    // Small synthetic coordinates, exact in f32; the first coordinate never
+    // vanishes, so the norm is nonzero.
+    #[allow(clippy::cast_precision_loss)]
+    let rows: Vec<Option<Vec<Option<f32>>>> = vec![
+        Some(vec![Some(1.0), Some(2.0), Some(1.0)]),
+        None, // a NULL vector: non-searchable, not a fallback
+        Some(vec![Some(4.0), Some(-3.0), Some(-1.0)]),
+    ];
     ParquetFixture {
         columns: vec![FixtureColumn {
             id: 1,
             name: "id".into(),
-            values: ScalarValues::Int64((0..24).map(|i| Some(i)).collect()),
+            values: ScalarValues::Int64(vec![Some(0), Some(1), Some(2)]),
             nullable: false,
         }],
         vector: Some(FixtureVector {
@@ -71,7 +71,7 @@ fn searchable_data_file() -> Vec<u8> {
             name: "embedding".into(),
             rows,
         }),
-        row_groups: vec![12, 12],
+        row_groups: vec![3],
         ..ParquetFixture::default()
     }
     .write()

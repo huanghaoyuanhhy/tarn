@@ -10,16 +10,22 @@ These are design contracts. Phase 1 of §15 is implemented in
 `RANGE_UNIFORM` routing, immutable identities, the frozen training-artifact
 and spill encodings, and the minimal pure-vector TIDX writer/reader with
 fixed-format fixtures and the phase-1 feasibility experiment. Phase 2 has
-landed two slices in `tarn-index-build` — the durable build plan with the
+landed four slices in `tarn-index-build` — the durable build plan with the
 §4.1 revision gate (plan capture, immutable persistence, load validation,
-recovery), and the first real execution chain from plan capture to training
-completion: budgeted sampling over the pinned snapshot, the deterministic
+recovery), the first real execution chain from plan capture to training
+completion (budgeted sampling over the pinned snapshot, the deterministic
 trainer behind §5/§6, frozen training artifacts plus per-attempt completion
-records, and the single-process Driver with revision gates, cooperative
-cancellation and record-driven recovery. The root binary exposes the chain
-through `tarn index-build` / `tarn index-resume`. Map/Reduce orchestration,
-acceptance manifests, CAS publication, and the query path remain future
-phases; the phase table below marks what landed.
+records), the Map stage (§7): the frozen whole-file task assignment, the
+one full scan with bounded spill persistence, per-task attempt selection,
+and the immutable accepted manifest Reduce consumes, and the Reduce stage
+(§8–§10): one bounded merge task per ordinal over the accepted manifest,
+streaming immutable TIDX assembly with explicit empty results, the bounded
+upload and remote readback, per-ordinal completion records, and the frozen
+output list. The single-process Driver advances all of it with revision
+gates, cooperative cancellation and record-driven recovery, exposed through
+`tarn index-build` / `tarn index-resume`. The §10 generation-wide coverage
+audit and CAS publication remain future phases; the phase table below marks
+what landed.
 
 ## 1. Scope and decisions
 
@@ -159,7 +165,11 @@ stages reuse:
   Reduce adds: one selected completion per ordinal including explicit
   empties, and outputs identified by the accepted manifest they consumed.
   Neither stage re-opens the worker persistence order or the acceptance
-  rule.
+  rule. The Map stage implements its side of this contract in
+  `tarn-index-build::map` (assignment freeze, worker, task records) and
+  `tarn-index-build::manifest` (the accepted manifest); Reduce implements
+  its side in `tarn-index-build::reduce` (worker, bounded merge, completion
+  records, output list).
 
 ## 4. Resolve once and save the plan
 
@@ -455,6 +465,26 @@ or offsets/value areas, so the complete record is not assumed fixed-width. A fix
 vector portion does not make scalar payloads free or bounded by vector dimensions.
 Full raw vector columns need not be retained after encoding.
 
+The implemented Map stage (`tarn-index-build::map`, 2026-11) makes these choices:
+the assignment rule `WHOLE_FILE_CONTIGUOUS_V1` packs `input_file_id`-ordered
+whole files into contiguous tasks of at most `files_per_task`, frozen as a
+versioned `map-assignment.json` record that recovery reuses verbatim (never
+re-partitions); each attempt owns spill keys
+`indexes/<index_id>/staging/<generation>/seg_<ordinal>/from_task_<task>_<attempt>_<part>.spill`,
+immutable through `create_new`; encoding reuses the trainer's exact
+preprocessing/rotation/assignment conventions over the frozen artifact
+(`Encoder` in `map.rs`, with the L2 centroid norms hoisted but bit-identical);
+records buffer under a global cap (`max_buffered_records`) and drain into
+per-ordinal parts that rotate at `max_part_bytes`, with semaphore-bounded
+immutable uploads applying backpressure to the scan; MapBudget knobs are
+driver-level, not plan fields. A task result is one `MapTaskRecord` per
+attempt under `builds/<plan>/map-results/<task>/<attempt>.json`, persisted
+after every part it names; a value-level unencodable row (non-finite
+coordinates, zero/non-finite norm under cosine) stops its file's scan and
+falls the whole file back, while read/corruption/schema failures fail the
+attempt. Spill parts carry only vector records (`scalar_field_count = 0`);
+scalar payloads stay a future record-layout version.
+
 ### 7.1. Spill framing and manifests
 
 Each spill has a versioned header identifying generation, training, task, attempt,
@@ -532,6 +562,17 @@ is immutable and identified in every Reduce result. Replacing any accepted input
 requires a new manifest identity and invalidates dependent Reduce results; do not
 mix outputs produced from different accepted manifests.
 
+The implemented acceptance (`tarn-index-build::manifest`, 2026-11): after every
+task has one accepted record, the Driver derives the manifest content from those
+records alone (`AcceptedManifest::derive` — winning task/attempt pairs, indexed
+and scan file lists, spill descriptors, explicit empty ordinals), persists it once
+under `builds/<plan>/accepted/<manifest_id>.json`, and on every recovery verifies
+a frozen manifest end to end — each selected task record re-read and re-verified
+against durable parts, the content re-derived and compared. A frozen manifest is
+reused as a whole, never replaced: a record that no longer derives the manifest's
+content fails validation instead of re-freezing, so a Reduce consumer can bind to
+`manifest_id` safely.
+
 Late file fallback does not change frozen centroids or routing. A large cluster is
 not a reason to drop rows, reassign it, or classify its files for supplemental
 scanning. Format representation errors and underlying write failures remain explicit.
@@ -559,6 +600,25 @@ Merge neither retrains nor requantizes. Verify that every record's global cluste
 belongs to the assigned range and that its input file was accepted. Empty partitions
 produce a validated empty result instead of a TIDX file. Every ordinal still needs
 one selected successful completion, including empties.
+
+The implemented Reduce stage (`tarn-index-build::reduce`, 2026-11) freezes these
+choices: the worker consumes only the accepted manifest's descriptors (its struct
+holds no Source store, so a source-Parquet read is unrepresentable) and re-validates
+every part against the frozen bindings before its records are admitted; the mixed-
+spill exclusion filters records down to the manifest's indexed files before run
+formation. Sorting forms bounded local runs on disposable temporary disk (a
+fixed-width `TRUN` run format, one record budget) and merges them through a limited
+fan-in with per-run read buffers, merging in multiple passes when runs exceed the
+fan-in. Records stream cluster by cluster into consecutive Chunks under the plan's
+`P_target` payload target (at least one row per chunk), with every cluster of the
+routing interval — empty ones included — written in ascending local order, and a
+repeated source-row identity failing the attempt. The segment's `FileManifest` is
+exactly the ordinal's contributing plan files in ascending `input_file_id` order; a
+locator's segment-local `file_id` is that rank, deterministic across retries, and
+the plan's canonical URI doubles as the file's immutable content identity (pinned
+Iceberg data files are immutable; a future hash scheme extends the opaque field
+without a format change). Empty ordinals — no accepted parts, or every record
+excluded by fallback — persist an explicit empty result and produce no TIDX.
 
 ## 9. Assemble dictionaries, Chunks, and segments
 
@@ -646,6 +706,18 @@ baseline publication gate verifies remote object identity/length and all require
 section/Chunk checksums by bounded readback; account for this extra index read.
 A future verified end-to-end upload checksum contract may replace redundant reads,
 but a successful tail read alone does not validate every payload.
+
+The implemented upload path (2026-11) encodes the segment to a disposable local
+file and streams it through the storage layer's bounded streaming writer
+(`ObjectStore::create_new_streaming`, `if_not_exists` semantics on both single
+puts and multipart completes; guarded `fs`/`ram` backends hold their exclusive
+write lock for the upload and commit by atomic rename), computing a streaming
+object CRC while uploading — the whole object is never a byte array in memory.
+The worker's readback walks the trailer, footer catalog, every required section
+payload and every chunk payload through bounded range reads, checking identity,
+length, checksums, directory semantics and locator bounds before the completion
+record persists. The driver's acceptance and recovery re-verify the envelope —
+identity, length and footer checksum read fresh from the store — independently.
 
 The publication meta references immutable training through its versioned descriptor
 with object key, length, CRC32C and `training_id`. It inlines the frozen routing
@@ -862,8 +934,26 @@ sampling policy (`ROW_GROUP_PRIORITY_V1`) with driver-level budget knobs
 (documented defaults), the attempt/artifact identity scheme (per-attempt
 completion records and generation-scoped training keys), and the
 user-facing entry points (`tarn index-build` / `tarn index-resume`).
-Still open: measured budget defaults beyond the documented ones, quality
-gates, retention windows, and the publication API.
+The Map implementation froze its share: the assignment rule
+(`WHOLE_FILE_CONTIGUOUS_V1`, packed from a driver knob and persisted as
+its own record), the spill key layout
+(`indexes/<index_id>/staging/<generation>/seg_<ordinal>/from_task_<task>_<attempt>_<part>.spill`),
+the task-record and accepted-manifest JSON schemas (version 1), and the
+MapBudget knobs (`max_buffered_records`, `max_part_bytes`,
+`max_inflight_uploads`, `max_inflight_decode_bytes`, `check_every_row_groups`
+— documented defaults, driver-level). The Reduce implementation froze its
+share: the per-ordinal task/record/output identity scheme
+(`reduce-results/<ordinal>/<attempt>.json`, `completed-outputs.json`,
+`generations/<generation>/segments/<segment_id>.tidx`), the reduce-record
+and output-list JSON schemas (version 1), the sorted-run format
+(`TRUN` v1, fixed-width records, disposable local disk), the
+segment-local file-id rule (contributing plan files ascending, rank = local
+id, URI as content identity), and the ReduceBudget knobs (`max_run_bytes`,
+`merge_read_buffer_bytes`, `max_fan_in`, `upload_chunk_bytes`,
+`upload_concurrency`, `temp_dir`, `check_every_parts` — documented
+defaults, driver-level). Still open: measured budget defaults beyond the
+documented ones, quality gates, retention windows, the generation-wide
+coverage audit, and the publication API.
 
 ## 15. Implementation phases and exit criteria
 
@@ -875,7 +965,7 @@ model, not a weaker file-acceptance or durability model.
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
 | 1. Planning and format (implemented 2026-11) | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader — delivered in `tarn-index` (`plan`, `routing`, `identity`, `training`, `spill`, `tidx` modules) with committed fixtures under `tests/fixtures/` and the phase-1 experiment results in `crates/tarn-index/docs/feasibility.md` | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
-| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries — the Stage 0→1 chain is implemented (2026-11) in `tarn-index-build`: budgeted row-group sampling, the seeded trainer, frozen training artifacts + per-attempt completion records, the single-process Driver (revision gates, bounded periodic checks, cooperative cancellation, record-driven recovery) with the root binary's `tarn index-build`/`tarn index-resume`; Map/Reduce/validation/publication remain | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
+| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries — the Stage 0→1 chain (2026-11), the Map stage (2026-11), and the Reduce stage through the frozen output list (2026-11) are implemented in `tarn-index-build`: budgeted row-group sampling, the seeded trainer, frozen training artifacts + per-attempt completion records, the frozen whole-file Map assignment, the one full scan with bounded spill persistence, per-task attempt selection over durable records, the immutable accepted manifest, and Reduce — one bounded merge per ordinal over the accepted manifest, streaming immutable TIDX assembly with explicit empty results, the bounded upload with worker-side bounded readback, per-ordinal completion records and the frozen output list — all under the single-process Driver (revision gates, bounded periodic checks, cooperative cancellation, record-driven recovery) with the root binary's `tarn index-build`/`tarn index-resume`; the generation-wide coverage audit and CAS publication remain | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
 | 3. ANN query integration | Meta binding, centroid selection, arithmetic routing, Chunk loading/cache, RaBitQ candidate generation, Parquet refinement and supplemental scan merge | Compare row identities, exact refinement and fallback with the scan oracle; report recall separately; corruption/stale bindings/unsupported predicates discard all ANN contributions and scan the complete pinned snapshot |
 | 4. Scalar filtering | Complete dictionaries, dense postings, NULL/NaN masks, three-valued predicate execution and optional cluster pruning | Differential tests for full predicates before candidate truncation; high-cardinality workloads respect actual payload and memory budgets, with explicit capability fallback |
 | 5. Multiple workers and performance | Run existing task contracts across hosts, improve bounded scheduling/transfer and measured hot paths | Cross-host retries/crashes preserve unique coverage and immutable outputs; measure throughput, request counts, I/O amplification, tail latency and resource peaks |

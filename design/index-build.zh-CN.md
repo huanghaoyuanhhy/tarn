@@ -7,12 +7,16 @@
 契约。§15 的第一期已在 `tarn-index` 实现：容量规划（`N_plan`/`N_indexed`、
 `K`/`S`）、`RANGE_UNIFORM` 路由、不可变身份、冻结的训练产物与 spill 编码、
 最小纯向量 TIDX 读写（含固定格式 fixtures 与第一期可行性实验）。第二期已在
-`tarn-index-build` 落地两个切片——持久构建计划与 §4.1 revision 校验（计划捕获
-与不可变持久化、加载校验与恢复），以及第一条从计划捕获到训练完成的真实执行链：
+`tarn-index-build` 落地四个切片——持久构建计划与 §4.1 revision 校验（计划捕获
+与不可变持久化、加载校验与恢复）；第一条从计划捕获到训练完成的真实执行链：
 对固定快照的有预算采样、§5/§6 背后的确定性训练器、冻结的训练产物与逐 attempt
-的完成记录，以及带 revision 门禁、协作取消与记录驱动恢复的单进程 Driver。根
-二进制通过 `tarn index-build` / `tarn index-resume` 暴露这条链。Map/Reduce 编排、
-接受清单、CAS 发布与查询路径仍属后续阶段；下表分期标注了已落地内容。
+的完成记录；Map 阶段（§7）：冻结的整文件任务分配、一次全量扫描与有界
+spill 持久化、逐 task 的成功 attempt 选择，以及供 Reduce 绑定的不可变接受清单；
+以及 Reduce 阶段（§8–§10）：按接受清单对每个 ordinal 执行有界归并、流式组装
+不可变 TIDX 与显式空结果、有界上传与远端回读校验、逐 ordinal 完成记录，以及
+冻结的输出清单。单进程 Driver 以 revision 门禁、协作取消与记录驱动恢复推进全部
+阶段，通过 `tarn index-build` / `tarn index-resume` 暴露。§10 的整代覆盖审计与
+CAS 发布仍属后续阶段；下表分期标注了已落地内容。
 
 ## 1 范围与决策
 
@@ -127,6 +131,10 @@ tidx_staging/<index_generation>/
   冻结接受清单供 Reducer 按描述符消费（绝不列目录前缀），接受时按文件覆盖
   过滤。Reduce 增加：每个 ordinal（含显式空）各有一条被选中的完成记录，输出
   以其消费的接受清单标识。两个阶段都不改动 worker 持久化顺序与接受规则。
+  Map 阶段已在 `tarn-index-build::map`（分配冻结、worker、task 记录）与
+  `tarn-index-build::manifest`（接受清单）实现自己的这份契约，Reduce 阶段在
+  `tarn-index-build::reduce`（worker、有界归并、完成记录、输出清单）实现自己的
+  契约。
 
 ## 4 一次解析并保存计划
 
@@ -366,6 +374,22 @@ Trailer (16 B): crc32c u32 | reserved u32=0 | magic "TTRN" | version u32=1
 假定完整记录定长；向量部分定长不代表标量不占空间或受维度限制。编码后无需保留
 整列原始向量。
 
+已实现的 Map 阶段（`tarn-index-build::map`，2026-11）做出如下选择：分配规则
+`WHOLE_FILE_CONTIGUOUS_V1` 按 `input_file_id` 顺序把整文件打包为不超过
+`files_per_task` 的连续 task，冻结为版本化的 `map-assignment.json` 记录，恢复时
+原样复用（绝不重新划分）；每个 attempt 拥有 spill key
+`indexes/<index_id>/staging/<generation>/seg_<ordinal>/from_task_<task>_<attempt>_<part>.spill`，
+经 `create_new` 天然不可变；编码在冻结产物上复用训练器完全一致的
+预处理/旋转/指派约定（`map.rs` 的 `Encoder`，L2 质心范数提出循环外但逐位一致）；
+记录在全局上限（`max_buffered_records`）内缓冲，按 `max_part_bytes` 轮转
+per-ordinal part，信号量限流的不可变上传对扫描施加反压；MapBudget 各项是
+driver 级运行参数，不是 plan 字段。task 结果是每个 attempt 一条
+`MapTaskRecord`，落在 `builds/<plan>/map-results/<task>/<attempt>.json`，
+在其命名的全部 part 持久化之后写入；数值级不可编码的行（非有限坐标、cosine
+下零/非有限范数）终止该文件扫描并整文件回退，而读取错误、损坏与 schema 违规
+直接失败 attempt。spill part 只承载向量记录（`scalar_field_count = 0`）；
+标量载荷留待未来的记录布局版本。
+
 ### 7.1 Spill 编码与清单
 
 每个 spill 带版本化 header，标识 generation、training、task、attempt、part、
@@ -434,6 +458,14 @@ Reducer 只消费胜出对象与已接受文件。接受清单不可变，每个
 替换任何已接受输入都须生成新清单身份，并使依赖它的 Reduce 结果失效；不能混合
 不同接受清单产生的输出。
 
+已实现的接受逻辑（`tarn-index-build::manifest`，2026-11）：全部 task 各有一条
+被接受的记录后，Driver 仅从这些记录推导清单内容（`AcceptedManifest::derive` ——
+胜出的 task/attempt 对、indexed 与 scan 文件列表、spill 描述符、显式空 ordinal），
+在 `builds/<plan>/accepted/<manifest_id>.json` 下一次性持久化；每次恢复都对冻结
+清单做端到端校验——逐条重读被选中的 task 记录并对照持久 part 重新核验，再重新
+推导内容并比较。冻结清单整体复用、绝不替换：不再能推导出清单内容的 task 记录
+会导致校验失败，而不是重新冻结，因此 Reduce 消费者可以安全绑定 `manifest_id`。
+
 训练后发生文件回退，不改变质心和路由。大簇不能成为丢行、改分配或把文件列入补扫
 的理由；格式无法表示和底层写入失败仍须明确处理。
 
@@ -456,6 +488,20 @@ upload 控制工作集。超大簇仍与该 ordinal 的其他簇共处一段，�
 归并不重新训练或量化。每条记录的全局簇须属于当前分区，源文件须已接受。空分区
 产生经过校验的空结果，不写 TIDX；每个 ordinal 都必须有一份胜出的成功完成记录，
 空分区也不例外。
+
+已实现的 Reduce 阶段（`tarn-index-build::reduce`，2026-11）冻结了这些选择：worker
+只消费接受清单的描述符（其结构不含 Source 句柄，读源 Parquet 在类型上不可表达），
+并在记录进入归并前按冻结绑定重新校验每个 spill part；混合 spill 的排除在 run
+形成前按清单的 indexed 文件集过滤。排序在有临时盘上形成有界本地 runs（固定宽度
+`TRUN` run 格式，受单 run 字节预算约束），经受限 fan-in（每个 run 一个读缓冲，
+超出 fan-in 时多轮归并）多路归并。记录按簇流式写入连续 Chunks（`P_target`
+payload 目标，每个 Chunk 至少一行），路由区间内的每个簇——空簇在内——按本地升序
+全部写入；重复源行身份令该次 attempt 失败。segment 的 `FileManifest` 恰为该
+ordinal 贡献了记录的计划文件，按 `input_file_id` 升序排列；locator 的
+segment-local `file_id` 即其名次，跨重试确定不变；计划的规范 URI 兼作文件的不可
+变内容身份（固定的 Iceberg 数据文件不可变；未来哈希方案可在不改变格式的前提下
+扩展这个不透明字段）。空 ordinal——无接受 part，或全部记录被整文件回退排除——
+持久化显式空结果，不生成 TIDX。
 
 ## 9 组装字典、Chunks 与 segment
 
@@ -527,6 +573,15 @@ Chunk，小簇不填假行；数组长度由存储的维度和行数计算。
 完成上传后才记录完成。基线发布门槛以有界回读校验远端对象身份/长度和全部必需
 section/Chunk 校验和，并将这次额外索引读取计入成本。未来经过验证的端到端上传
 checksum 契约可以替代冗余回读，但一次成功尾读不能证明所有 payload 都正确。
+
+已实现的上传路径（2026-11）先把 segment 编码进本地临时文件，再经 storage 层的
+有界流式 writer 上传（`ObjectStore::create_new_streaming`，单次 PUT 与 multipart
+complete 均带 `if_not_exists`；guarded `fs`/`ram` 后端在整个上传期间持有排他写锁
+并以原子改名提交），上传过程中流式计算对象 CRC——完整对象从不以内存字节数组存在。
+worker 的回读按有界 range 读走一遍 trailer、footer catalog、全部必需 section
+payload 与全部 chunk payload，校验身份、长度、checksum、目录语义与 locator 边界
+之后才持久化完成记录。driver 的接受与恢复独立重核远端对象的 envelope——身份、
+长度与 footer checksum。
 
 发布 meta 用带版本、object key、长度、CRC32C 和 `training_id` 的描述符引用不可变
 训练，内联冻结路由参数和空 ordinal，把每个非空 ordinal 绑定到胜出的完成对象。
@@ -692,8 +747,23 @@ Stage 0→1 实现已把其中一部分随测试冻结：训练器（`LLOYDS_V1`
 （`GAUSS_GRAM_SCHMIDT_V1`）、各 metric 的分配规则、采样策略
 （`ROW_GROUP_PRIORITY_V1`）与 driver 层预算旋钮（默认值已文档化）、
 attempt/产物身份方案（逐 attempt 完成记录 + generation 作用域训练 key），以及
-用户入口（`tarn index-build` / `tarn index-resume`）。仍未决：默认值之外的
-实测预算、质量门槛、保留窗口和发布 API。
+用户入口（`tarn index-build` / `tarn index-resume`）。Map 实现冻结了它的部分：
+分配规则（`WHOLE_FILE_CONTIGUOUS_V1`，由 driver 参数打包并持久化为独立记录）、
+spill key 布局
+（`indexes/<index_id>/staging/<generation>/seg_<ordinal>/from_task_<task>_<attempt>_<part>.spill`）、
+task 记录与接受清单的 JSON schema（版本 1），以及 MapBudget 旋钮
+（`max_buffered_records`、`max_part_bytes`、`max_inflight_uploads`、
+`max_inflight_decode_bytes`、`check_every_row_groups` —— 默认值已文档化，
+driver 层）。Reduce 实现冻结了它的部分：逐 ordinal 的 task/record/output 身份
+方案（`reduce-results/<ordinal>/<attempt>.json`、`completed-outputs.json`、
+`generations/<generation>/segments/<segment_id>.tidx`）、reduce 记录与输出清单的
+JSON schema（版本 1）、本地排序 run 格式（`TRUN` v1、固定宽度记录、可丢弃的
+本地临时盘）、segment-local file-id 规则（贡献文件按 `input_file_id` 升序，
+名次即本地 id，URI 兼作内容身份），以及 ReduceBudget 旋钮（`max_run_bytes`、
+`merge_read_buffer_bytes`、`max_fan_in`、`upload_chunk_bytes`、
+`upload_concurrency`、`temp_dir`、`check_every_parts` —— 默认值已文档化，
+driver 层）。仍未决：默认值之外的实测预算、质量门槛、保留窗口、整代覆盖审计
+与发布 API。
 
 ## 15 实现分期与验收条件
 
@@ -704,7 +774,7 @@ attempt/产物身份方案（逐 attempt 完成记录 + generation 作用域训�
 | 阶段 | 交付内容 | 验收条件 |
 | --- | --- | --- |
 | 1. 规划与格式（2026-11 已实现） | 参数规划、不可变身份、静态路由、训练/spill 编码，以及最小纯向量 TIDX 读写 —— 已在 `tarn-index` 交付（`plan`、`routing`、`identity`、`training`、`spill`、`tidx` 模块），fixtures 提交于 `tests/fixtures/`，第一期实验结果见 `crates/tarn-index/docs/feasibility.md` | 读写 fixtures、损坏/截断检查；覆盖任意支持维度、溢出、空代/分区/簇；明确标量能力声明与未知版本处理 |
-| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 —— Stage 0→1 链路已实现（2026-11，`tarn-index-build`）：有预算的 row-group 采样、带 seed 的训练器、冻结训练产物 + 逐 attempt 完成记录、单进程 Driver（revision 门禁、有界周期检查、协作取消、记录驱动恢复），根二进制提供 `tarn index-build`/`tarn index-resume`；Map/Reduce/校验/发布仍待实现 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
+| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 —— Stage 0→1 链路（2026-11）、Map 阶段（2026-11）与直到冻结输出清单的 Reduce 阶段（2026-11）已在 `tarn-index-build` 实现：有预算的 row-group 采样、带 seed 的训练器、冻结训练产物 + 逐 attempt 完成记录、冻结的整文件 Map 分配、一次全量扫描与有界 spill 持久化、基于持久记录的逐 task attempt 选择、不可变接受清单，以及 Reduce——按接受清单对每个 ordinal 的有界归并、流式组装不可变 TIDX 与显式空结果、带 worker 侧有界回读的有界上传、逐 ordinal 完成记录与冻结输出清单；全部由单进程 Driver（revision 门禁、有界周期检查、协作取消、记录驱动恢复）推进，根二进制提供 `tarn index-build`/`tarn index-resume`；整代覆盖审计与 CAS 发布仍待实现 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
 | 3. ANN 查询接入 | Meta 绑定、选簇、算术路由、Chunk 读取/缓存、RaBitQ 候选、Parquet 精排与补扫合并 | 与扫描 oracle 比较行身份、精排与回退；召回单独报告；产物损坏、绑定过期或不支持谓词时丢弃全部 ANN 并完整扫描固定快照 |
 | 4. 标量过滤 | 完整字典、Dense postings、NULL/NaN 掩码、三值谓词执行和可选簇剪枝 | 候选截断前执行完整谓词并做差分验收；高基数数据按实际 payload 和内存预算处理，能力降级显式声明 |
 | 5. 多机与性能 | 将已有 task 契约运行在多机上，优化有界调度/传输及实测热点 | 跨机重试/崩溃保持唯一覆盖与不可变输出；测量吞吐、请求数、I/O 放大、尾延迟和资源峰值 |

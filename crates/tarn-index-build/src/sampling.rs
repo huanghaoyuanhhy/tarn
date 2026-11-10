@@ -377,9 +377,12 @@ async fn read_selected_group(
     };
     for row in positions {
         read.rows_total += 1;
+        // Position deletes are file-local; the batch row is group-local, so
+        // the comparison goes through the group's file-local start.
+        let physical = group_start + row;
         let is_deleted = deleted
             .as_ref()
-            .is_some_and(|rows| rows.binary_search(&row).is_ok());
+            .is_some_and(|rows| rows.binary_search(&physical).is_ok());
         if is_deleted {
             read.rows_deleted += 1;
             continue;
@@ -438,8 +441,9 @@ async fn read_delete_file(
 /// interpretation): the entries recorded for the file's metadata URI,
 /// gated to delete files written at a higher sequence number, ascending and
 /// deduped. `None` when nothing applies — the URI is consumed so a later
-/// call cannot pay for it twice.
-fn deleted_rows_for(
+/// call cannot pay for it twice. Shared verbatim with the Map stage, which
+/// applies the same visibility semantics.
+pub(crate) fn deleted_rows_for(
     deleted_by_uri: &mut BTreeMap<String, Vec<(i64, usize)>>,
     file: &crate::plan::PlanInputFile,
 ) -> Option<Vec<usize>> {

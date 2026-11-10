@@ -45,8 +45,8 @@ enum Command {
     /// Serve the HTTP API — the default when no subcommand is given.
     Serve,
     /// Capture an immutable build plan for one mount and drive the build
-    /// through the implemented chain (plan → training completion). Prints
-    /// the identities a later resume needs.
+    /// through the implemented chain (plan → training → Map → Reduce →
+    /// frozen output list). Prints the identities a later resume needs.
     #[command(name = "index-build")]
     Build {
         /// The mount path to build an index for, e.g. `/finance/reports`.

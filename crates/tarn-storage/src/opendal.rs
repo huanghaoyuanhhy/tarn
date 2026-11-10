@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use opendal::BytesRange;
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
-use opendal::{Error, ErrorKind, Operator};
+use opendal::{Error, ErrorKind, Operator, Writer};
 use sha2::{Digest, Sha256};
 use tarn_core::io::ObjectReads;
 use tarn_core::source::{Credentials, SourceSpec};
@@ -145,7 +145,17 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
             }
             Operator::new(builder)
         }
-        SourceSpec::Fs(config) => Operator::new(Fs::default().root(&config.root)),
+        SourceSpec::Fs(config) => Operator::new(
+            // Atomic write staging turns every completed write into a rename
+            // and enables aborting streamed writes: readers never see torn
+            // objects, and an aborted stream leaves no partial file behind.
+            // The staging directory sits inside the root so the rename stays
+            // on one filesystem; its dot-name keeps it out of every prefixed
+            // listing the catalog and the build stages issue.
+            Fs::default()
+                .root(&config.root)
+                .atomic_write_dir(".tarn-atomic-tmp"),
+        ),
         SourceSpec::Ram => Operator::new(Memory::default()),
     }
 }
@@ -563,6 +573,60 @@ impl ObjectStore {
         }
         Ok(())
     }
+
+    /// Open a bounded streaming writer that atomically creates `key` only
+    /// if it does not exist — the streaming counterpart of
+    /// [`Self::create_new`](Self::create_new) for objects too large to
+    /// hold in one byte array.
+    ///
+    /// Chunks handed to [`ObjectStreamWriter::write`] go to the backend
+    /// incrementally. On native backends `OpenDAL` buffers `chunk_bytes`
+    /// per part and uploads up to `concurrent` parts in parallel, with the
+    /// `if_not_exists` condition applying to the final put or multipart
+    /// complete. On guarded backends the exclusive write lock is held for
+    /// the upload's duration and existence is pre-checked, since their
+    /// conditional semantics are lock-serialized; the memory backend never
+    /// exposes partial bytes and the `fs` backend is shielded from every
+    /// cooperating process by the same lock.
+    ///
+    /// # Errors
+    /// Backend failures; [`StoreError::ConditionNotMatch`] when the object
+    /// already exists.
+    pub async fn create_new_streaming<'a>(
+        &'a self,
+        key: &str,
+        chunk_bytes: usize,
+        concurrent: usize,
+    ) -> Result<ObjectStreamWriter<'a>, StoreError> {
+        match &*self.inner {
+            StoreInner::Native(operator) => {
+                let writer = operator
+                    .writer_with(key)
+                    .if_not_exists(true)
+                    .chunk(chunk_bytes.max(1))
+                    .concurrent(concurrent.max(1))
+                    .await
+                    .map_err(map_write_error)?;
+                Ok(ObjectStreamWriter {
+                    writer,
+                    finished: false,
+                    _lease: None,
+                })
+            }
+            StoreInner::Guarded(GuardedStore { operator, guard }) => {
+                let lease = guard.exclusive().await?;
+                if operator.stat(key).await.is_ok() {
+                    return Err(StoreError::ConditionNotMatch);
+                }
+                let writer = operator.writer(key).await.map_err(map_write_error)?;
+                Ok(ObjectStreamWriter {
+                    writer,
+                    finished: false,
+                    _lease: Some(lease),
+                })
+            }
+        }
+    }
 }
 
 /// Map an `OpenDAL` write failure onto the catalog's conflict category.
@@ -590,6 +654,88 @@ fn map_write_result<T>(
             Err(StoreError::ConditionNotMatch)
         }
         Err(err) => Err(err.into()),
+    }
+}
+
+/// The same condition-kind mapping for writers that return the error
+/// directly instead of a result to discard.
+fn map_write_error(err: Error) -> StoreError {
+    if matches!(
+        err.kind(),
+        ErrorKind::ConditionNotMatch | ErrorKind::Conflict
+    ) {
+        StoreError::ConditionNotMatch
+    } else {
+        err.into()
+    }
+}
+
+/// A bounded streaming writer for one immutable object, returned by
+/// [`ObjectStore::create_new_streaming`]. The object becomes visible
+/// atomically at [`close`](Self::close) — or never, after
+/// [`abort`](Self::abort).
+///
+/// `OpenDAL`'s writer does not abort on drop, so dropping without `close`
+/// or `abort` leaves the object invisible but may leak an unterminated
+/// multipart upload on native backends. Every error path must call one of
+/// the two explicitly; `Drop` only logs.
+pub struct ObjectStreamWriter<'a> {
+    writer: Writer,
+    finished: bool,
+    /// The exclusive lease held for the upload's duration on guarded
+    /// backends.
+    _lease: Option<GuardLease<'a>>,
+}
+
+impl ObjectStreamWriter<'_> {
+    /// Hand one chunk to the backend. Memory stays bounded by the chunk
+    /// size plus the backend's own buffering, never by the object size.
+    ///
+    /// # Errors
+    /// Backend failures, including the create condition losing its race on
+    /// non-multipart native puts. After a failed write the stream is
+    /// unusable; call [`abort`](Self::abort) to discard it.
+    pub async fn write(&mut self, chunk: Vec<u8>) -> Result<(), StoreError> {
+        map_write_result(self.writer.write(chunk).await, false)
+    }
+
+    /// Finish and commit: the object becomes visible atomically.
+    ///
+    /// # Errors
+    /// Backend failures; [`StoreError::ConditionNotMatch`] when the create
+    /// condition lost its race (the object already existed).
+    pub async fn close(mut self) -> Result<(), StoreError> {
+        self.finished = true;
+        map_write_result(self.writer.close().await.map(|_| ()), false)
+    }
+
+    /// Discard the upload: no object becomes visible.
+    ///
+    /// # Errors
+    /// Backend failures; the object stays invisible either way.
+    pub async fn abort(mut self) -> Result<(), StoreError> {
+        self.finished = true;
+        map_write_result(self.writer.abort().await, false)
+    }
+}
+
+impl std::fmt::Debug for ObjectStreamWriter<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ObjectStreamWriter")
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+impl Drop for ObjectStreamWriter<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                "streaming object write dropped without close or abort; the object stays \
+                 invisible and a native backend may retain an unterminated multipart upload \
+                 until its lifecycle policy reclaims it"
+            );
+        }
     }
 }
 
@@ -734,6 +880,65 @@ mod tests {
         );
         assert_eq!(store.read_suffix("data/blob", 5).await.unwrap(), b"world");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn a_streaming_write_completes_atomically_and_rejects_duplicates() {
+        for spec in [SourceSpec::Ram, fs_spec("tarn-stream-ram")] {
+            let store = ObjectStore::from_source_spec(&spec).unwrap();
+            let expected: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+            let mut writer = store
+                .create_new_streaming("data/segment.tidx", 1024, 2)
+                .await
+                .unwrap();
+            for chunk in expected.chunks(7_531) {
+                writer.write(chunk.to_vec()).await.unwrap();
+            }
+            writer.close().await.unwrap();
+            let stored = store
+                .read_plain("data/segment.tidx")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.len(), expected.len());
+            assert_eq!(stored, expected);
+
+            // The object is immutable: a second streaming create loses.
+            let err = store
+                .create_new_streaming("data/segment.tidx", 1024, 2)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StoreError::ConditionNotMatch), "{err}");
+
+            // An aborted stream leaves no object behind.
+            let mut writer = store
+                .create_new_streaming("data/aborted.tidx", 1024, 2)
+                .await
+                .unwrap();
+            writer.write(b"partial".to_vec()).await.unwrap();
+            writer.abort().await.unwrap();
+            assert!(
+                store
+                    .read_plain("data/aborted.tidx")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    fn fs_spec(name: &str) -> SourceSpec {
+        let root = std::env::temp_dir().join(format!(
+            "{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        SourceSpec::Fs(FsProviderConfig {
+            root: root.to_string_lossy().into_owned(),
+        })
     }
 
     #[tokio::test]

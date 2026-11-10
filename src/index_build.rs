@@ -86,20 +86,41 @@ fn report_outcome(outcome: &BuildOutcome) -> bool {
         outcome.index_id, outcome.plan_id, outcome.index_generation
     );
     match &outcome.state {
-        BuildState::TrainingComplete {
+        BuildState::ReduceComplete {
+            manifest_id,
             training_id,
             actual_routing,
-            attempts,
+            indexed_files,
+            indexed_rows,
+            scan_files,
+            segments,
+            empty_ordinals,
             sample,
-            diagnostics: _,
         } => {
             println!(
-                "completed: stage=training attempts_accepted={} training_id={}",
-                attempts,
-                training_id.as_deref().unwrap_or("<scan-only: no artifact>")
+                "completed: outputs frozen over accepted manifest {manifest_id} \
+                 ({} segments, {} empty ordinals)",
+                segments.len(),
+                empty_ordinals.len()
             );
+            match training_id.as_deref() {
+                Some(id) => println!("training_id={id}"),
+                None => println!("training_id=<scan-only: no artifact>"),
+            }
             if let Some((k, s)) = actual_routing {
                 println!("frozen routing: K={k} S={s}");
+            }
+            println!(
+                "accepted: indexed_files={indexed_files} indexed_rows={indexed_rows} scan_files={scan_files}"
+            );
+            for segment in segments {
+                println!(
+                    "segment ordinal={} id={} vectors={} length={}",
+                    segment.ordinal, segment.segment_id, segment.total_vectors, segment.length
+                );
+            }
+            for ordinal in empty_ordinals {
+                println!("empty ordinal={ordinal}");
             }
             if let Some(sample) = sample {
                 println!(
