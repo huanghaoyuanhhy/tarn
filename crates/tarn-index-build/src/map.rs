@@ -968,8 +968,9 @@ impl<'a> Encoder<'a> {
     /// The metric's assignment rule over the frozen centroids — the
     /// trainer's `nearest_centroid`, with the centroid norms hoisted out of
     /// the per-row loop (the same ascending `f64` summation over the same
-    /// values, so the same score). Ascending scan keeps the lowest cluster
-    /// id on exact ties.
+    /// values, so the same score) and the same eight-lane `f64` dot kernel,
+    /// so a row lands where the trainer would put it. Ascending scan keeps
+    /// the lowest cluster id on exact ties.
     fn assign(&self, rotated: &[f32]) -> u32 {
         let dimension = self.dimension;
         let mut best = 0u32;
@@ -977,11 +978,7 @@ impl<'a> Encoder<'a> {
         for cluster in 0..self.routing.num_clusters() {
             let centroid =
                 &self.centroids[cluster as usize * dimension..(cluster as usize + 1) * dimension];
-            let dot: f64 = rotated
-                .iter()
-                .zip(centroid)
-                .map(|(&value, &center)| f64::from(value) * f64::from(center))
-                .sum();
+            let dot = crate::train::dot(rotated, centroid);
             let score = match self.metric {
                 tarn_index::config::Metric::SquaredL2 => {
                     2.0 * dot - self.centroid_norms[cluster as usize]

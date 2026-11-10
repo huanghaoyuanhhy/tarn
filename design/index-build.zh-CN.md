@@ -304,9 +304,11 @@ embedding 模型。编码前冻结实际 f32 参数，并明确确定性并列�
 不兼容配置；空簇仍合法。
 
 已实现的训练器（Stage 1，`tarn-index-build::train`）把选择冻结进每个产物的
-诊断 JSON：`LLOYDS_V1`——对旋转后的样本做全批 Lloyds k-means，至多 10 轮，
+诊断 JSON：`LLOYDS_V2`——对旋转后的样本做全批 Lloyds k-means，至多 10 轮，
 从样本中带 seed 选取互异初始质心，按 metric 规则分配并以最小簇 ID 决胜并列，
-空簇保留原质心，全程 f64 累加；`GAUSS_GRAM_SCHMIDT_V1`——带 seed 的 `f64`
+空簇保留原质心，全程 f64 累加，每条点积在 8 条独立 f64 lane 上求和，
+后端无需 target-feature 即可向量化（V2 与 V1 仅求和顺序不同）；
+`GAUSS_GRAM_SCHMIDT_V1`——带 seed 的 `f64`
 高斯矩阵经 Gram–Schmidt 正交化，按行主序存为 `f32`
 （`TransformKind::DenseF32RowMajor`），在 metric 预处理之后按
 `y[i] = Σ_j R[i][j]·v[j]` 应用。metric 约定：L2 以最大化 `2·dot(x,c) − ||c||²`
@@ -743,7 +745,7 @@ meta，已固定的在途查询可完成。无 catalog 变更的快照推进保�
 这些选择须保持单一冻结参数集与路由计划，每条索引行唯一归属一个簇和 segment，
 完整文件覆盖，以及原子发布。
 
-Stage 0→1 实现已把其中一部分随测试冻结：训练器（`LLOYDS_V1`）、旋转生成
+Stage 0→1 实现已把其中一部分随测试冻结：训练器（`LLOYDS_V2`）、旋转生成
 （`GAUSS_GRAM_SCHMIDT_V1`）、各 metric 的分配规则、采样策略
 （`ROW_GROUP_PRIORITY_V1`）与 driver 层预算旋钮（默认值已文档化）、
 attempt/产物身份方案（逐 attempt 完成记录 + generation 作用域训练 key），以及

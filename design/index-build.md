@@ -385,11 +385,14 @@ across library versions. Reduce `K` for insufficient accepted samples under §4.
 or reject an explicit incompatible configuration. Empty clusters remain legal.
 
 The implemented trainer (Stage 1, `tarn-index-build::train`) freezes its
-choices into every artifact's diagnostics JSON: `LLOYDS_V1` — full-batch
+choices into every artifact's diagnostics JSON: `LLOYDS_V2` — full-batch
 Lloyds k-means over the rotated sample, at most 10 iterations, seeded
 distinct random init from the sample, metric-specific assignment with the
 lowest-cluster-id tie-break, empty clusters keeping their previous centroid,
-f64 accumulation throughout; and `GAUSS_GRAM_SCHMIDT_V1` — a seeded `f64`
+f64 accumulation throughout, with every dot product summed in eight
+independent f64 lanes so the backend can vectorize without a target-feature
+gate (V2 differs from V1 only in that summation order); and
+`GAUSS_GRAM_SCHMIDT_V1` — a seeded `f64`
 Gaussian matrix orthonormalized by Gram–Schmidt, stored row-major `f32`
 (`TransformKind::DenseF32RowMajor`) and applied as `y[i] = Σ_j R[i][j]·v[j]`
 after metric preprocessing. Metric conventions: L2 assigns by maximizing
@@ -928,7 +931,7 @@ These choices preserve one frozen parameter set and routing plan, exactly one
 cluster and segment per indexed row, complete file coverage and atomic publication.
 
 The Stage 0→1 implementation froze its share of these choices with tests
-pinning the behavior: the trainer (`LLOYDS_V1`), the rotation generator
+pinning the behavior: the trainer (`LLOYDS_V2`), the rotation generator
 (`GAUSS_GRAM_SCHMIDT_V1`), the metric-specific assignment rules, the
 sampling policy (`ROW_GROUP_PRIORITY_V1`) with driver-level budget knobs
 (documented defaults), the attempt/artifact identity scheme (per-attempt

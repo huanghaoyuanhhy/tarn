@@ -5,11 +5,14 @@
 //! every choice below is recorded where the record can verify it (the
 //! artifact's diagnostics JSON) and in the design document:
 //!
-//! - **Trainer** `LLOYDS_V1`: full-batch Lloyds k-means, at most
+//! - **Trainer** `LLOYDS_V2`: full-batch Lloyds k-means, at most
 //!   [`TRAINER_ITERATIONS`] iterations, seeded distinct random init from
 //!   the sample, metric-specific assignment with the lowest-cluster-id
 //!   tie-break (`AssignmentRule::LowestClusterId`), empty clusters keep
-//!   their previous centroid (design: empty clusters are legal).
+//!   their previous centroid (design: empty clusters are legal). `V2` is
+//!   `V1` with the dot products summed in eight independent `f64` lanes
+//!   instead of one ascending chain, which is the shape the backend can
+//!   vectorize without a `target_feature` gate (see [`dot`]).
 //! - **Metric conventions**: L2 assigns by minimizing `||x-c||²`
 //!   (equivalently maximizing `2·dot(x,c) − ||c||²` — never a plain dot);
 //!   plain IP assigns by maximizing `dot(x,c)` and keeps vector norms;
@@ -27,8 +30,10 @@
 //!   later stage's artifact.
 //!
 //! All accumulation runs in `f64`; only stored parameters are narrowed to
-//! `f32`. The same seed over the same sample produces byte-identical
-//! artifacts.
+//! `f32`. Dot products are summed in a fixed number of independent `f64`
+//! lanes rather than one ascending chain, so the backend may pick any packed
+//! width while the lane fold order stays a source-level constant: the same
+//! sample and seed produce byte-identical artifacts on every target.
 
 use tarn_core::mount::DistanceMetric;
 use tarn_index::config::{
@@ -42,7 +47,7 @@ use crate::rng::SplitMix64;
 use crate::sampling::SampleOutcome;
 
 /// The trainer implementation this module freezes, recorded in diagnostics.
-pub const TRAINER_ALGORITHM: &str = "LLOYDS_V1";
+pub const TRAINER_ALGORITHM: &str = "LLOYDS_V2";
 /// The rotation implementation this module freezes, recorded in diagnostics.
 pub const ROTATION_ALGORITHM: &str = "GAUSS_GRAM_SCHMIDT_V1";
 /// Full-batch Lloyds iteration cap. Iterating to convergence is bounded by
@@ -191,6 +196,47 @@ pub fn train(
     })
 }
 
+/// Independent `f64` accumulators in [`dot`]. Eight is the width Zen-class
+/// cores saturate with packed `f64` adds; the value is a source constant so
+/// the summation order never depends on what the backend decides to emit.
+const DOT_LANES: usize = 8;
+
+/// `Σ a[i]·b[i]` over [`DOT_LANES`] independent `f64` accumulators.
+///
+/// Each lane is updated elementwise and the lanes fold in a fixed order, so
+/// there is no floating-point reassociation for the backend to invent: LLVM
+/// emits packed multiply/add for whatever vector width the target has, with
+/// no `target_feature`, intrinsic or dispatch table here. The result is the
+/// same on every target, vectorized or not.
+///
+/// The right-hand side is generic so the trainer's `f64` centroids and the
+/// frozen `f32` centroid table share one kernel: `f32 -> f64` widening is
+/// exact, so both monomorphizations compute the same values.
+///
+/// # Panics
+/// Never: the caller guarantees equal lengths, and a shorter right-hand side
+/// only shortens the two `zip`s (the `debug_assert` catches it in tests).
+#[inline]
+pub(crate) fn dot<B: Copy + Into<f64>>(a: &[f32], b: &[B]) -> f64 {
+    debug_assert_eq!(a.len(), b.len(), "dot operands must have one length");
+    let mut lanes = [0.0_f64; DOT_LANES];
+    let (a_chunks, a_tail) = a.as_chunks::<DOT_LANES>();
+    let (b_chunks, b_tail) = b.as_chunks::<DOT_LANES>();
+    for (left, right) in a_chunks.iter().zip(b_chunks) {
+        for (lane, (&value, &center)) in lanes.iter_mut().zip(left.iter().zip(right)) {
+            *lane += f64::from(value) * center.into();
+        }
+    }
+    let mut sum = 0.0_f64;
+    for lane in lanes {
+        sum += lane;
+    }
+    for (&value, center) in a_tail.iter().zip(b_tail) {
+        sum += f64::from(value) * (*center).into();
+    }
+    sum
+}
+
 /// Apply the row-major rotation: `y[i] = Σ_j R[i][j]·v[j]`, accumulated in
 /// `f64`, stored as `f32` — the same convention `Training::apply_rotation`
 /// documents for the frozen matrix.
@@ -198,11 +244,7 @@ pub fn train(
 pub fn rotate(rotation: &[f32], vector: &[f64], dimension: usize) -> Vec<f32> {
     let mut out = Vec::with_capacity(dimension);
     for row in rotation.chunks_exact(dimension) {
-        let sum: f64 = row
-            .iter()
-            .zip(vector)
-            .map(|(&r, &v)| f64::from(r) * v)
-            .sum();
+        let sum = dot(row, vector);
         // The frozen convention stores the rotated vector as f32.
         #[allow(clippy::cast_possible_truncation)]
         out.push(sum as f32);
@@ -364,9 +406,17 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
     let mut iterations = 0u32;
     for _ in 0..TRAINER_ITERATIONS {
         iterations += 1;
+        // ||c||² moves with the means, so it is rebuilt once per iteration
+        // instead of inside the (row, cluster) pair loop that would repeat
+        // it `vectors.len()` times. Same ascending `f64` expression, so the
+        // same score.
+        let norms: Vec<f64> = centroids
+            .iter()
+            .map(|centroid| squared_norm(centroid))
+            .collect();
         let mut changed = false;
         for (row, vector) in vectors.iter().enumerate() {
-            let best = nearest_centroid(vector, &centroids, metric);
+            let best = nearest_centroid(vector, &centroids, &norms, metric);
             if assignments[row] != best {
                 assignments[row] = best;
                 changed = true;
@@ -411,20 +461,18 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
 /// `2·dot(x,c) − ||c||²` (the exact `||x−c||²` minimum without per-pair
 /// norm work), `InnerProduct` maximizes `dot(x,c)`. Ascending scan keeps
 /// the lowest cluster id on exact ties.
-fn nearest_centroid(vector: &[f32], centroids: &[Vec<f64>], metric: IndexMetric) -> usize {
+fn nearest_centroid(
+    vector: &[f32],
+    centroids: &[Vec<f64>],
+    norms: &[f64],
+    metric: IndexMetric,
+) -> usize {
     let mut best = 0usize;
     let mut best_score = f64::NEG_INFINITY;
     for (cluster, centroid) in centroids.iter().enumerate() {
-        let dot: f64 = vector
-            .iter()
-            .zip(centroid)
-            .map(|(&value, &center)| f64::from(value) * center)
-            .sum();
+        let dot = dot(vector, centroid);
         let score = match metric {
-            IndexMetric::SquaredL2 => {
-                let norm_squared: f64 = centroid.iter().map(|&value| value * value).sum();
-                2.0 * dot - norm_squared
-            }
+            IndexMetric::SquaredL2 => 2.0 * dot - norms[cluster],
             IndexMetric::InnerProduct => dot,
         };
         if score > best_score {
@@ -433,6 +481,13 @@ fn nearest_centroid(vector: &[f32], centroids: &[Vec<f64>], metric: IndexMetric)
         }
     }
     best
+}
+
+/// `||centroid||²` in ascending `f64` order. One centroid per iteration is
+/// amortized over every sample row, so this stays scalar and matches the
+/// frozen-artifact side's own norm computation.
+fn squared_norm(centroid: &[f64]) -> f64 {
+    centroid.iter().map(|&value| value * value).sum()
 }
 
 #[cfg(test)]
@@ -513,6 +568,20 @@ mod tests {
             summary: crate::stage::SampleSummary::default(),
             provenance: r#"{"algorithm":"ROW_GROUP_PRIORITY_V1"}"#.to_owned(),
         }
+    }
+
+    /// The lane kernel must keep every element: ten elements exercise one
+    /// full eight-lane chunk plus a two-element tail, and small integers are
+    /// exact in `f64`, so the hand-derived sums are exact assertions. A
+    /// kernel that dropped the tail or only accumulated lane zero fails.
+    #[test]
+    fn dot_kernel_covers_full_lanes_and_tail() {
+        let values = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
+        assert_eq!(dot(&values, &[1.0_f64; 10]), 55.0);
+        assert_eq!(dot(&values, &[1.0_f32; 10]), 55.0);
+        let lanes = [1.0_f32, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        let weights = [1.0_f64, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0];
+        assert_eq!(dot(&lanes, &weights), 30.0);
     }
 
     /// Two well-separated groups of parallel-to-axis points: k-means with
@@ -678,13 +747,14 @@ mod tests {
         // Plain IP retains norms: the nearest centroid by dot product is
         // the longest one pointing the same way, which L2 would reject.
         let centroids = vec![vec![1.0, 0.0], vec![3.0, 0.0]];
+        let norms: Vec<f64> = centroids.iter().map(|c| squared_norm(c)).collect();
         let vector = vec![1.0, 0.0];
         assert_eq!(
-            nearest_centroid(&vector, &centroids, IndexMetric::InnerProduct),
+            nearest_centroid(&vector, &centroids, &norms, IndexMetric::InnerProduct),
             1
         );
         assert_eq!(
-            nearest_centroid(&vector, &centroids, IndexMetric::SquaredL2),
+            nearest_centroid(&vector, &centroids, &norms, IndexMetric::SquaredL2),
             0
         );
     }
@@ -692,8 +762,9 @@ mod tests {
     #[test]
     fn ties_go_to_the_lowest_cluster_id() {
         let centroids = vec![vec![1.0, 0.0], vec![1.0, 0.0]];
+        let norms: Vec<f64> = centroids.iter().map(|c| squared_norm(c)).collect();
         assert_eq!(
-            nearest_centroid(&[1.0, 0.0], &centroids, IndexMetric::SquaredL2),
+            nearest_centroid(&[1.0, 0.0], &centroids, &norms, IndexMetric::SquaredL2),
             0
         );
     }
