@@ -6,6 +6,12 @@
 //! operator re-resolves credentials, and a `ram` Source allocates fresh
 //! process memory per operator, so a rebuilt operator per request would
 //! strand every read on an empty store.
+//!
+//! A plane is therefore process-scoped state, not per-service state: compose
+//! one per process and hand clones to every service that reads Source data
+//! (mount resolution, index builds), or a `ram` Source will look like two
+//! different stores. `ram` memory also does not outlive the process, so a
+//! build plan captured against one cannot be resumed in another process.
 
 use std::sync::{Arc, Mutex};
 

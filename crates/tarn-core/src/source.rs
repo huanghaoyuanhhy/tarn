@@ -26,8 +26,11 @@ pub enum SourceSpec {
     /// A local filesystem directory. Catalog writers are serialized with a
     /// host-wide file lock; sharing the root across hosts is not supported.
     Fs(FsProviderConfig),
-    /// A process-local in-memory store for tests and development. Metadata
-    /// never survives a restart.
+    /// A process-local in-memory store for tests and development. Nothing
+    /// outlives the process, and every operator starts with empty memory, so
+    /// a second operator — in this process or the next — cannot see objects
+    /// the first one wrote. Cross-process recovery of anything pinned against
+    /// a `ram` Source is therefore unsupported.
     Ram,
 }
 

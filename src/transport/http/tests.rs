@@ -22,9 +22,13 @@ fn state() -> Arc<AppState> {
         ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
         Vault::Noop,
     );
-    // GET and search share one MountService so both resolve through the same
-    // data-plane operators (a `ram` store is per-instance memory).
-    let service = crate::service::MountService::new(catalog.clone());
+    // GET and search share one MountService — and therefore one data plane —
+    // so both resolve through the same operators (a `ram` store is
+    // per-instance memory).
+    let service = crate::service::MountService::new(
+        catalog.clone(),
+        tarn_storage::data_plane::DataPlane::new(),
+    );
     Arc::new(AppState {
         service: service.clone(),
         search: crate::service::SearchService::new(service),

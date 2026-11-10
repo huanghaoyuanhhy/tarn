@@ -94,7 +94,11 @@ async fn try_main() -> Result<(), Box<dyn std::error::Error>> {
     let descriptor = catalog.init(&epoch).await?;
     info!(epoch = %descriptor.epoch, "catalog initialized");
 
-    let mount_service = crate::service::MountService::new(catalog.clone());
+    // One data plane per process: every service that reads Source data is
+    // composed over this handle, because a `ram` Source is process-local
+    // memory and two planes would address two different stores.
+    let data_plane = tarn_storage::data_plane::DataPlane::new();
+    let mount_service = crate::service::MountService::new(catalog.clone(), data_plane);
     let app = router(Arc::new(AppState {
         service: mount_service.clone(),
         search: crate::service::SearchService::new(mount_service),

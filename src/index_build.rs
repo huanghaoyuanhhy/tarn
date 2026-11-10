@@ -40,18 +40,36 @@ mod tests {
     use tarn_core::source::{SourceName, SourceSpec};
     use tarn_core::vault::Vault;
     use tarn_format_iceberg::fixtures::sample_table;
-    use tarn_index_build::{IndexBuildConfig, IndexBuildService, PublishCondition};
+    use tarn_index_build::{IndexBuildConfig, IndexBuildService, PublishCondition, Recovery};
+    use tarn_storage::data_plane::DataPlane;
     use tarn_storage::opendal::ObjectStore;
 
     use super::*;
 
-    #[tokio::test]
-    async fn mount_service_drives_plan_capture_through_the_build_library() {
-        let catalog = Catalog::new(
-            ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-            Vault::Noop,
-        );
-        let mounts = MountService::new(catalog.clone());
+    fn ram_catalog() -> (Catalog, DataPlane) {
+        (
+            Catalog::new(
+                ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+                Vault::Noop,
+            ),
+            DataPlane::new(),
+        )
+    }
+
+    fn build_config() -> IndexBuildConfig {
+        IndexBuildConfig {
+            num_clusters: 8,
+            num_segments: 2,
+            training_seed: 42,
+            segment_target_bytes: 256 * 1024 * 1024,
+            max_segments: 64,
+            chunk_payload_target_bytes: 2 * 1024 * 1024,
+        }
+    }
+
+    /// Register the `lake` Source and the `/finance/reports` mount over the
+    /// sample Iceberg table, seeded through the mount service's own store.
+    async fn seeded_mount(catalog: &Catalog, mounts: &MountService) -> MountPath {
         sample_table()
             .await
             .seed(&mounts.test_store(&SourceSpec::Ram).unwrap())
@@ -61,10 +79,11 @@ mod tests {
             .put(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)
             .await
             .unwrap();
+        let path = MountPath::new("/finance/reports").unwrap();
         catalog
             .mounts()
             .put(
-                &MountPath::new("/finance/reports").unwrap(),
+                &path,
                 MountSpec {
                     source: SourceName::new("lake").unwrap(),
                     subpath: "table".into(),
@@ -83,19 +102,17 @@ mod tests {
             )
             .await
             .unwrap();
+        path
+    }
 
-        let captured = IndexBuildService::new(catalog, mounts)
-            .capture_plan(
-                &MountPath::new("/finance/reports").unwrap(),
-                IndexBuildConfig {
-                    num_clusters: 8,
-                    num_segments: 2,
-                    training_seed: 42,
-                    segment_target_bytes: 256 * 1024 * 1024,
-                    max_segments: 64,
-                    chunk_payload_target_bytes: 2 * 1024 * 1024,
-                },
-            )
+    #[tokio::test]
+    async fn mount_service_drives_plan_capture_through_the_build_library() {
+        let (catalog, data_plane) = ram_catalog();
+        let mounts = MountService::new(catalog.clone(), data_plane.clone());
+        let path = seeded_mount(&catalog, &mounts).await;
+
+        let captured = IndexBuildService::new(catalog, mounts, data_plane)
+            .capture_plan(&path, build_config())
             .await
             .unwrap();
         assert_eq!(captured.record.snapshot_id, Some(1));
@@ -104,5 +121,55 @@ mod tests {
             captured.record.publish_condition,
             PublishCondition::CreateNew
         );
+    }
+
+    /// Recovery must re-acquire Source access through the data plane the
+    /// capture resolved against. A service holding its own plane recovers a
+    /// `ram` Source into an empty store: it still reports `Ready`, but every
+    /// pinned input looks absent.
+    #[tokio::test]
+    async fn recovery_reads_the_pinned_inputs_through_the_shared_data_plane() {
+        let (catalog, data_plane) = ram_catalog();
+        let mounts = MountService::new(catalog.clone(), data_plane.clone());
+        let path = seeded_mount(&catalog, &mounts).await;
+        // The metadata-only fixture seeds no data bytes; write the object a
+        // real table would carry at the pinned data path.
+        mounts
+            .test_store(&SourceSpec::Ram)
+            .unwrap()
+            .create_new("table/data/part-a.parquet", b"pinned-data")
+            .await
+            .unwrap();
+
+        let build = IndexBuildService::new(catalog, mounts, data_plane);
+        let captured = build.capture_plan(&path, build_config()).await.unwrap();
+        let pinned = captured.record.input_files[0].path.clone();
+        assert_eq!(pinned, "table/data/part-a.parquet");
+
+        let Recovery::Ready(recovered) = build
+            .recover(&captured.record.index_id, &captured.record.plan_id)
+            .await
+            .unwrap()
+        else {
+            panic!("a fresh plan must recover");
+        };
+        assert_eq!(recovered.plan, captured.record);
+        // Both the pinned metadata document and the pinned data file read
+        // back through the recovered store: it is the capture's store.
+        assert!(
+            recovered
+                .store
+                .read_plain(&captured.record.metadata_location)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let bytes = recovered
+            .store
+            .read_plain(&pinned)
+            .await
+            .unwrap()
+            .expect("the recovered store reads the pinned data file");
+        assert_eq!(bytes, b"pinned-data");
     }
 }

@@ -58,7 +58,8 @@ pub enum MountError {
 }
 
 /// Resolves logical mount paths against the catalog and the table-format
-/// readers. Cheaply cloneable; data-plane operators are reused inside.
+/// readers. Cheaply cloneable; clones and every service composed over the
+/// same [`DataPlane`] read a Source through the same operators.
 #[derive(Clone)]
 pub struct MountService {
     catalog: Catalog,
@@ -66,11 +67,15 @@ pub struct MountService {
 }
 
 impl MountService {
+    /// Compose over the process's one data plane. The plane is deliberately
+    /// not created here: a `ram` Source is process-local memory, so a service
+    /// that minted a private plane would resolve the same Source into a
+    /// different, empty store than the rest of the process.
     #[must_use]
-    pub fn new(catalog: Catalog) -> Self {
+    pub fn new(catalog: Catalog, data_plane: DataPlane) -> Self {
         Self {
             catalog,
-            data_plane: DataPlane::new(),
+            data_plane,
         }
     }
 
@@ -455,10 +460,13 @@ mod tests {
     use tarn_storage::opendal::ObjectStore;
 
     fn ram_service() -> MountService {
-        MountService::new(Catalog::new(
-            ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-            Vault::Noop,
-        ))
+        MountService::new(
+            Catalog::new(
+                ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+                Vault::Noop,
+            ),
+            DataPlane::new(),
+        )
     }
 
     async fn register_iceberg_mount(service: &MountService, column: &str) -> MountPath {

@@ -8,7 +8,9 @@
 //!
 //! - it carries no credentials and no storage configuration — recovery
 //!   re-reads the current catalog records, requires both revisions to match
-//!   the plan, and re-acquires access from those records (§4);
+//!   the plan, and re-acquires access from those records through the
+//!   process-wide data plane (§4). A `ram` Source is process-local memory,
+//!   so only plans over durable Sources (`s3`, `fs`) survive a restart;
 //! - recovery never re-resolves `current_snapshot`: a table that advanced
 //!   past the pinned snapshot keeps building against the plan's inputs,
 //!   because a snapshot advance is not a catalog revision change (§4.1);
@@ -352,7 +354,9 @@ pub enum PlanValidity {
 #[derive(Clone)]
 pub struct RecoveredBuild {
     pub plan: BuildPlanRecord,
-    /// An operator over the current Source configuration, freshly built.
+    /// The process data plane's operator for the current Source
+    /// configuration — access re-acquired from the current record, never
+    /// restored from the plan.
     pub store: ObjectStore,
 }
 
@@ -400,12 +404,17 @@ pub struct IndexBuildService<R> {
 }
 
 impl<R: BuildResolver> IndexBuildService<R> {
+    /// Compose over the process's one data plane. Recovery re-acquires Source
+    /// access through this plane, so it must be the plane the resolver (and
+    /// every other service) reads the Source with: a `ram` Source is
+    /// process-local memory, and a private plane would hand recovery an
+    /// empty store that capture never wrote.
     #[must_use]
-    pub fn new(catalog: Catalog, resolver: R) -> Self {
+    pub fn new(catalog: Catalog, resolver: R, data_plane: DataPlane) -> Self {
         Self {
             catalog,
             resolver,
-            data_plane: DataPlane::new(),
+            data_plane,
         }
     }
 
@@ -585,8 +594,8 @@ impl<R: BuildResolver> IndexBuildService<R> {
             Err(reason) => return Ok(Recovery::Invalidated(reason)),
         };
         // Re-acquire access from the current record (design §4): the plan
-        // carries no storage configuration, so the operator is built from
-        // what the catalog reports now.
+        // carries no storage configuration, so the operator is resolved from
+        // what the catalog reports now, through the shared data plane.
         let store = self.data_plane.store(&records.source.spec)?;
         Ok(Recovery::Ready(Box::new(RecoveredBuild { plan, store })))
     }
@@ -763,10 +772,10 @@ mod tests {
     }
 
     impl TestResolver {
-        fn new(catalog: Catalog) -> Self {
+        fn new(catalog: Catalog, data_plane: DataPlane) -> Self {
             Self {
                 catalog,
-                data_plane: DataPlane::new(),
+                data_plane,
             }
         }
 
@@ -828,8 +837,13 @@ mod tests {
     }
 
     fn catalog_service(catalog: Catalog) -> IndexBuildService<TestResolver> {
-        let resolver = TestResolver::new(catalog.clone());
-        IndexBuildService::new(catalog, resolver)
+        // One plane for the resolver and the service: recovery reads the
+        // Source through it, so a second plane would recover into an empty
+        // `ram` store (`capture_persists_the_plan_and_recovery_round_trips`
+        // reads the pinned inputs back to catch that).
+        let data_plane = DataPlane::new();
+        let resolver = TestResolver::new(catalog.clone(), data_plane.clone());
+        IndexBuildService::new(catalog, resolver, data_plane)
     }
 
     fn ram_service() -> IndexBuildService<TestResolver> {
@@ -962,22 +976,49 @@ mod tests {
         let reloaded = service.load_plan(INDEX, &plan.plan_id).await.unwrap();
         assert_eq!(reloaded, *plan);
 
+        // The metadata-only fixture seeds no data bytes; write the pinned
+        // file's object through the resolving store. Recovery must read this
+        // back, which an empty store cannot.
+        let pinned = plan.input_files[0].path.clone();
+        service
+            .resolver
+            .store()
+            .create_new(&pinned, b"pinned-data")
+            .await
+            .unwrap();
+
         // Recovery passes the gate and returns the pinned inputs untouched.
         let Recovery::Ready(recovered) = service.recover(INDEX, &plan.plan_id).await.unwrap()
         else {
             panic!("a fresh plan must recover");
         };
         assert_eq!(recovered.plan, *plan);
-        // The re-acquired handle is a working store built from the current
-        // record, not a stored configuration.
-        assert!(
+        // The re-acquired handle addresses the store the capture resolved
+        // against: the pinned metadata document reads back identically and the
+        // pinned data object reads back at all. A private data plane would
+        // leave this `ram` store empty and both reads would return `None`.
+        let seeded_metadata = service
+            .resolver
+            .store()
+            .read_plain(&plan.metadata_location)
+            .await
+            .unwrap()
+            .expect("the seeded table carries metadata");
+        assert_eq!(
             recovered
                 .store
-                .read_plain("no-such-object")
+                .read_plain(&plan.metadata_location)
                 .await
-                .unwrap()
-                .is_none()
+                .unwrap(),
+            Some(seeded_metadata)
         );
+        let data = recovered
+            .store
+            .read_plain(&pinned)
+            .await
+            .unwrap()
+            .expect("the recovered store reads the pinned data file");
+        assert_eq!(data, b"pinned-data");
     }
 
     /// §4.1: re-publishing the identical spec is a no-op and does not

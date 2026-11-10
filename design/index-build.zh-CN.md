@@ -129,6 +129,9 @@ tidx_staging/<index_generation>/
 构建清单不存凭证。运行中的任务保留解析好的存储句柄；恢复时读取当前 catalog
 记录，要求两个 revision 都与计划一致，再从这些记录重新取得访问能力。不查找历史
 配置，也不在 Source revision 已改变后换新凭证继续旧构建。Catalog 只需当前记录协议。
+重新取得访问能力走 mount 已在使用的进程级 data plane，因此恢复出的任务与捕获时
+访问同一个物理存储。`ram` Source 是进程内内存，针对它捕获的计划只能在同一进程内
+恢复；只有持久化 Source（`s3`、`fs`）的计划能跨重启恢复。
 
 配置 revision 用于判断构建是否仍有效，不能替代物理数据身份。源/表、快照、schema
 和文件身份仍需独立校验，因为湖表变化不一定修改 catalog。分别读取 Mount、Source

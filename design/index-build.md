@@ -154,6 +154,11 @@ storage handle. A resumed task reads the current catalog records, requires both
 saved revisions to match, and reacquires access from those records. It does not
 retrieve historical configuration or continue under replacement credentials after
 a Source revision change. The catalog only needs its current-record protocol.
+Reacquisition goes through the process-wide data plane the mount already reads
+through, so a resumed task addresses the same physical store as the capture. A
+`ram` Source is process-local memory, so a plan captured against one can only be
+resumed inside that process; durable Sources (`s3`, `fs`) are the only ones whose
+plans survive a restart.
 
 Configuration revisions are eligibility checks, not physical data identities.
 Keep the source/table, snapshot, schema, and file identity checks independently:
