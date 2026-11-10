@@ -324,8 +324,12 @@ impl<'a> TidxReader<'a> {
         // re-locate, re-checksum and validate the payload end to end.
         self.centroids()?;
         self.transform()?;
-        for entry in &self.chunks {
-            self.read_chunk(entry.chunk_id)?;
+        // Positions, not declared ids: open enforces `chunk_id == index`,
+        // and walking the directory's own claims here would let a
+        // duplicate id skip a slot that the gate is meant to cover.
+        for index in 0..self.chunks.len() {
+            let chunk_id = u32::try_from(index).map_err(|_| TidxError::Overflow("chunk count"))?;
+            self.read_chunk(chunk_id)?;
         }
         Ok(())
     }
@@ -1006,6 +1010,20 @@ fn validate_topology(
     clusters: &[ClusterDirEntry],
     chunks: &[ChunkDirEntry],
 ) -> Result<(), TidxError> {
+    // Chunk ids are directory positions, not free labels: cluster ranges
+    // address chunks by position, so an entry claiming a duplicate id
+    // would be read twice under that id while its own slot is never
+    // visited — a publish gate walking declared ids would silently skip
+    // the chunk actually stored there.
+    for (index, chunk) in chunks.iter().enumerate() {
+        let expected = u32::try_from(index).map_err(|_| TidxError::Overflow("chunk count"))?;
+        if chunk.chunk_id != expected {
+            return Err(TidxError::Corrupt(format!(
+                "chunk directory entry {index} claims chunk id {}",
+                chunk.chunk_id
+            )));
+        }
+    }
     let routing = config.routing;
     let interval_start = routing.interval_start(config.segment_ordinal);
     let mut next_chunk = 0u64;

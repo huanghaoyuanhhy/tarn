@@ -1174,6 +1174,38 @@ fn sink_failure_poisons_the_writer() {
     assert_eq!(sink.buf.len(), 4_096 + 100);
 }
 
+/// The skip that positional chunk ids exist to prevent: entry 1 relabelled
+/// as chunk 0, chunk 1's payload corrupted, both the chunk CRC and the
+/// envelope re-signed. Reading chunks by their declared ids, open and
+/// verify would read chunk 0 twice and never look at chunk 1.
+#[test]
+fn duplicate_chunk_id_cannot_hide_a_corrupt_chunk() {
+    let mut tampered = committed_fixture();
+    let (chunk_dir, _) = section_payload_span(&tampered, 9); // ChunkDirectory
+    let second = chunk_dir + 8 + 64;
+    tampered[second..second + 4].copy_from_slice(&0u32.to_le_bytes());
+    let payload = u64::from_le_bytes(
+        tampered[second + 24..second + 32]
+            .try_into()
+            .expect("entry"),
+    ) as usize;
+    // Set tail bits in chunk 1's code sub-section, then repair the chunk
+    // CRC so only the id collision stands between the object and its
+    // corrupted payload.
+    tampered[payload + 192] |= 0b1110_0000;
+    resign_chunk_crc(&mut tampered, 1);
+    resign_tidx(&mut tampered);
+    assert!(matches!(
+        TidxReader::open(
+            &tampered,
+            &fixture_identity(tampered.len() as u64),
+            ReadLimits::default()
+        )
+        .unwrap_err(),
+        TidxError::Corrupt(detail) if detail.contains("entry 1 claims chunk id 0")
+    ));
+}
+
 /// A repaired-CRC object whose centroid went NaN must still fail the
 /// publish gate: the checksum proves the bytes match what was written, not
 /// that the content is decodable (TIDX design §10.2).
