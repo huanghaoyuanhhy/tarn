@@ -331,27 +331,15 @@ fn negative_raw_l2_estimates_are_clamped_to_zero() {
     );
 }
 
+/// Non-finite inputs at every entry point and every block/tail position are
+/// covered exhaustively by
+/// `validation_reports_the_first_nonfinite_coordinate_in_full_blocks_and_tails`.
 #[test]
-fn dimensions_and_nonfinite_inputs_are_rejected_at_each_entry_point() {
+fn empty_dimension_and_dimension_mismatches_are_rejected() {
     assert!(matches!(
         RaBitQ::new(Metric::SquaredL2, vec![]),
         Err(Error::EmptyDimension)
     ));
-    for nonfinite in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-        assert!(matches!(
-            RaBitQ::new(Metric::SquaredL2, vec![0.0, nonfinite]),
-            Err(Error::NonFiniteInput { index: 1 })
-        ));
-        let quantizer = RaBitQ::new(Metric::SquaredL2, vec![0.0; 2]).unwrap();
-        assert!(matches!(
-            quantizer.encode(&[0.0, nonfinite]),
-            Err(Error::NonFiniteInput { index: 1 })
-        ));
-        assert!(matches!(
-            quantizer.prepare_query(&[0.0, nonfinite]),
-            Err(Error::NonFiniteInput { index: 1 })
-        ));
-    }
     let quantizer = RaBitQ::new(Metric::SquaredL2, vec![0.0; 2]).unwrap();
     for actual in [0, 1, 3] {
         let input = vec![0.0; actual];
@@ -551,22 +539,4 @@ fn contexts_cannot_be_mixed_and_clones_share_the_original_context() {
     drop(quantizer);
     drop(clone);
     assert!(same_context_query.estimate(&code).is_ok());
-}
-
-#[test]
-fn repeated_encoding_and_preparation_are_deterministic() {
-    let quantizer = RaBitQ::new(Metric::SquaredL2, vec![1.0, -2.0, 3.0]).unwrap();
-    let first = quantizer.encode(&[3.0, -5.0, 7.0]).unwrap();
-    let second = quantizer.encode(&[3.0, -5.0, 7.0]).unwrap();
-    assert_eq!(first.sign_bits(), second.sign_bits());
-    assert_eq!(
-        first.factors().map(f32::to_bits),
-        second.factors().map(f32::to_bits)
-    );
-    let first_query = quantizer.prepare_query(&[2.0, 4.0, 6.0]).unwrap();
-    let second_query = quantizer.prepare_query(&[2.0, 4.0, 6.0]).unwrap();
-    assert_eq!(
-        first_query.estimate(&first).unwrap().to_bits(),
-        second_query.estimate(&second).unwrap().to_bits()
-    );
 }

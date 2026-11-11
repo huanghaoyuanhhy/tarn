@@ -680,12 +680,14 @@ mod tests {
         assert_eq!(dot(&lanes, &weights), 30.0);
     }
 
-    /// Two well-separated groups of parallel-to-axis points: k-means with
-    /// K=2 must separate them, and every centroid must sit at one group's
-    /// mean. This pins behavior that a mutated trainer cannot satisfy.
+    /// Two point masses at +10 and -10 on the first axis: Lloyd's must put
+    /// every frozen centroid on one of the two masses, with both masses
+    /// populated. The rotation is orthonormal, so the expected masses are
+    /// ±10 * column 0 of the frozen rotation, derived here without calling
+    /// the rotation code.
     #[test]
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)] // small synthetic coordinates
-    fn kmeans_separates_two_gaussian_blobs() {
+    fn kmeans_separates_two_point_masses() {
         let plan = plan(3, 8, 2, DistanceMetric::L2);
         let mut vectors = Vec::new();
         for _ in 0..40 {
@@ -703,22 +705,42 @@ mod tests {
         assert_eq!(parsed.num_clusters(), trained.actual_clusters);
         assert_eq!(parsed.dimension(), 3);
         assert_eq!(parsed.metric(), IndexMetric::SquaredL2);
-        // Each rotated coordinate axis carries signal only on its own row,
-        // so the two blobs stay separable after any rotation: the centroid
-        // set must contain two distinct norms' worth of points.
-        let centroids = parsed.centroids();
-        let norms: Vec<f64> = (0..parsed.num_clusters() as usize)
-            .map(|c| {
-                let row = &centroids[c * 3..c * 3 + 3];
-                row.iter()
-                    .map(|value| f64::from(*value) * f64::from(*value))
-                    .sum::<f64>()
-                    .sqrt()
-            })
+
+        let dimension = parsed.dimension() as usize;
+        let rotation = parsed.rotation();
+        // R * [10, 0, 0] = 10 * R[:, 0]; row i starts at rotation[i * D].
+        let mass: Vec<f64> = (0..dimension)
+            .map(|row| 10.0 * f64::from(rotation[row * dimension]))
             .collect();
-        for norm in &norms {
-            assert!(norm.is_finite());
+        let centroids = parsed.centroids();
+        let mut positive = 0;
+        let mut negative = 0;
+        for cluster in 0..parsed.num_clusters() as usize {
+            let row = &centroids[cluster * dimension..(cluster + 1) * dimension];
+            let to_positive: f64 = row
+                .iter()
+                .zip(&mass)
+                .map(|(&value, &expected)| (f64::from(value) - expected).powi(2))
+                .sum();
+            let to_negative: f64 = row
+                .iter()
+                .zip(&mass)
+                .map(|(&value, &expected)| (f64::from(value) + expected).powi(2))
+                .sum();
+            // Splits may stack a 2^-10 perturbation per generation; the
+            // masses are 20 apart, so a 0.5 distance budget is generous.
+            assert!(
+                to_positive.min(to_negative) < 0.25,
+                "centroid {cluster} sits between the two masses: {row:?}"
+            );
+            if to_positive < to_negative {
+                positive += 1;
+            } else {
+                negative += 1;
+            }
         }
+        assert!(positive > 0, "no centroid settled on the positive mass");
+        assert!(negative > 0, "no centroid settled on the negative mass");
     }
 
     /// Training is deterministic for the same seed and sample: the frozen

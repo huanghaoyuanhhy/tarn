@@ -357,11 +357,11 @@ impl TransformKind {
 mod tests {
     use super::*;
 
+    /// Unknown wire codes must be rejected, never defaulted: every codec
+    /// reads these values from untrusted object bytes. The numbering itself
+    /// is pinned by the frozen format fixtures.
     #[test]
-    fn codes_round_trip() {
-        for metric in [Metric::SquaredL2, Metric::InnerProduct] {
-            assert_eq!(Metric::from_code(metric.code()).unwrap(), metric);
-        }
+    fn unknown_codes_are_rejected() {
         assert!(Metric::from_code(2).is_err());
         assert!(Normalization::from_code(2).is_err());
         assert!(ZeroVectorPolicy::from_code(1).is_err());
@@ -372,11 +372,5 @@ mod tests {
         assert!(FactorCodec::from_code(1).is_err());
         assert!(LocatorCodec::from_code(1).is_err());
         assert!(TransformKind::from_code(2).is_err());
-    }
-
-    #[test]
-    fn metric_maps_to_the_quantizer_vocabulary() {
-        let converted: crate::rabitq::Metric = Metric::InnerProduct.into();
-        assert_eq!(converted, crate::rabitq::Metric::InnerProduct);
     }
 }

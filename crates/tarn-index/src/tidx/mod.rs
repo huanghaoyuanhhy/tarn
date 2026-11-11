@@ -309,18 +309,32 @@ mod tests {
         assert_eq!(align_up(u64::MAX - 3, 4096), None);
     }
 
+    /// The on-disk kind codes are frozen. A consistent renumbering of both
+    /// `code` and `from_code` would still round-trip, so the numbers are
+    /// spelled out here instead of derived from the enum.
     #[test]
-    fn kind_codes_round_trip() {
-        for code in 1..=12u16 {
-            let kind = SectionKind::from_code(code).expect("all 1..=12 are known");
-            assert_eq!(kind.code(), code);
+    fn section_kind_codes_are_frozen() {
+        let expected = [
+            (SectionKind::VectorConfig, 1_u16),
+            (SectionKind::FileManifest, 2),
+            (SectionKind::Centroids, 3),
+            (SectionKind::Transform, 4),
+            (SectionKind::ScalarFieldDir, 5),
+            (SectionKind::ScalarDicts, 6),
+            (SectionKind::ClusterEquality, 7),
+            (SectionKind::ClusterDirectory, 8),
+            (SectionKind::ChunkDirectory, 9),
+            (SectionKind::ClusterMinMax, 10),
+            (SectionKind::ChunkMinMax, 11),
+            (SectionKind::ScalarValues, 12),
+        ];
+        for (kind, code) in expected {
+            assert_eq!(kind.code(), code, "{kind:?}");
+            assert_eq!(SectionKind::from_code(code), Some(kind), "code {code}");
         }
+        assert_eq!(SectionKind::ALL, expected.map(|(kind, _)| kind));
         assert!(SectionKind::from_code(0).is_none());
         assert!(SectionKind::from_code(13).is_none());
-        assert_eq!(SectionKind::ALL.len(), 12);
-        for (index, kind) in SectionKind::ALL.into_iter().enumerate() {
-            assert_eq!(usize::from(kind.code()), index + 1, "ALL is in code order");
-        }
         // Required set of the pure-vector release.
         assert!(SectionKind::VectorConfig.is_required());
         assert!(SectionKind::ChunkDirectory.is_required());
@@ -328,11 +342,22 @@ mod tests {
         assert!(!SectionKind::ScalarDicts.is_required());
     }
 
+    /// Sub-section codes live in their own numbering space and are frozen
+    /// for the same reason.
     #[test]
-    fn subsection_codes_round_trip() {
-        for code in 1..=7u16 {
-            let kind = SubsectionKind::from_code(code).expect("all 1..=7 are known");
-            assert_eq!(kind.code(), code);
+    fn subsection_kind_codes_are_frozen() {
+        let expected = [
+            (SubsectionKind::LocalScalarIndex, 1_u16),
+            (SubsectionKind::Codes, 2),
+            (SubsectionKind::Bias, 3),
+            (SubsectionKind::Multiplier, 4),
+            (SubsectionKind::Locators, 5),
+            (SubsectionKind::LocalMinMax, 6),
+            (SubsectionKind::ScalarValues, 7),
+        ];
+        for (kind, code) in expected {
+            assert_eq!(kind.code(), code, "{kind:?}");
+            assert_eq!(SubsectionKind::from_code(code), Some(kind), "code {code}");
         }
         assert!(SubsectionKind::from_code(8).is_none());
     }

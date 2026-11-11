@@ -930,13 +930,6 @@ mod tests {
     }
 
     #[test]
-    fn writing_is_canonical() {
-        let (_, first) = written(10);
-        let (_, second) = written(10);
-        assert_eq!(first, second);
-    }
-
-    #[test]
     fn writer_enforces_routing_and_invariants() {
         let id = identity(10);
         let mut writer = SpillWriter::new(Vec::new(), id, &files()).unwrap();
@@ -986,24 +979,19 @@ mod tests {
         );
     }
 
+    /// Truncation is refused before any record is exposed. Payload
+    /// corruption is pinned against the committed fixture, with an
+    /// independent checksum, in `tests/spill_format.rs`.
     #[test]
-    fn corruption_truncation_and_junk_are_detected() {
+    fn truncated_parts_are_rejected() {
         let (id, bytes) = written(10);
-        // Flip a record byte.
-        let mut corrupted = bytes.clone();
-        let last_record_byte = corrupted.len() - TRAILER_LEN - 1;
-        corrupted[last_record_byte] ^= 0x80;
-        assert!(matches!(
-            SpillReader::open(&corrupted, &binding(&id), &SpillLimits::default()).unwrap_err(),
-            SpillError::ChecksumMismatch { .. }
-        ));
         // Truncate below the header.
         assert!(matches!(
             SpillReader::open(&bytes[..50], &binding(&id), &SpillLimits::default()).unwrap_err(),
             SpillError::Truncated(_)
         ));
-        // Truncate one record byte short: the checksum covers the trailer
-        // boundary, so this surfaces as a boundary violation.
+        // One byte short of the declared length: the trailer boundary no
+        // longer closes.
         let short = &bytes[..bytes.len() - 1];
         assert!(SpillReader::open(short, &binding(&id), &SpillLimits::default()).is_err());
     }

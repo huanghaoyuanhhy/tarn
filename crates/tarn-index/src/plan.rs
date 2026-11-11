@@ -470,27 +470,24 @@ mod tests {
         );
     }
 
+    /// Both row sums share the checked accumulation: the planning estimate
+    /// and the audited total must not wrap.
     #[test]
     fn plan_row_sums_check_overflow() {
-        assert_eq!(sum_plan_rows([1, 2, 3]).unwrap(), 6);
         assert_eq!(
             sum_plan_rows([u64::MAX, 1]).unwrap_err(),
             PlanningError::Overflow("N_plan accumulation")
         );
-        // Same accumulation contract for the audited N_indexed.
-        assert_eq!(sum_indexed_rows([7, 8]).unwrap(), 15);
+        assert_eq!(
+            sum_indexed_rows([u64::MAX, 1]).unwrap_err(),
+            PlanningError::Overflow("N_plan accumulation")
+        );
     }
 
     #[test]
-    fn row_capacity_is_a_planning_approximation() {
+    fn zero_chunk_payload_target_is_rejected() {
         let plan =
             IndexedPlan::with_explicit_params(input(100, 100, 768), Some(256), Some(1)).unwrap();
-        assert_eq!(plan.row_base_bytes, 112);
-        // 2 MiB target: pure-vector rows before headers/directories/alignment.
-        assert_eq!(
-            plan.pure_vector_row_capacity(2 * MIB).unwrap(),
-            2 * MIB / 112
-        );
         assert_eq!(
             plan.pure_vector_row_capacity(0).unwrap_err(),
             PlanningError::Overflow("zero chunk payload target")

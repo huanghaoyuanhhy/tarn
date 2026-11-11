@@ -482,8 +482,9 @@ fn payload_corruption_is_detected_per_chunk_and_section() {
 #[test]
 fn truncation_and_identity_mismatch_are_rejected() {
     let bytes = committed_fixture();
-    // Truncated object vs the declared file length: the tail window no
-    // longer parses as a coherent trailer.
+    // Truncation breaks the trailer envelope: with the declared length
+    // updated to match, the tail window still no longer parses as a
+    // coherent trailer.
     let short = &bytes[..bytes.len() - 8];
     assert!(matches!(
         TidxReader::open(
@@ -497,16 +498,6 @@ fn truncation_and_identity_mismatch_are_rejected() {
             | TidxError::Checksum { .. }
             | TidxError::BadMagic
     ));
-    // Even with the matching declared length, the trailer envelope breaks.
-    let short = &bytes[..bytes.len() - 8];
-    assert!(
-        TidxReader::open(
-            short,
-            &fixture_identity(bytes.len() as u64),
-            ReadLimits::default()
-        )
-        .is_err()
-    );
     // Wrong generation.
     let mut identity = fixture_identity(bytes.len() as u64);
     identity.index_generation = IndexGeneration::from_bytes(fixed_uuid(0xFF));
@@ -736,17 +727,9 @@ fn resource_limits_reject_valid_but_oversized_objects() {
 
 #[test]
 fn writer_rejects_invalid_input() {
-    // Out-of-order cluster.
-    let mut writer =
-        SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
-    assert!(
-        writer
-            .write_chunk(&EncodedChunk {
-                cluster: local(2),
-                rows: vec![row(1, 1.0, 1.0, 0, 0)]
-            })
-            .is_err()
-    );
+    // Recoverable input errors (ordering, locator range, code length) are
+    // covered with error-kind and writer-state assertions in
+    // `recoverable_input_failures_leave_the_writer_untouched`.
     // Missing clusters at finish.
     let mut chunks = fixture_chunks();
     let mut writer =
@@ -771,18 +754,7 @@ fn writer_rejects_invalid_input() {
         writer.finish().unwrap_err(),
         TidxError::Corrupt(_)
     ));
-    // Locator out of the manifest's row range.
-    let mut writer =
-        SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
-    assert!(
-        writer
-            .write_chunk(&EncodedChunk {
-                cluster: local(0),
-                rows: vec![row(1, 1.0, 1.0, 0, 1_000)],
-            })
-            .is_err()
-    );
-    // Unknown file id.
+    // A locator naming a file outside the manifest.
     let mut writer =
         SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
     assert!(
@@ -801,23 +773,6 @@ fn writer_rejects_invalid_input() {
             .write_chunk(&EncodedChunk {
                 cluster: local(0),
                 rows: vec![row(1, -1.0, 1.0, 0, 0)],
-            })
-            .is_err()
-    );
-    // Wrong code length.
-    let mut writer =
-        SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
-    assert!(
-        writer
-            .write_chunk(&EncodedChunk {
-                cluster: local(0),
-                rows: vec![ChunkRowSpec {
-                    code: vec![1, 2],
-                    bias: 1.0,
-                    multiplier: 1.0,
-                    file_id: local_file(0),
-                    physical_row_offset: row_offset(0),
-                }],
             })
             .is_err()
     );

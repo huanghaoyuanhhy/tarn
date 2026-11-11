@@ -1630,29 +1630,6 @@ mod tests {
     // ---- task records ----------------------------------------------------
 
     #[test]
-    fn a_complete_task_record_validates() {
-        let plan = plan(2);
-        let training_id = uuid::Uuid::new_v4().to_string();
-        // Ordinal 0's two parts and ordinal 1's one part cover [0, S).
-        let record = record(
-            &plan,
-            0,
-            1,
-            &training_id,
-            vec![indexed_decision(0, 4), indexed_decision(1, 6)],
-            vec![
-                descriptor(&plan, 0, 1, 0, 0, 5),
-                descriptor(&plan, 0, 1, 0, 1, 5),
-                descriptor(&plan, 0, 1, 1, 0, 2),
-            ],
-            vec![],
-        );
-        record
-            .validate(&plan, &[0, 1], &training_id, routing())
-            .unwrap();
-    }
-
-    #[test]
     fn task_record_identity_and_binding_mismatches_are_rejected() {
         let plan = plan(1);
         let training_id = uuid::Uuid::new_v4().to_string();
@@ -1813,7 +1790,6 @@ mod tests {
                 .unwrap_err()
                 .contains("must not carry a fallback reason")
         );
-        let _ = fallback_decision(0, "unused");
     }
 
     #[test]

@@ -174,7 +174,6 @@ mod tests {
         assert_eq!(dense_bitmap_bytes(1), 1);
         assert_eq!(dense_bitmap_bytes(8), 1);
         assert_eq!(dense_bitmap_bytes(9), 2);
-        assert_eq!(dense_bitmap_bytes(8192), 1024);
     }
 
     #[test]

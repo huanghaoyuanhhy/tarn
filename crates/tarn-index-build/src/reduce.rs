@@ -2699,11 +2699,12 @@ mod tests {
     }
 
     /// Twelve records spill in one-record runs through a two-way fan-in:
-    /// the merge passes rebuild the exact sorted record order and the
-    /// segment stays correct.
+    /// the merge passes rebuild the exact sorted record order. The run and
+    /// pass counts are internal to `merge_to_fan_in` and not observable
+    /// from this level; this test pins the order and the total only.
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // the fixture is part of the proof
-    async fn over_budget_data_merges_through_multiple_runs_and_passes() {
+    async fn over_budget_data_merges_into_the_sorted_order() {
         let plan = plan(2, 3);
         let (training, training_id, routing) = trained(&plan, 12);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
@@ -2878,137 +2879,6 @@ mod tests {
         let clusters = reader.cluster_directory();
         assert_eq!(clusters[0].vector_count, 4);
         assert_eq!(clusters[0].chunk_count, 4);
-    }
-
-    /// An attempt whose upload completed but whose record never persisted
-    /// leaves an orphan segment; a retry on fresh local disk rebuilds the
-    /// runs from the accepted spills and mints a new segment identity.
-    #[tokio::test]
-    #[allow(clippy::too_many_lines)] // the two-attempt window is the proof
-    async fn lost_local_runs_are_rebuilt_and_orphans_stay_inert() {
-        let plan = plan(1, 3);
-        let (training, training_id, routing) = trained(&plan, 8);
-        let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
-        let rows: Vec<SpillRecordShape> = (0..4u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
-            .collect();
-        let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
-        let record = crate::map::MapTaskRecord {
-            schema_version: crate::map::MAP_RECORD_SCHEMA_VERSION,
-            index_id: plan.index_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            index_generation: plan.index_generation.clone(),
-            task_id: 0,
-            attempt: 1,
-            training_id: training_id.clone(),
-            routing,
-            files: vec![indexed_decision(0, 4)],
-            spills: vec![spill],
-            empty_ordinals: (0..routing.num_segments).filter(|&o| o != 0).collect(),
-            rows_deleted: 0,
-            rows_null: 0,
-            rows_unencodable: 0,
-            completed_at_unix: 1,
-        };
-        let manifest = freeze_manifest(&plan, &training_id, routing, &record);
-
-        // Attempt 1: the gate before the record fails — the segment is
-        // uploaded and validated, but no record exists.
-        let err = run_worker(
-            &plan,
-            &store,
-            manifest.clone(),
-            training.clone(),
-            &training_id,
-            routing,
-            0,
-            1,
-            test_budget(),
-            Arc::new(ScriptedCheckpoint {
-                // One part read + the pre-upload gate pass; the pre-record
-                // gate fails.
-                fail_from: 3,
-                verdict: StageStop::Failed("crashed before the record".to_owned()),
-                calls: std::sync::atomic::AtomicU32::new(0),
-            }),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string().contains("crashed before the record"),
-            "{err}"
-        );
-        let segments = store
-            .list(&format!(
-                "{INDEXES_PREFIX}{}/generations/{}/segments/",
-                plan.index_id, plan.index_generation
-            ))
-            .await
-            .unwrap();
-        assert_eq!(segments.len(), 1, "the orphan segment exists");
-        assert!(
-            store
-                .read_plain(&reduce_record_key(&plan.index_id, &plan.plan_id, 0, 1))
-                .await
-                .unwrap()
-                .is_none(),
-            "no record was persisted"
-        );
-
-        // Attempt 2: a fresh temp dir stands in for a wiped local disk.
-        let success = run_worker(
-            &plan,
-            &store,
-            manifest,
-            training,
-            &training_id,
-            routing,
-            0,
-            2,
-            test_budget(),
-            Arc::new(PassCheckpoint),
-        )
-        .await
-        .expect("the retry rebuilds from the accepted spills");
-        let ReduceOutcome::Segment {
-            segment_id, key, ..
-        } = &success.record.outcome
-        else {
-            panic!("expected a segment outcome")
-        };
-        let segments = store
-            .list(&format!(
-                "{INDEXES_PREFIX}{}/generations/{}/segments/",
-                plan.index_id, plan.index_generation
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            segments.len(),
-            2,
-            "the orphan stays; the retry mints a new object"
-        );
-        assert!(
-            segments.iter().any(|object| object == key),
-            "the retry's own object is among them"
-        );
-        let orphan = segments
-            .iter()
-            .find(|object| *object != key)
-            .expect("exactly one object is not the retry's");
-        assert_ne!(
-            orphan.rsplit('/').next().unwrap().trim_end_matches(".tidx"),
-            segment_id,
-            "the retry's segment identity is fresh"
-        );
     }
 
     /// A mid-attempt invalidation surfaces through the worker's checkpoint

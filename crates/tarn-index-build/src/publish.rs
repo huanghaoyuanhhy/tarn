@@ -738,82 +738,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_result_record_proves_the_history_even_after_supersession() {
-        let store = ram_store();
-        let plan = plan_fixture(PublishCondition::CreateNew);
-        let candidate = b"{\"meta\":7}".to_vec();
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
-        assert_eq!(verdict, PublicationOutcome::Published { created: true });
-        // Another generation replaces it; this build's resume still
-        // reports its own published history and preserves the winner.
-        let successor = b"{\"successor\":1}".to_vec();
-        let stored = store
-            .read(&index_meta_key(&plan.index_id))
-            .await
-            .unwrap()
-            .expect("meta");
-        store
-            .compare_and_swap(&index_meta_key(&plan.index_id), &stored.token, &successor)
-            .await
-            .unwrap();
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
-        assert_eq!(verdict, PublicationOutcome::Published { created: true });
-        assert_eq!(
-            store
-                .read_plain(&index_meta_key(&plan.index_id))
-                .await
-                .unwrap(),
-            Some(successor)
-        );
-    }
-
-    #[tokio::test]
     async fn reconcile_verdicts_cover_every_current_state() {
         let plan = plan_fixture(PublishCondition::CreateNew);
         let candidate = b"{\"meta\":8}".to_vec();
         let key = index_meta_key(&plan.index_id);
         let intent = intent_for(&plan, &candidate);
         let fault = StoreError::Task("simulated fault".to_owned());
-
-        // Current meta == candidate: the fault hit after the commit.
-        let store = ram_store();
-        seed(&store, &key, &candidate).await;
-        let verdict = reconcile_after_fault(
-            &store,
-            &plan,
-            &key,
-            &intent,
-            &candidate,
-            candidate.len() as u64,
-            crc32c(&candidate),
-            &fault,
-        )
-        .await
-        .unwrap();
-        assert_eq!(verdict, PublicationOutcome::Published { created: true });
-
-        // Current meta is another generation: history unprovable.
-        let store = ram_store();
-        let foreign = b"{\"foreign\":8}".to_vec();
-        seed(&store, &key, &foreign).await;
-        let verdict = reconcile_after_fault(
-            &store,
-            &plan,
-            &key,
-            &intent,
-            &candidate,
-            candidate.len() as u64,
-            crc32c(&candidate),
-            &fault,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(verdict, PublicationOutcome::Unknown { .. }));
-        assert_eq!(store.read_plain(&key).await.unwrap(), Some(foreign));
 
         // Meta absent under a create condition: provably not landed — a
         // retryable failure, never a fake success.

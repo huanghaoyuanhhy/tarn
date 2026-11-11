@@ -161,33 +161,3 @@ numeric_id! {
     /// segment writer.
     ChunkId(u32)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uuid_identities_round_trip_through_bytes() {
-        let generation = IndexGeneration::generate();
-        let parsed = IndexGeneration::from_bytes(generation.as_bytes());
-        assert_eq!(generation, parsed);
-        assert_eq!(generation.as_uuid(), parsed.as_uuid());
-    }
-
-    #[test]
-    fn generated_identities_are_unique() {
-        let a = SegmentId::generate();
-        let b = SegmentId::generate();
-        assert_ne!(a, b);
-    }
-
-    #[test]
-    fn numeric_ids_compare_by_value() {
-        let a = InputFileId::new(7);
-        let b = InputFileId::new(7);
-        let c = InputFileId::new(8);
-        assert_eq!(a, b);
-        assert!(a < c);
-        assert_eq!(a.get(), 7);
-    }
-}

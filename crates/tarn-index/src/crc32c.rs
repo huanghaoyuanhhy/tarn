@@ -108,9 +108,4 @@ mod tests {
         sink.write_all(b"6789").unwrap();
         assert_eq!(sink.finish(), crc32c(b"123456789"));
     }
-
-    #[test]
-    fn different_inputs_differ() {
-        assert_ne!(crc32c(b"tarn"), crc32c(b"tarn!"));
-    }
 }

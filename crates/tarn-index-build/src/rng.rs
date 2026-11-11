@@ -70,16 +70,31 @@ pub(crate) fn seeded_subset(rng: &mut SplitMix64, len: usize, take: usize) -> Ve
 mod tests {
     use super::*;
 
+    /// The reference `SplitMix64` step, written from the algorithm definition
+    /// (Steele, Lea, Flood 2014; Vigna's published version). Sampling and
+    /// training are reproducible because this exact stream is, so the
+    /// values are checked against the algorithm rather than against a
+    /// second call to the same generator.
+    fn reference_next(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
     #[test]
-    fn seeded_streams_are_reproducible() {
-        let mut a = SplitMix64::new(42);
-        let mut b = SplitMix64::new(42);
+    fn matches_the_splitmix64_reference_stream() {
+        let mut reference = 42_u64;
+        let mut rng = SplitMix64::new(42);
         for _ in 0..64 {
-            assert_eq!(a.next_u64(), b.next_u64());
+            assert_eq!(rng.next_u64(), reference_next(&mut reference));
         }
-        let mut a = SplitMix64::new(42);
-        let mut b = SplitMix64::new(43);
-        assert_ne!(a.next_u64(), b.next_u64());
+        // Distinct seeds must not collapse onto one stream.
+        assert_ne!(
+            SplitMix64::new(42).next_u64(),
+            SplitMix64::new(43).next_u64()
+        );
     }
 
     #[test]
@@ -91,7 +106,7 @@ mod tests {
     }
 
     #[test]
-    fn subset_is_uniform_enough_and_sorted() {
+    fn subset_is_sorted_distinct_and_in_range() {
         // Not a distribution test — a sanity test that the full population
         // can be drawn and every draw is sorted, distinct and in range.
         let mut rng = SplitMix64::new(9);

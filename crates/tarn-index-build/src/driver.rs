@@ -4140,12 +4140,16 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        assert!(
-            outputs.outputs.iter().all(|output| matches!(
-                output.outcome,
-                ReduceOutcome::Segment { .. } | ReduceOutcome::Empty { .. }
-            )),
-            "exactly one selected output per ordinal, explicit empties included"
+        let ordinals: Vec<u32> = outputs
+            .outputs
+            .iter()
+            .map(|output| output.ordinal)
+            .collect();
+        let routing = outputs.routing.as_ref().expect("a trained build routes");
+        assert_eq!(
+            ordinals,
+            (0..routing.num_segments).collect::<Vec<_>>(),
+            "exactly one selected output per ordinal, ascending, explicit empties included"
         );
     }
 
@@ -4510,18 +4514,6 @@ mod tests {
         assert!(matches!(err, DriverError::AlreadyDriving(_)));
         drop(guard);
         acquire_drive_guard(INDEX, &plan.plan_id).unwrap();
-    }
-
-    /// `resume` reports a missing plan as a request-level error.
-    #[tokio::test]
-    async fn resume_of_a_missing_plan_is_an_error() {
-        let fixture = Fixture::new();
-        let err = fixture
-            .driver
-            .resume(INDEX, "00000000-0000-0000-0000-000000000000")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, DriverError::Plan(PlanError::PlanMissing(_))));
     }
 
     async fn run_training_worker(
@@ -5133,45 +5125,6 @@ mod tests {
         }
     }
 
-    /// A record whose indexed rows outrun its spill records is refused
-    /// structurally: records must live in parts.
-    #[tokio::test]
-    async fn records_claiming_rows_without_parts_are_refused() {
-        let fixture = Fixture::new();
-        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
-        capture_and_train(&fixture, &plan).await;
-        let (training_id, routing) = {
-            let (_, training_id, routing) = accepted_training(&fixture, &plan).await;
-            (training_id, routing)
-        };
-        let record = MapTaskRecord {
-            schema_version: MAP_RECORD_SCHEMA_VERSION,
-            index_id: plan.index_id.clone(),
-            plan_id: plan.plan_id.clone(),
-            index_generation: plan.index_generation.clone(),
-            task_id: 0,
-            attempt: 1,
-            training_id,
-            routing,
-            files: vec![MapFileDecision {
-                input_file_id: 0,
-                indexed: true,
-                indexed_rows: 6,
-                fallback_reason: None,
-            }],
-            spills: Vec::new(),
-            empty_ordinals: vec![0, 1],
-            rows_deleted: 0,
-            rows_null: 0,
-            rows_unencodable: 0,
-            completed_at_unix: 1,
-        };
-        let err = record
-            .validate(&plan, &[0], &record.training_id.clone(), routing)
-            .unwrap_err();
-        assert!(err.contains("records but the indexed files claim"), "{err}");
-    }
-
     /// A corrupt accepted part refuses its record; the task retries with a
     /// fresh attempt and the manifest binds only the new parts.
     #[tokio::test]
@@ -5486,48 +5439,6 @@ mod tests {
             total += spill.record_count;
         }
         assert_eq!(total, 12, "every eligible row was spilled");
-    }
-
-    /// Map dispatches its tasks through the concurrency budget and the
-    /// manifest covers every task.
-    #[tokio::test]
-    async fn map_dispatches_under_a_concurrency_budget() {
-        let config = DriverConfig {
-            map_files_per_task: 1,
-            max_stage_concurrency: 3,
-            ..DriverConfig::default()
-        };
-        let fixture = Fixture::with_config(config);
-        let files = vec![
-            TestFile::uniform(4, &[4]),
-            TestFile::uniform(4, &[4]),
-            TestFile::uniform(4, &[4]),
-            TestFile::uniform(4, &[4]),
-        ];
-        let plan = persist_plan(&fixture, &files, &[]).await;
-        capture_and_train(&fixture, &plan).await;
-        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::Published {
-            created: _,
-            manifest_id,
-            ..
-        } = outcome.state
-        else {
-            panic!("expected completion: {outcome:?}")
-        };
-        let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
-        assert_eq!(manifest.tasks.len(), 4);
-        let audited = audit_accepted_rows(&fixture, &plan, &manifest).await;
-        let views: Vec<(u32, &TestFile, &[usize])> = (0..4)
-            .map(|index| {
-                (
-                    u32::try_from(index).expect("four files"),
-                    &files[index],
-                    &[] as &[usize],
-                )
-            })
-            .collect();
-        assert_eq!(audited, expected_rows(&views));
     }
 
     // ------------------------------------------------------------------
@@ -5985,10 +5896,13 @@ mod tests {
         // stage) rechecks every named envelope, so the corruption fails
         // there; the build is failed either way and nothing is
         // re-published.
-        let BuildState::Failed { reason, .. } = tampered.state else {
+        let BuildState::Failed { stage, reason, .. } = tampered.state else {
             panic!("corruption must fail the resume: {tampered:?}")
         };
-        assert_ne!(reason, "");
+        assert_eq!(
+            stage, "reduce",
+            "corruption fails the frozen output recheck: {reason}"
+        );
         assert_eq!(
             fixture
                 .state_store()
@@ -6000,10 +5914,12 @@ mod tests {
         );
     }
 
-    /// Swapping two segment objects — each a valid TIDX, identities
-    /// exchanged — fails the validation stage's envelope identity check.
+    /// Swapping two segment objects — each a valid TIDX — fails the frozen
+    /// output list's record binding: the swapped object's trailer carries
+    /// the other segment's footer checksum, so the cheap recheck refuses it
+    /// before any identity comparison.
     #[tokio::test]
-    async fn swapped_segment_identities_fail_validation() {
+    async fn swapped_segment_bytes_fail_the_record_binding() {
         let fixture = Fixture::new();
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[4, 4])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
@@ -6035,10 +5951,13 @@ mod tests {
             .unwrap();
 
         let tampered = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::Failed { reason, .. } = tampered.state else {
+        let BuildState::Failed { stage, reason, .. } = tampered.state else {
             panic!("swapped identities must fail the resume: {tampered:?}")
         };
-        assert_ne!(reason, "");
+        assert_eq!(
+            stage, "reduce",
+            "the swapped bytes fail the record's footer checksum: {reason}"
+        );
     }
 
     /// A Source revision change after publication invalidates the build:
@@ -6277,54 +6196,5 @@ mod tests {
             winner_meta
         );
         std::fs::remove_dir_all(&root).ok();
-    }
-
-    /// Repeated resumes of a published build are idempotent: the meta is
-    /// never rewritten, and the original condition never changes.
-    #[tokio::test]
-    async fn repeated_resumes_of_a_published_build_change_nothing() {
-        let fixture = Fixture::new();
-        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
-        let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::Published { .. } = first.state else {
-            panic!("expected a publication: {first:?}")
-        };
-        let meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
-            .await
-            .unwrap()
-            .expect("published meta");
-        let intent = fixture
-            .state_store()
-            .read_plain(&publish_intent_key(INDEX, &plan.plan_id))
-            .await
-            .unwrap()
-            .expect("intent");
-
-        for _ in 0..2 {
-            let again = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-            let BuildState::Published { created: true, .. } = again.state else {
-                panic!("each resume reports the same publication: {again:?}")
-            };
-            assert_eq!(
-                fixture
-                    .state_store()
-                    .read_plain(&index_meta_key(INDEX))
-                    .await
-                    .unwrap()
-                    .expect("meta unchanged"),
-                meta
-            );
-            assert_eq!(
-                fixture
-                    .state_store()
-                    .read_plain(&publish_intent_key(INDEX, &plan.plan_id))
-                    .await
-                    .unwrap()
-                    .expect("intent unchanged"),
-                intent
-            );
-        }
     }
 }

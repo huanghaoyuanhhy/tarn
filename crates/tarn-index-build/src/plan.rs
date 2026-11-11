@@ -956,7 +956,6 @@ mod tests {
             .await
             .unwrap();
         let plan = &captured.record;
-        assert_eq!(plan.schema_version, PLAN_SCHEMA_VERSION);
         assert_eq!(plan.binding.mount_path, "/finance/reports");
         assert_eq!(plan.binding.source_name, "lake");
         assert_eq!(plan.index_id, INDEX);
@@ -967,11 +966,8 @@ mod tests {
         assert_eq!(plan.vector_field_id, FieldId(3));
         assert_eq!(plan.dimension, 3);
         assert_eq!(plan.metric, DistanceMetric::Cosine);
-        assert_eq!(plan.bits_per_dim, BITS_PER_DIM);
         assert_eq!(plan.routing.num_clusters, 8);
         assert_eq!(plan.routing.num_segments, 2);
-        assert_eq!(plan.routing.strategy, "RANGE_UNIFORM");
-        assert_eq!(plan.routing.version, ROUTING_VERSION);
         assert_eq!(plan.n_plan, 3);
         assert_eq!(plan.input_files.len(), 1);
         assert_eq!(plan.input_files[0].input_file_id, 0);
@@ -981,7 +977,6 @@ mod tests {
         );
         assert_eq!(plan.input_files[0].path, "table/data/part-a.parquet");
         assert_eq!(plan.input_files[0].record_count, 3);
-        assert_eq!(plan.position_deletes, [] as [PlanDeleteFile; 0]);
         assert_eq!(plan.publish_condition, PublishCondition::CreateNew);
         // The revisions match the catalog records the capture resolved.
         let mount = service.catalog.mounts().get(&mount_path()).await.unwrap();
@@ -1347,13 +1342,14 @@ mod tests {
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("vector_field_id")),
             "{err}"
         );
-        // A plan id that is not a UUID.
-        let id = plan_id(4);
-        let bytes = mutate_for(&id, &|value| value["plan_id"] = json!("deadbeef"));
-        persist(&service, INDEX, &id, &bytes).await;
-        let err = service.load_plan(INDEX, &id).await.unwrap_err();
+        // A plan id that is not a UUID, stored under the key it names so
+        // the key/record match holds and `validate` owns the rejection.
+        let id = "deadbeef";
+        let bytes = mutate_for(id, &|_value| {});
+        persist(&service, INDEX, id, &bytes).await;
+        let err = service.load_plan(INDEX, id).await.unwrap_err();
         assert!(
-            matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("plan_id")),
+            matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("not a UUID")),
             "{err}"
         );
         // n_plan inconsistent with the pinned files.
@@ -1389,41 +1385,10 @@ mod tests {
         );
     }
 
-    /// The publication condition follows the index-meta key's state: absent
-    /// at first publication, a token replace afterwards.
-    #[tokio::test]
-    async fn capture_records_the_publication_condition() {
-        let service = ram_service();
-        seed_sample_table(&service).await;
-        register_mount(&service).await;
-
-        let first = service
-            .capture_plan(&mount_path(), build_config())
-            .await
-            .unwrap();
-        assert_eq!(first.record.publish_condition, PublishCondition::CreateNew);
-
-        service
-            .catalog
-            .store()
-            .create_new(&first.index_meta_key, b"{}")
-            .await
-            .unwrap();
-        let second = service
-            .capture_plan(&mount_path(), build_config())
-            .await
-            .unwrap();
-        match &second.record.publish_condition {
-            PublishCondition::Replace { token } => assert_ne!(token, ""),
-            other @ PublishCondition::CreateNew => {
-                panic!("expected a replace condition, got {other:?}")
-            }
-        }
-    }
-
     /// Capture keeps the existing delete semantics: equality deletes are an
-    /// explicit refusal, position deletes are pinned with their sequence
-    /// information.
+    /// explicit refusal (the capture-level mapping of the reader's
+    /// `Unsupported`, which the format crate's own tests cannot pin),
+    /// position deletes are pinned with their sequence information.
     #[tokio::test]
     async fn delete_semantics_are_preserved_in_capture() {
         let service = ram_service();

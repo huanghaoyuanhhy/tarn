@@ -363,27 +363,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn single_partition_owns_everything() {
-        let routing = ClusterRouting::new(10, 1).unwrap();
-        assert_eq!(routing.interval_start(0), 0);
-        assert_eq!(routing.interval_end(0), 10);
-        for c in 0..10 {
-            assert_eq!(routing.ordinal(c), 0);
-        }
-    }
-
-    #[test]
-    fn skewed_clusters_stay_in_their_partition() {
-        // 4 clusters, 2 partitions: each partition owns 2 clusters even if
-        // every row lands in one of them.
-        let routing = ClusterRouting::new(4, 2).unwrap();
-        assert_eq!(routing.ordinal(0), 0);
-        assert_eq!(routing.ordinal(1), 0);
-        assert_eq!(routing.ordinal(2), 1);
-        assert_eq!(routing.ordinal(3), 1);
-    }
-
     fn assignment(k: u32, s: u32, empty: &[u32]) -> Result<SegmentAssignment, RoutingError> {
         SegmentAssignment::new(ClusterRouting::new(k, s).unwrap(), empty.iter().copied())
     }

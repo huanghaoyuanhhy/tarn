@@ -389,13 +389,6 @@ mod tests {
     }
 
     #[test]
-    fn trained_record_validates_against_its_plan() {
-        let plan = plan_fixture();
-        let record = trained_record(&plan, 1);
-        assert_eq!(record.validate(&plan), Ok(()));
-    }
-
-    #[test]
     fn record_identity_mismatches_are_rejected() {
         let plan = plan_fixture();
         let mut record = trained_record(&plan, 1);

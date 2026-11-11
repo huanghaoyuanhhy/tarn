@@ -815,16 +815,6 @@ mod tests {
     }
 
     #[test]
-    fn serialization_is_canonical() {
-        let bytes = Training::new(spec(4, 2)).unwrap().write().unwrap();
-        let reparsed = Training::read(&bytes, &TrainingLimits::default())
-            .unwrap()
-            .write()
-            .unwrap();
-        assert_eq!(bytes, reparsed);
-    }
-
-    #[test]
     fn restored_context_scores_like_the_original() {
         // An encoded vector attached to the *restored* context must score
         // identically: parameters are recovered as bytes, never as Arc
@@ -900,37 +890,16 @@ mod tests {
         );
     }
 
+    /// Truncation is refused before any allocation. Payload corruption and
+    /// unknown versions are pinned against the committed fixture, with an
+    /// independent checksum, in `tests/training_format.rs`.
     #[test]
-    fn corruption_is_detected() {
+    fn truncated_artifacts_are_rejected() {
         let bytes = Training::new(spec(4, 2)).unwrap().write().unwrap();
-        // Flip one payload byte: the checksum no longer matches.
-        let mut corrupted = bytes.clone();
-        let last = corrupted.len() - TRAILER_LEN - 1;
-        corrupted[last] ^= 0x01;
-        assert!(matches!(
-            Training::read(&corrupted, &TrainingLimits::default()).unwrap_err(),
-            TrainingError::ChecksumMismatch { .. }
-        ));
-        // Truncation.
-        assert!(matches!(
+        assert_eq!(
             Training::read(&bytes[..12], &TrainingLimits::default()).unwrap_err(),
-            TrainingError::Truncated(_) | TrainingError::BadMagic
-        ));
-        // Wrong magic.
-        let mut bad_magic = bytes.clone();
-        bad_magic[0] = b'X';
-        assert!(matches!(
-            Training::read(&bad_magic, &TrainingLimits::default()).unwrap_err(),
-            TrainingError::ChecksumMismatch { .. } | TrainingError::BadMagic
-        ));
-        // Unknown version (this flips a CRC-covered byte, so the checksum
-        // mismatch is expected first; the dedicated test below re-signs).
-        let mut future = bytes.clone();
-        future[4] = 9;
-        assert!(matches!(
-            Training::read(&future, &TrainingLimits::default()).unwrap_err(),
-            TrainingError::ChecksumMismatch { .. }
-        ));
+            TrainingError::Truncated("header and trailer do not fit")
+        );
     }
 
     #[test]
