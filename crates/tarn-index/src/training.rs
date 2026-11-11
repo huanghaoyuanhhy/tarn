@@ -466,17 +466,8 @@ impl Training {
         if len != self.dimension {
             return Err(TrainingError::Invalid("vector dimension mismatch"));
         }
-        let d = self.dimension as usize;
-        let mut out = Vec::with_capacity(d);
-        for row in self.rotation.chunks_exact(d) {
-            let mut sum = 0.0_f64;
-            for (&r, &v) in row.iter().zip(vector) {
-                sum += f64::from(r) * f64::from(v);
-            }
-            // The frozen convention stores the rotated vector as f32.
-            #[allow(clippy::cast_possible_truncation)]
-            out.push(sum as f32);
-        }
+        let widened: Vec<f64> = vector.iter().map(|&value| f64::from(value)).collect();
+        let out = crate::preprocess::rotate(&self.rotation, &widened, self.dimension as usize);
         if out.iter().all(|value: &f32| value.is_finite()) {
             Ok(out)
         } else {

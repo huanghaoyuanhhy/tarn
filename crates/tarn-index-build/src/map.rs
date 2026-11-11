@@ -52,7 +52,7 @@ use tokio::task::JoinSet;
 use crate::plan::{BuildPlanRecord, INDEXES_PREFIX, PlanInputFile};
 use crate::sampling::deleted_rows_for;
 use crate::stage::{StageCheckpoint, StageStop, unix_now};
-use crate::train::rotate;
+use tarn_index::preprocess::rotate;
 
 /// Assignment-record schema version. Changing the layout changes the version.
 pub const MAP_ASSIGNMENT_SCHEMA_VERSION: u32 = 1;
@@ -912,35 +912,14 @@ impl<'a> Encoder<'a> {
         input_file_id: u32,
         physical: usize,
     ) -> Result<RowOutcome, StageStop> {
-        // Preprocessing, byte-for-byte the trainer's (`train.rs`
-        // `preprocess_sample`): cosine unit-normalizes in f64 and cannot
-        // represent a zero norm; the other metrics keep raw values.
-        let normalized: Vec<f64> = match self.training.normalization() {
-            tarn_index::config::Normalization::UnitL2 => {
-                let norm = vector
-                    .iter()
-                    .map(|value| f64::from(*value) * f64::from(*value))
-                    .sum::<f64>()
-                    .sqrt();
-                if !norm.is_finite() || norm == 0.0 {
-                    return Ok(RowOutcome::Fallback(Unencodable(
-                        "the vector norm is zero or non-finite under cosine normalization",
-                    )));
-                }
-                vector
-                    .iter()
-                    .map(|value| f64::from(*value) / norm)
-                    .collect()
-            }
-            tarn_index::config::Normalization::None => {
-                if vector.iter().any(|value| !value.is_finite()) {
-                    return Ok(RowOutcome::Fallback(Unencodable(
-                        "non-finite vector coordinates are unencodable",
-                    )));
-                }
-                vector.iter().map(|value| f64::from(*value)).collect()
-            }
-        };
+        // Preprocessing is the trainer's kernel, byte for byte
+        // (`tarn_index::preprocess`): cosine unit-normalizes in f64 and
+        // cannot represent a zero norm; the other metrics keep raw values.
+        let normalized =
+            match tarn_index::preprocess::preprocess(self.training.normalization(), vector) {
+                Ok(normalized) => normalized,
+                Err(reason) => return Ok(RowOutcome::Fallback(Unencodable(reason.message()))),
+            };
         let rotated = rotate(self.rotation, &normalized, self.dimension);
         let cluster = self.assign(&rotated);
         let quantizer = self.quantizer(cluster)?;
@@ -978,7 +957,7 @@ impl<'a> Encoder<'a> {
         for cluster in 0..self.routing.num_clusters() {
             let centroid =
                 &self.centroids[cluster as usize * dimension..(cluster as usize + 1) * dimension];
-            let dot = crate::train::dot(rotated, centroid);
+            let dot = tarn_index::preprocess::dot(rotated, centroid);
             let score = match self.metric {
                 tarn_index::config::Metric::SquaredL2 => {
                     2.0 * dot - self.centroid_norms[cluster as usize]

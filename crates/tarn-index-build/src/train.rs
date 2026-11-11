@@ -45,6 +45,8 @@ use tarn_index::config::{
     ZeroVectorPolicy,
 };
 use tarn_index::identity::{IndexGeneration, TrainingId};
+pub use tarn_index::preprocess::rotate;
+use tarn_index::preprocess::{Unencodable, dot, preprocess};
 use tarn_index::training::{Training, TrainingSpec};
 
 use crate::rng::SplitMix64;
@@ -205,62 +207,6 @@ pub fn train(
     })
 }
 
-/// Independent `f64` accumulators in [`dot`]. Eight is the width Zen-class
-/// cores saturate with packed `f64` adds; the value is a source constant so
-/// the summation order never depends on what the backend decides to emit.
-const DOT_LANES: usize = 8;
-
-/// `Σ a[i]·b[i]` over [`DOT_LANES`] independent `f64` accumulators.
-///
-/// Each lane is updated elementwise and the lanes fold in a fixed order, so
-/// there is no floating-point reassociation for the backend to invent: LLVM
-/// emits packed multiply/add for whatever vector width the target has, with
-/// no `target_feature`, intrinsic or dispatch table here. The result is the
-/// same on every target, vectorized or not.
-///
-/// The right-hand side is generic so the trainer's `f64` centroids and the
-/// frozen `f32` centroid table share one kernel: `f32 -> f64` widening is
-/// exact, so both monomorphizations compute the same values.
-///
-/// # Panics
-/// Never: the caller guarantees equal lengths, and a shorter right-hand side
-/// only shortens the two `zip`s (the `debug_assert` catches it in tests).
-#[inline]
-pub(crate) fn dot<B: Copy + Into<f64>>(a: &[f32], b: &[B]) -> f64 {
-    debug_assert_eq!(a.len(), b.len(), "dot operands must have one length");
-    let mut lanes = [0.0_f64; DOT_LANES];
-    let (a_chunks, a_tail) = a.as_chunks::<DOT_LANES>();
-    let (b_chunks, b_tail) = b.as_chunks::<DOT_LANES>();
-    for (left, right) in a_chunks.iter().zip(b_chunks) {
-        for (lane, (&value, &center)) in lanes.iter_mut().zip(left.iter().zip(right)) {
-            *lane += f64::from(value) * center.into();
-        }
-    }
-    let mut sum = 0.0_f64;
-    for lane in lanes {
-        sum += lane;
-    }
-    for (&value, center) in a_tail.iter().zip(b_tail) {
-        sum += f64::from(value) * (*center).into();
-    }
-    sum
-}
-
-/// Apply the row-major rotation: `y[i] = Σ_j R[i][j]·v[j]`, accumulated in
-/// `f64`, stored as `f32` — the same convention `Training::apply_rotation`
-/// documents for the frozen matrix.
-#[must_use]
-pub fn rotate(rotation: &[f32], vector: &[f64], dimension: usize) -> Vec<f32> {
-    let mut out = Vec::with_capacity(dimension);
-    for row in rotation.chunks_exact(dimension) {
-        let sum = dot(row, vector);
-        // The frozen convention stores the rotated vector as f32.
-        #[allow(clippy::cast_possible_truncation)]
-        out.push(sum as f32);
-    }
-    out
-}
-
 /// Metric preprocessing before the rotation (design §6): cosine
 /// unit-normalizes every vector in `f64`; zero-norm vectors cannot be
 /// normalized and leave the sample as unencodable.
@@ -275,27 +221,9 @@ fn preprocess_sample(
     let mut unencodable = 0u64;
     let mut usable: Vec<Vec<f64>> = Vec::with_capacity(sample.vectors.len());
     for vector in &sample.vectors {
-        match normalization {
-            Normalization::UnitL2 => {
-                let norm = vector
-                    .iter()
-                    .map(|value| f64::from(*value) * f64::from(*value))
-                    .sum::<f64>()
-                    .sqrt();
-                if !norm.is_finite() || norm == 0.0 {
-                    unencodable += 1;
-                    continue;
-                }
-                usable.push(
-                    vector
-                        .iter()
-                        .map(|value| f64::from(*value) / norm)
-                        .collect(),
-                );
-            }
-            Normalization::None => {
-                usable.push(vector.iter().map(|value| f64::from(*value)).collect());
-            }
+        match preprocess(normalization, vector) {
+            Ok(usable_row) => usable.push(usable_row),
+            Err(Unencodable::ZeroNorm | Unencodable::NonFinite) => unencodable += 1,
         }
     }
     if usable.is_empty() {
@@ -666,20 +594,6 @@ mod tests {
         }
     }
 
-    /// The lane kernel must keep every element: ten elements exercise one
-    /// full eight-lane chunk plus a two-element tail, and small integers are
-    /// exact in `f64`, so the hand-derived sums are exact assertions. A
-    /// kernel that dropped the tail or only accumulated lane zero fails.
-    #[test]
-    fn dot_kernel_covers_full_lanes_and_tail() {
-        let values = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0];
-        assert_eq!(dot(&values, &[1.0_f64; 10]), 55.0);
-        assert_eq!(dot(&values, &[1.0_f32; 10]), 55.0);
-        let lanes = [1.0_f32, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
-        let weights = [1.0_f64, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0];
-        assert_eq!(dot(&lanes, &weights), 30.0);
-    }
-
     /// Two point masses at +10 and -10 on the first axis: Lloyd's must put
     /// every frozen centroid on one of the two masses, with both masses
     /// populated. The rotation is orthonormal, so the expected masses are
@@ -833,16 +747,6 @@ mod tests {
             let again = seeded_rotation(42, dimension);
             assert_eq!(rotation, again);
         }
-    }
-
-    #[test]
-    fn rotation_applies_rows_to_the_vector() {
-        // Hand-built asymmetric matrix, the convention check from the
-        // training artifact's own tests: reading it column-major would
-        // yield [7, 4, 7] instead.
-        let rotation = vec![1.0, 2.0, 0.0, 0.0, 1.0, 2.0, 2.0, 0.0, 1.0];
-        let vector = [1.0_f64, 2.0, 3.0];
-        assert_eq!(rotate(&rotation, &vector, 3), vec![5.0, 8.0, 5.0]);
     }
 
     #[test]
