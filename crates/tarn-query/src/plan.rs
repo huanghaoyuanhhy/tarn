@@ -27,7 +27,8 @@ pub enum IdColumn {
 #[derive(Clone, Debug)]
 pub struct SearchPlan {
     pub filter: Option<CompiledFilter>,
-    /// Distinct scalar fields the filter reads (the scan's filter pass).
+    /// Distinct scalar fields the filter reads. Each field's position is its
+    /// plan-local slot in the compiled filter and the scan's filter pass.
     pub filter_fields: Vec<Field>,
     /// Payload fields the projection fetches (the request's `columns`).
     pub projection: Vec<Field>,
@@ -152,12 +153,15 @@ fn compile_comparison(
             ))
         })
     };
-    // Record the field with its full identity the first time the filter
-    // reads it, so the scan's filter pass can fetch exactly these columns.
+    // The first-use order is the plan-local slot order. Repeated predicates
+    // share one slot, and the scan fetches exactly these columns in this order.
     let mut used_field = |field: &Field| {
-        if !used.iter().any(|candidate| candidate.id == field.id) {
-            used.push(field.clone());
+        if let Some(slot) = used.iter().position(|candidate| candidate.id == field.id) {
+            return slot;
         }
+        let slot = used.len();
+        used.push(field.clone());
+        slot
     };
     let field = field_of(&comparison.field)?;
     if matches!(comparison.op, CompareOp::IsNull | CompareOp::IsNotNull) {
@@ -168,9 +172,9 @@ fn compile_comparison(
                 comparison.field
             )));
         }
-        used_field(field);
+        let slot = used_field(field);
         return Ok(CompiledFilter::NullCheck {
-            field: field.id,
+            slot,
             is_null: comparison.op == CompareOp::IsNull,
         });
     }
@@ -206,16 +210,13 @@ fn compile_comparison(
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        used_field(field);
-        Ok(CompiledFilter::InList {
-            field: field.id,
-            literals,
-        })
+        let slot = used_field(field);
+        Ok(CompiledFilter::InList { slot, literals })
     } else {
         let literal = coerce(value, &field.data_type).map_err(invalid)?;
-        used_field(field);
+        let slot = used_field(field);
         Ok(CompiledFilter::Comparison {
-            field: field.id,
+            slot,
             op: comparison.op,
             literal,
         })
@@ -384,7 +385,8 @@ mod tests {
                 Some(
                     serde_json::from_str(
                         r#"{"and": [{"field": "year", "op": "gte", "value": 2024},
-                                  {"not": {"field": "score", "op": "lt", "value": 0.5}}]}"#,
+                                  {"not": {"field": "score", "op": "lt", "value": 0.5}},
+                                  {"field": "year", "op": "in", "value": [2024, 2025]}]}"#,
                     )
                     .unwrap(),
                 ),
@@ -399,6 +401,23 @@ mod tests {
                 field(3, "score", DataType::Float64, true)
             ]
         );
+        let Some(CompiledFilter::And(children)) = plan.filter.as_ref() else {
+            panic!("planned filter must be an AND");
+        };
+        assert_eq!(children.len(), 3);
+        assert!(matches!(
+            &children[0],
+            CompiledFilter::Comparison { slot: 0, .. }
+        ));
+        assert!(matches!(
+            &children[1],
+            CompiledFilter::Not(child)
+                if matches!(child.as_ref(), CompiledFilter::Comparison { slot: 1, .. })
+        ));
+        assert!(matches!(
+            &children[2],
+            CompiledFilter::InList { slot: 0, .. }
+        ));
         assert_eq!(
             plan.projection,
             vec![

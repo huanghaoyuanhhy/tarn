@@ -22,9 +22,9 @@ pub struct RowBatch {
     /// The vector column; empty (zero rows) when the scan asked for scalars
     /// only. Rows with an invalid vector are excluded from scoring.
     pub vector: VectorColumn,
-    /// The scalar filter columns named by the plan, keyed by field id — the
-    /// identity that survives renames and same-named re-adds.
-    pub scalars: BTreeMap<FieldId, ScalarColumn>,
+    /// The scalar filter columns named by the plan. Slot `n` corresponds to
+    /// `ScanColumns.scalars[n]`; stable field ids stay at the file boundary.
+    pub scalars: Vec<ScalarColumn>,
 }
 
 /// The vector column of a batch: flat values plus row boundaries. `offsets`

@@ -263,10 +263,16 @@ Implementation notes that matter:
 pub struct RowBatch {
     pub rows: Range<usize>,                // file-local row ids (memory indices)
     pub vector: VectorColumn,              // values: Vec<f32> (flat), offsets per row, validity
-    pub scalars: BTreeMap<FieldId, ScalarColumn>, // typed arrays: Bool/I32/I64/F32/F64/Str
+    pub scalars: Vec<ScalarColumn>,        // slot n == ScanColumns.scalars[n]
 }
 pub struct Selection(pub Vec<usize>);      // compacted from a row mask
 ```
+
+`CompiledFilter` leaves address scalar columns by these dense, plan-local
+slots. `SearchPlan.filter_fields` maps each slot back to its stable field id
+for file resolution and statistics pruning. Every scanner emits scalar columns
+in `ScanColumns.scalars` request order, including all-null columns synthesized
+for absent nullable fields; it never sorts them by field id.
 
 Row ids, element offsets and selections are `usize`: a batch is
 memory-bounded, so the scan vocabulary uses the memory index type; only

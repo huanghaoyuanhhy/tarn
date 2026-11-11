@@ -316,7 +316,7 @@ impl FileScanner for ParquetFileScanner {
         let mut batch = RowBatch {
             rows: rows.clone(),
             vector: VectorColumn::default(),
-            scalars: BTreeMap::new(),
+            scalars: Vec::with_capacity(columns.scalars.len()),
         };
 
         if columns.vector {
@@ -329,10 +329,11 @@ impl FileScanner for ParquetFileScanner {
         }
         for field in &columns.scalars {
             let column = decode::decode_scalar_column(self, rg, &index, field).await?;
-            batch.scalars.insert(
-                field.id,
-                decode::slice_scalar(column, rows.start - group.start, &rows),
-            );
+            batch.scalars.push(decode::slice_scalar(
+                column,
+                rows.start - group.start,
+                &rows,
+            ));
         }
         Ok(batch)
     }

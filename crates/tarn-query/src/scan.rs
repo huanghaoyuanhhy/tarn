@@ -208,6 +208,19 @@ pub struct FileTask<S: FileScanner> {
     pub deleted_rows: Vec<usize>,
 }
 
+fn row_group_is_pruned(
+    filter: &CompiledFilter,
+    fields: &[tarn_core::schema::Field],
+    row_group: &RowGroupLayout,
+) -> bool {
+    prune::evaluate_bounds(
+        filter,
+        fields,
+        &row_group.statistics,
+        u64::try_from(row_group.num_rows).unwrap_or(u64::MAX),
+    ) == PruneDecision::Prune
+}
+
 /// Run one file's scan: footer → row-group pruning → per row group: filter
 /// pass, then (when rows survive) the vector pass and the metric's kernel into
 /// a local bounded Top-K. Any failure fails the whole query.
@@ -240,11 +253,7 @@ pub async fn scan_file<S: FileScanner>(
         let rows = rows_start..rows_end;
         rows_start = rows_end;
         if let Some(filter) = &task.filter
-            && prune::evaluate_bounds(
-                filter,
-                &row_group.statistics,
-                u64::try_from(row_group.num_rows).unwrap_or(u64::MAX),
-            ) == PruneDecision::Prune
+            && row_group_is_pruned(filter, &task.filter_fields, row_group)
         {
             continue;
         }

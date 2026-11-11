@@ -7,7 +7,6 @@
 
 use crate::batch::{LiteralRef, RowBatch, RowMask, ScalarColumn};
 use tarn_core::query::CompareOp;
-use tarn_core::schema::FieldId;
 
 /// A coerced literal: the JSON value from the request cast to the compared
 /// field's data type, so row evaluation never re-coerces.
@@ -54,26 +53,26 @@ impl LiteralValue {
 }
 
 /// A filter compiled against the table schema: structure preserved, literals
-/// coerced, and each compared field keyed by its stable id — the identity the
-/// scan plane resolves against every file. `Clone` so the pump can share one
-/// plan across per-file tasks.
+/// coerced, and each compared field addressed by its plan-local scalar slot.
+/// Stable field ids remain in `SearchPlan::filter_fields` for file resolution
+/// and statistics pruning. `Clone` so the pump can share one plan across tasks.
 #[derive(Clone, Debug)]
 pub enum CompiledFilter {
     And(Vec<CompiledFilter>),
     Or(Vec<CompiledFilter>),
     Not(Box<CompiledFilter>),
     Comparison {
-        field: FieldId,
+        slot: usize,
         op: CompareOp,
         literal: LiteralValue,
     },
     NullCheck {
-        field: FieldId,
+        slot: usize,
         is_null: bool,
     },
     /// `in` over coerced elements; an empty list matches nothing.
     InList {
-        field: FieldId,
+        slot: usize,
         literals: Vec<LiteralValue>,
     },
 }
@@ -160,9 +159,9 @@ fn evaluate_truth(filter: &CompiledFilter, batch: &RowBatch) -> TruthMask {
             result
         }
         CompiledFilter::Not(child) => evaluate_truth(child, batch).not(),
-        CompiledFilter::Comparison { field, op, literal } => {
+        CompiledFilter::Comparison { slot, op, literal } => {
             let mut result = false_rows();
-            if let Some(column) = batch.scalars.get(field) {
+            if let Some(column) = batch.scalars.get(*slot) {
                 for row in 0..row_count {
                     match compare(column, row, *op, literal) {
                         Some(true) => result.true_rows.set(row),
@@ -175,9 +174,9 @@ fn evaluate_truth(filter: &CompiledFilter, batch: &RowBatch) -> TruthMask {
             }
             result
         }
-        CompiledFilter::NullCheck { field, is_null } => {
+        CompiledFilter::NullCheck { slot, is_null } => {
             let mut result = false_rows();
-            if let Some(column) = batch.scalars.get(field) {
+            if let Some(column) = batch.scalars.get(*slot) {
                 for row in 0..row_count {
                     if column.value(row).is_none() == *is_null {
                         result.true_rows.set(row);
@@ -188,9 +187,9 @@ fn evaluate_truth(filter: &CompiledFilter, batch: &RowBatch) -> TruthMask {
             }
             result
         }
-        CompiledFilter::InList { field, literals } => {
+        CompiledFilter::InList { slot, literals } => {
             let mut result = false_rows();
-            if let Some(column) = batch.scalars.get(field) {
+            if let Some(column) = batch.scalars.get(*slot) {
                 for row in 0..row_count {
                     let mut unknown = false;
                     let mut matched = false;
@@ -261,62 +260,53 @@ fn compare_values(value: LiteralRef<'_>, literal: &LiteralValue) -> Option<std::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     fn int_batch(values: Vec<Option<i64>>) -> RowBatch {
         let rows = values.len();
-        let mut scalars = BTreeMap::new();
-        scalars.insert(FieldId(1), ScalarColumn::Int64(values));
         RowBatch {
             rows: 0..rows,
             vector: crate::batch::VectorColumn::default(),
-            scalars,
+            scalars: vec![ScalarColumn::Int64(values)],
         }
     }
 
     fn float_batch(values: Vec<Option<f64>>) -> RowBatch {
         let rows = values.len();
-        let mut scalars = BTreeMap::new();
-        scalars.insert(FieldId(1), ScalarColumn::Float64(values));
         RowBatch {
             rows: 0..rows,
             vector: crate::batch::VectorColumn::default(),
-            scalars,
+            scalars: vec![ScalarColumn::Float64(values)],
         }
     }
 
-    fn cmp(field: FieldId, op: CompareOp, literal: LiteralValue) -> CompiledFilter {
-        CompiledFilter::Comparison { field, op, literal }
+    fn cmp(slot: usize, op: CompareOp, literal: LiteralValue) -> CompiledFilter {
+        CompiledFilter::Comparison { slot, op, literal }
     }
 
     #[test]
     fn comparisons_respect_nulls_and_ops() {
         let batch = int_batch(vec![Some(1), None, Some(3), Some(5)]);
-        let gt = cmp(FieldId(1), CompareOp::Gt, LiteralValue::Int64(2));
+        let gt = cmp(0, CompareOp::Gt, LiteralValue::Int64(2));
         let mask = evaluate(&gt, &batch);
         assert_eq!(mask.selection().0, vec![2, 3]);
 
         // Null never satisfies `neq` either.
-        let neq = cmp(FieldId(1), CompareOp::Neq, LiteralValue::Int64(3));
+        let neq = cmp(0, CompareOp::Neq, LiteralValue::Int64(3));
         assert_eq!(evaluate(&neq, &batch).selection().0, vec![0, 3]);
     }
 
     #[test]
     fn logical_operators_compose() {
         let batch = int_batch(vec![Some(1), Some(3), Some(5), None]);
-        let gt = cmp(FieldId(1), CompareOp::Gt, LiteralValue::Int64(2));
-        let lt = cmp(FieldId(1), CompareOp::Lt, LiteralValue::Int64(4));
+        let gt = cmp(0, CompareOp::Gt, LiteralValue::Int64(2));
+        let lt = cmp(0, CompareOp::Lt, LiteralValue::Int64(4));
         let both = CompiledFilter::And(vec![gt.clone(), lt.clone()]);
         assert_eq!(evaluate(&both, &batch).selection().0, vec![1]);
 
         let either = CompiledFilter::Or(vec![gt, lt]);
         assert_eq!(evaluate(&either, &batch).selection().0, vec![0, 1, 2]);
 
-        let not = CompiledFilter::Not(Box::new(cmp(
-            FieldId(1),
-            CompareOp::Eq,
-            LiteralValue::Int64(1),
-        )));
+        let not = CompiledFilter::Not(Box::new(cmp(0, CompareOp::Eq, LiteralValue::Int64(1))));
         // Null comparisons are UNKNOWN; NOT preserves UNKNOWN, and WHERE
         // accepts only TRUE rows.
         assert_eq!(evaluate(&not, &batch).selection().0, vec![1, 2]);
@@ -326,13 +316,13 @@ mod tests {
     fn in_list_matches_members_only() {
         let batch = int_batch(vec![Some(1), Some(2), Some(9), None]);
         let filter = CompiledFilter::InList {
-            field: FieldId(1),
+            slot: 0,
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(9)],
         };
         assert_eq!(evaluate(&filter, &batch).selection().0, vec![0, 2]);
 
         let empty = CompiledFilter::InList {
-            field: FieldId(1),
+            slot: 0,
             literals: Vec::new(),
         };
         assert!(!evaluate(&empty, &batch).any());
@@ -341,9 +331,9 @@ mod tests {
     #[test]
     fn sql_unknown_composes_correctly_and_null_checks_are_explicit() {
         let batch = int_batch(vec![Some(1), Some(3), None]);
-        let unknown = cmp(FieldId(1), CompareOp::Eq, LiteralValue::Int64(1));
-        let false_filter = cmp(FieldId(1), CompareOp::Eq, LiteralValue::Int64(9));
-        let true_filter = cmp(FieldId(1), CompareOp::Eq, LiteralValue::Int64(3));
+        let unknown = cmp(0, CompareOp::Eq, LiteralValue::Int64(1));
+        let false_filter = cmp(0, CompareOp::Eq, LiteralValue::Int64(9));
+        let true_filter = cmp(0, CompareOp::Eq, LiteralValue::Int64(3));
         assert_eq!(
             evaluate(
                 &CompiledFilter::And(vec![unknown.clone(), false_filter]),
@@ -361,7 +351,7 @@ mod tests {
         );
 
         let null = CompiledFilter::NullCheck {
-            field: FieldId(1),
+            slot: 0,
             is_null: true,
         };
         assert_eq!(evaluate(&null, &batch).selection().0, vec![2]);
@@ -375,9 +365,56 @@ mod tests {
 
     #[test]
     fn missing_columns_and_short_columns_are_safe() {
-        let batch = int_batch(vec![Some(1)]);
-        let filter = cmp(FieldId(9), CompareOp::Eq, LiteralValue::Int64(1));
-        assert!(!evaluate(&filter, &batch).any());
+        let mut batch = int_batch(vec![Some(1)]);
+        for filter in [
+            cmp(9, CompareOp::Eq, LiteralValue::Int64(1)),
+            CompiledFilter::NullCheck {
+                slot: 9,
+                is_null: true,
+            },
+            CompiledFilter::InList {
+                slot: 9,
+                literals: vec![LiteralValue::Int64(1)],
+            },
+        ] {
+            assert!(!evaluate(&filter, &batch).any());
+        }
+
+        batch.rows.end = 3;
+        let present = cmp(0, CompareOp::Eq, LiteralValue::Int64(1));
+        assert_eq!(evaluate(&present, &batch).selection().0, vec![0]);
+        let null = CompiledFilter::NullCheck {
+            slot: 0,
+            is_null: true,
+        };
+        assert_eq!(evaluate(&null, &batch).selection().0, vec![1, 2]);
+    }
+
+    #[test]
+    fn nonzero_slots_address_their_own_columns() {
+        let mut batch = int_batch(vec![Some(9), Some(9), Some(9), Some(9)]);
+        batch
+            .scalars
+            .push(ScalarColumn::Int64(vec![Some(1), Some(3), None, Some(2)]));
+
+        let comparison = cmp(1, CompareOp::Lt, LiteralValue::Int64(2));
+        assert_eq!(evaluate(&comparison, &batch).selection().0, vec![0]);
+        let null = CompiledFilter::NullCheck {
+            slot: 1,
+            is_null: true,
+        };
+        assert_eq!(evaluate(&null, &batch).selection().0, vec![2]);
+        let list = CompiledFilter::InList {
+            slot: 1,
+            literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(2)],
+        };
+        assert_eq!(evaluate(&list, &batch).selection().0, vec![0, 3]);
+
+        let both = CompiledFilter::And(vec![
+            cmp(0, CompareOp::Eq, LiteralValue::Int64(9)),
+            comparison,
+        ]);
+        assert_eq!(evaluate(&both, &batch).selection().0, vec![0]);
     }
 
     #[test]
@@ -385,12 +422,12 @@ mod tests {
         // An Int64 row value against a float literal (schema and physical
         // dtype drifted apart): every operator, `neq` included, is false.
         let batch = int_batch(vec![Some(1), None]);
-        let filter = cmp(FieldId(1), CompareOp::Neq, LiteralValue::Float64(1.0));
+        let filter = cmp(0, CompareOp::Neq, LiteralValue::Float64(1.0));
         assert!(!evaluate(&filter, &batch).any());
 
         // The mirror image: a Float64 row value against an integer literal.
         let batch = float_batch(vec![Some(1.0), None]);
-        let filter = cmp(FieldId(1), CompareOp::Neq, LiteralValue::Int64(1));
+        let filter = cmp(0, CompareOp::Neq, LiteralValue::Int64(1));
         assert!(!evaluate(&filter, &batch).any());
     }
 }

@@ -111,8 +111,12 @@ where
             .enumerate()
             .filter(|(_, file)| match &plan.filter {
                 Some(filter) => {
-                    prune::evaluate_bounds(filter, &file.statistics, file.record_count)
-                        == PruneDecision::Scan
+                    prune::evaluate_bounds(
+                        filter,
+                        &plan.filter_fields,
+                        &file.statistics,
+                        file.record_count,
+                    ) == PruneDecision::Scan
                 }
                 None => true,
             })

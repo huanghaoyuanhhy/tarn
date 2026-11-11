@@ -214,10 +214,15 @@ manifest 与 footer 统计全程按字段 ID 键控。schema 未内嵌 ID 的文
 pub struct RowBatch {
     pub rows: Range<usize>,                // 文件内行号（内存下标）
     pub vector: VectorColumn,              // values: Vec<f32>（扁平）、每行 offsets、validity
-    pub scalars: BTreeMap<FieldId, ScalarColumn>, // 类型化数组：Bool/I32/I64/F32/F64/Str
+    pub scalars: Vec<ScalarColumn>,        // slot n == ScanColumns.scalars[n]
 }
 pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 ```
+
+`CompiledFilter` 叶子通过这些稠密的 plan-local slot 寻址标量列。`SearchPlan.filter_fields`
+把 slot 映射回稳定字段 ID，供文件解析与统计剪枝使用。每个扫描器都按
+`ScanColumns.scalars` 的请求顺序产出标量列，包括为缺失 nullable 字段合成的全空列；
+绝不按字段 ID 排序。
 
 行号、元素偏移与 selection 一律用 `usize`：batch 受内存约束，扫描词汇就用内存下标
 类型；只有对象存储的偏移与字节大小保持 `u64`。Parquet 的 `i64` 元数据计数在扫描器

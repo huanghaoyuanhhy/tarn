@@ -228,12 +228,12 @@ async fn truncated_string_bounds_never_prune_matching_values() {
         (CompareOp::Lte, prefix.as_str()),
     ] {
         let filter = CompiledFilter::Comparison {
-            field: FieldId(2),
+            slot: 0,
             op,
             literal: LiteralValue::Str(literal.to_owned()),
         };
         assert_eq!(
-            evaluate_bounds(&filter, stats, 2),
+            evaluate_bounds(&filter, &[label_field()], stats, 2),
             PruneDecision::Scan,
             "{op:?} {literal:?}"
         );
@@ -254,11 +254,11 @@ async fn scan_batch_decodes_scalars_vectors_and_nulls() {
     let batch = scan_all_batch(&mut scanner, 0, 5).await;
     assert_eq!(batch.rows, 0..5);
     assert_eq!(
-        int_values(batch.scalars.get(&FieldId(1)).unwrap()),
+        int_values(batch.scalars.first().unwrap()),
         vec![Some(5), Some(6), Some(7), None, Some(9)]
     );
     assert_eq!(
-        str_values(batch.scalars.get(&FieldId(2)).unwrap()),
+        str_values(batch.scalars.get(1).unwrap()),
         vec![
             Some("apple".into()),
             Some("zebra".into()),
@@ -275,6 +275,43 @@ async fn scan_batch_decodes_scalars_vectors_and_nulls() {
 }
 
 #[tokio::test]
+async fn scalar_slots_follow_scan_request_order() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "part.parquet", &fixture).await;
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+    let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
+    let batch = scanner
+        .scan_batch(
+            0,
+            0..5,
+            &tarn_query::batch::ScanColumns {
+                vector: false,
+                scalars: vec![label_field(), id_field()],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Request order is the slot contract, not sorted field-id order.
+    assert_eq!(
+        str_values(batch.scalars.first().unwrap()),
+        vec![
+            Some("apple".into()),
+            Some("zebra".into()),
+            None,
+            Some("mango".into()),
+            None
+        ]
+    );
+    assert_eq!(
+        int_values(batch.scalars.get(1).unwrap()),
+        vec![Some(5), Some(6), Some(7), None, Some(9)]
+    );
+}
+
+#[tokio::test]
 async fn plain_and_dictionary_encodings_decode_identically() {
     for dictionary in [true, false] {
         let store = ram_store();
@@ -286,7 +323,7 @@ async fn plain_and_dictionary_encodings_decode_identically() {
         let mut scanner = factory.open(&file_info("part.parquet", size, 5)).unwrap();
         let batch = scan_all_batch(&mut scanner, 0, 5).await;
         assert_eq!(
-            int_values(batch.scalars.get(&FieldId(1)).unwrap()),
+            int_values(batch.scalars.first().unwrap()),
             vec![Some(5), Some(6), Some(7), None, Some(9)],
             "dictionary: {dictionary}"
         );
@@ -553,14 +590,17 @@ async fn absent_fields_follow_the_null_fill_rules() {
             0..5,
             &tarn_query::batch::ScanColumns {
                 vector: false,
-                scalars: vec![added_later(true)],
+                scalars: vec![added_later(true), id_field()],
             },
         )
         .await
         .unwrap();
+    assert_eq!(int_values(batch.scalars.first().unwrap()), vec![None; 5]);
+    // The null-filled column still occupies its slot without shifting the
+    // physically present column that follows it.
     assert_eq!(
-        int_values(batch.scalars.get(&FieldId(9)).unwrap()),
-        vec![None; 5]
+        int_values(batch.scalars.get(1).unwrap()),
+        vec![Some(5), Some(6), Some(7), None, Some(9)]
     );
 
     // A required field the file predates cannot be served: added-required
@@ -671,23 +711,20 @@ async fn renames_resolve_by_id_and_readd_names_do_not_leak() {
     let batch = old_file.scan_batch(0, 0..2, &columns).await.unwrap();
     // The renamed column still serves id 2 under its old physical name.
     assert_eq!(
-        int_values(batch.scalars.get(&FieldId(2)).unwrap()),
+        int_values(batch.scalars.first().unwrap()),
         vec![Some(2023), Some(2024)]
     );
     // The old file's `flag` (id 3) must not leak into the new field id 9.
-    assert_eq!(
-        str_values(batch.scalars.get(&FieldId(9)).unwrap()),
-        vec![None, None]
-    );
+    assert_eq!(str_values(batch.scalars.get(1).unwrap()), vec![None, None]);
 
     let mut new_file = factory.open(&file_info("v2.parquet", new_size, 2)).unwrap();
     let batch = new_file.scan_batch(0, 0..2, &columns).await.unwrap();
     assert_eq!(
-        int_values(batch.scalars.get(&FieldId(2)).unwrap()),
+        int_values(batch.scalars.first().unwrap()),
         vec![Some(2025), Some(2026)]
     );
     assert_eq!(
-        str_values(batch.scalars.get(&FieldId(9)).unwrap()),
+        str_values(batch.scalars.get(1).unwrap()),
         vec![Some("new".into()), Some("new".into())]
     );
 }

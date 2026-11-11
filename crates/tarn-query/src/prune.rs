@@ -12,7 +12,7 @@
 use crate::filter::{CompiledFilter, LiteralValue};
 use tarn_core::data::FileStatistics;
 use tarn_core::query::CompareOp;
-use tarn_core::schema::FieldId;
+use tarn_core::schema::{Field, FieldId};
 
 /// The value domain of one field within a file or row group.
 #[derive(Clone, Copy, Debug)]
@@ -53,13 +53,14 @@ pub enum PruneDecision {
 #[must_use]
 pub fn evaluate_bounds(
     filter: &CompiledFilter,
+    fields: &[Field],
     stats: &impl BoundSource,
     total: u64,
 ) -> PruneDecision {
     if total == 0 {
         return PruneDecision::Prune;
     }
-    if evaluate_possibility(filter, stats, total).may_be_true {
+    if evaluate_possibility(filter, fields, stats, total).may_be_true {
         PruneDecision::Scan
     } else {
         PruneDecision::Prune
@@ -113,6 +114,7 @@ impl Possibility {
 
 fn evaluate_possibility(
     filter: &CompiledFilter,
+    fields: &[Field],
     stats: &impl BoundSource,
     total: u64,
 ) -> Possibility {
@@ -120,7 +122,7 @@ fn evaluate_possibility(
         CompiledFilter::And(children) => {
             let mut result = Possibility::TRUE;
             for child in children {
-                let child = evaluate_possibility(child, stats, total);
+                let child = evaluate_possibility(child, fields, stats, total);
                 result = Possibility {
                     may_be_true: result.may_be_true && child.may_be_true,
                     may_be_false: result.may_be_false || child.may_be_false,
@@ -134,7 +136,7 @@ fn evaluate_possibility(
         CompiledFilter::Or(children) => {
             let mut result = Possibility::FALSE;
             for child in children {
-                let child = evaluate_possibility(child, stats, total);
+                let child = evaluate_possibility(child, fields, stats, total);
                 result = Possibility {
                     may_be_true: result.may_be_true || child.may_be_true,
                     may_be_false: result.may_be_false && child.may_be_false,
@@ -145,36 +147,47 @@ fn evaluate_possibility(
             }
             result
         }
-        CompiledFilter::Not(child) => evaluate_possibility(child, stats, total).not(),
-        CompiledFilter::Comparison { field, op, literal } => {
-            evaluate_comparison(stats, *field, *op, literal, total)
+        CompiledFilter::Not(child) => evaluate_possibility(child, fields, stats, total).not(),
+        CompiledFilter::Comparison { slot, op, literal } => {
+            let Some(field) = field_for_slot(fields, *slot) else {
+                return Possibility::UNKNOWN;
+            };
+            evaluate_comparison(stats, field, *op, literal, total)
         }
-        CompiledFilter::NullCheck { field, is_null } => match stats.null_count(field) {
-            Some(nulls) if nulls == total => {
-                if *is_null {
-                    Possibility::TRUE
-                } else {
-                    Possibility::FALSE
+        CompiledFilter::NullCheck { slot, is_null } => {
+            let Some(field) = field_for_slot(fields, *slot) else {
+                return Possibility::UNKNOWN;
+            };
+            match stats.null_count(&field) {
+                Some(nulls) if nulls == total => {
+                    if *is_null {
+                        Possibility::TRUE
+                    } else {
+                        Possibility::FALSE
+                    }
                 }
-            }
-            Some(0) => {
-                if *is_null {
-                    Possibility::FALSE
-                } else {
-                    Possibility::TRUE
+                Some(0) => {
+                    if *is_null {
+                        Possibility::FALSE
+                    } else {
+                        Possibility::TRUE
+                    }
                 }
+                _ => Possibility::UNKNOWN,
             }
-            _ => Possibility::UNKNOWN,
-        },
-        CompiledFilter::InList { field, literals } => {
+        }
+        CompiledFilter::InList { slot, literals } => {
             if literals.is_empty() {
                 return Possibility::FALSE;
             }
-            if stats.null_count(field).is_some_and(|nulls| nulls == total) {
+            let Some(field) = field_for_slot(fields, *slot) else {
+                return Possibility::UNKNOWN;
+            };
+            if stats.null_count(&field).is_some_and(|nulls| nulls == total) {
                 return Possibility::ONLY_UNKNOWN;
             }
             if literals.iter().all(|literal| {
-                evaluate_comparison(stats, *field, CompareOp::Eq, literal, total)
+                evaluate_comparison(stats, field, CompareOp::Eq, literal, total)
                     == Possibility::NOT_TRUE
             }) {
                 Possibility::FALSE
@@ -183,6 +196,10 @@ fn evaluate_possibility(
             }
         }
     }
+}
+
+fn field_for_slot(fields: &[Field], slot: usize) -> Option<FieldId> {
+    fields.get(slot).map(|field| field.id)
 }
 
 fn evaluate_comparison(
@@ -342,6 +359,7 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+    use tarn_core::schema::DataType;
 
     struct FileStats {
         stats: FileStatistics,
@@ -357,6 +375,27 @@ mod tests {
         }
     }
 
+    fn field(id: i32) -> Field {
+        Field {
+            id: FieldId(id),
+            name: format!("f{id}"),
+            data_type: DataType::Int64,
+            nullable: true,
+        }
+    }
+
+    fn fields() -> Vec<Field> {
+        vec![field(1), field(2)]
+    }
+
+    fn evaluate_bounds(
+        filter: &CompiledFilter,
+        stats: &impl BoundSource,
+        total: u64,
+    ) -> PruneDecision {
+        super::evaluate_bounds(filter, &fields(), stats, total)
+    }
+
     fn numeric_stats(lower: serde_json::Value, upper: serde_json::Value, _total: u64) -> FileStats {
         FileStats {
             stats: FileStatistics {
@@ -369,7 +408,7 @@ mod tests {
 
     fn cmp(op: CompareOp, literal: LiteralValue) -> CompiledFilter {
         CompiledFilter::Comparison {
-            field: FieldId(1),
+            slot: 0,
             op,
             literal,
         }
@@ -470,11 +509,11 @@ mod tests {
             },
         };
         let null = CompiledFilter::NullCheck {
-            field: FieldId(1),
+            slot: 0,
             is_null: true,
         };
         let not_null = CompiledFilter::NullCheck {
-            field: FieldId(1),
+            slot: 0,
             is_null: false,
         };
         assert_eq!(evaluate_bounds(&null, &file, 10), PruneDecision::Scan);
@@ -513,7 +552,7 @@ mod tests {
             },
         };
         let cmp_s = |op: CompareOp, literal: &str| CompiledFilter::Comparison {
-            field: FieldId(2),
+            slot: 1,
             op,
             literal: LiteralValue::Str(literal.to_owned()),
         };
@@ -561,16 +600,66 @@ mod tests {
     fn in_list_prunes_only_when_all_members_miss() {
         let file = numeric_stats(json!(5), json!(9), 10);
         let miss = CompiledFilter::InList {
-            field: FieldId(1),
+            slot: 0,
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(2)],
         };
         assert_eq!(evaluate_bounds(&miss, &file, 10), PruneDecision::Prune);
 
         let hit = CompiledFilter::InList {
-            field: FieldId(1),
+            slot: 0,
             literals: vec![LiteralValue::Int64(1), LiteralValue::Int64(6)],
         };
         assert_eq!(evaluate_bounds(&hit, &file, 10), PruneDecision::Scan);
+    }
+
+    #[test]
+    fn pruning_resolves_slots_through_plan_fields() {
+        let file = FileStats {
+            stats: FileStatistics {
+                lower_bounds: [(FieldId(20), json!(0)), (FieldId(10), json!(7))]
+                    .into_iter()
+                    .collect(),
+                upper_bounds: [(FieldId(20), json!(100)), (FieldId(10), json!(7))]
+                    .into_iter()
+                    .collect(),
+                null_counts: [(FieldId(20), 0), (FieldId(10), 0)].into_iter().collect(),
+            },
+        };
+        // Slot order is the reverse of field-id order. Each predicate must use
+        // the stable id in its own slot, not the slot number or sorted id order.
+        let fields = [field(20), field(10)];
+        let in_wide_domain = CompiledFilter::Comparison {
+            slot: 0,
+            op: CompareOp::Eq,
+            literal: LiteralValue::Int64(50),
+        };
+        assert_eq!(
+            super::evaluate_bounds(&in_wide_domain, &fields, &file, 10),
+            PruneDecision::Scan
+        );
+        let outside_point_domain = CompiledFilter::Comparison {
+            slot: 1,
+            op: CompareOp::Eq,
+            literal: LiteralValue::Int64(8),
+        };
+        assert_eq!(
+            super::evaluate_bounds(&outside_point_domain, &fields, &file, 10),
+            PruneDecision::Prune
+        );
+
+        let missing = cmp(CompareOp::Eq, LiteralValue::Int64(1));
+        assert_eq!(
+            super::evaluate_bounds(&missing, &[], &file, 10),
+            PruneDecision::Scan
+        );
+        let empty = CompiledFilter::InList {
+            slot: 99,
+            literals: Vec::new(),
+        };
+        assert_eq!(
+            super::evaluate_bounds(&empty, &[], &file, 10),
+            PruneDecision::Prune
+        );
     }
 
     /// `2^60` and `2^60 + 1` are distinct integers that both round to the

@@ -191,7 +191,7 @@ impl FileScanner for FakeScanner {
             let mut batch = RowBatch {
                 rows: rows.clone(),
                 vector: VectorColumn::default(),
-                scalars: BTreeMap::new(),
+                scalars: Vec::with_capacity(scalars.len()),
             };
             if want_vector {
                 batch.vector = vector_column(group, start, len);
@@ -204,7 +204,7 @@ impl FileScanner for FakeScanner {
                         key: format!("fake/{file}"),
                         detail: format!("column `{}` ({}) missing", field.name, field.id),
                     })?;
-                batch.scalars.insert(field.id, values.column(start, len));
+                batch.scalars.push(values.column(start, len));
             }
             Ok(batch)
         }
