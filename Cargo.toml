@@ -51,3 +51,6 @@ tarn-format-parquet = { path = "crates/tarn-format-parquet", features = ["test-f
 
 [lints]
 workspace = true
+
+[profile.release]
+lto = true
