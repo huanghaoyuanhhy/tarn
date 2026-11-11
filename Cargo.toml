@@ -32,6 +32,7 @@ tarn-storage = { path = "crates/tarn-storage" }
 tarn-format-iceberg = { path = "crates/tarn-format-iceberg" }
 tarn-format-parquet = { path = "crates/tarn-format-parquet" }
 tarn-query = { path = "crates/tarn-query" }
+tarn-index = { path = "crates/tarn-index" }
 tarn-index-build = { path = "crates/tarn-index-build" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

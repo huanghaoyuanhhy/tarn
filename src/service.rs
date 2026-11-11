@@ -314,8 +314,15 @@ impl MountService {
         // reader's `TableNotFound` here like plain `iceberg` ones: there is
         // nothing to search under the path either way.
         let snapshot = self.observe(&entity, &source, store.clone()).await?;
+        let schema_identity = tarn_index::meta::schema_identity(&snapshot.schema);
         Ok(ResolvedMount {
             spec: entity.spec.clone(),
+            mount_path: entity.path.to_string(),
+            mount_revision: entity.revision.clone(),
+            source_name: source.name.to_string(),
+            source_revision: source.revision.clone(),
+            table_identity: entity.spec.subpath.clone(),
+            schema_identity,
             snapshot_id: snapshot.snapshot_id,
             schema: snapshot.schema,
             files: snapshot.data_files,
@@ -392,8 +399,24 @@ fn map_reader_error(err: ReaderError) -> ResolveFault {
 /// resolved Source, which keeps the Source's backend alive even if the record
 /// is re-registered and the `DataPlane` cache evicts mid-flight. Execution
 /// never re-resolves and never sees credentials.
+// The binding identities below are read by the ANN access-path check the
+// planner gains next (search design §14.1); they are captured here, with the
+// rest of the view, so nothing about the binding can drift mid-request.
+#[allow(dead_code)]
 pub struct ResolvedMount {
     pub spec: MountSpec,
+    /// The binding identities a published index generation is checked
+    /// against (search design §14.1): the mount and source records this
+    /// request resolved, the table location inside the source, and the
+    /// digest of the pinned schema. They are captured once, with the rest
+    /// of the view, so a re-registered mount cannot make the binding check
+    /// compare against a newer record than the one the scan executes.
+    pub mount_path: String,
+    pub mount_revision: String,
+    pub source_name: String,
+    pub source_revision: String,
+    pub table_identity: String,
+    pub schema_identity: String,
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,
@@ -591,6 +614,53 @@ mod tests {
         let snapshot = view.observation.unwrap().unwrap();
         assert_eq!(snapshot.snapshot_id, Some(1));
         assert_eq!(snapshot.total_records(), 3);
+    }
+
+    /// The query side checks a published generation against the identity it
+    /// resolved (search design §14.1), so the view must carry the mount and
+    /// source records it actually read, the table location and the digest
+    /// of the pinned schema.
+    #[tokio::test]
+    async fn the_resolved_view_carries_the_binding_identity() {
+        let service = ram_service();
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table().await.seed(&store).await;
+        let path = register_iceberg_mount(&service, "embedding").await;
+
+        let view = service
+            .resolve_search(
+                &path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::new(ReadMeter::default()),
+            )
+            .await
+            .unwrap();
+        let mount = service.catalog.mounts().get(&path).await.unwrap();
+        let source = service
+            .catalog
+            .sources()
+            .get(&SourceName::new("lake").unwrap())
+            .await
+            .unwrap();
+
+        assert_eq!(view.mount_path, "/finance/reports");
+        assert_eq!(view.mount_revision, mount.revision);
+        assert_eq!(view.source_name, "lake");
+        assert_eq!(view.source_revision, source.revision);
+        assert_eq!(view.table_identity, "table");
+        // The digest is taken over the pinned schema, and the canonical form
+        // covers the field's nullability: flipping it moves the digest.
+        assert_eq!(
+            view.schema_identity,
+            tarn_index::meta::schema_identity(&view.schema)
+        );
+        assert_eq!(view.schema_identity.len(), 64);
+        let mut changed = view.schema.clone();
+        changed.fields[0].nullable = !changed.fields[0].nullable;
+        assert_ne!(
+            view.schema_identity,
+            tarn_index::meta::schema_identity(&changed)
+        );
     }
 
     #[tokio::test]
