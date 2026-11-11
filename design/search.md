@@ -2,10 +2,13 @@
 
 [简体中文](search.zh-CN.md)
 
-Status: draft. This document designs the search data plane — the `tarn-query` and
-`tarn-format-parquet` crates — taking DuckDB's execution model as the reference
-point. The API contract is the [MVP design](en.md) §3.3/§4; the crate sketch it
-fills in is the [architecture](arch.md) §4.
+Status: the brute-force scan path is implemented; rule-based planning and ANN
+execution below are the next design. Index construction reaches the CAS
+publication of the index meta (2026-11); online ANN integration is still
+pending. Types and API additions marked below are proposed contracts, not
+existing interfaces. The scan model takes DuckDB as its reference. See the
+[MVP design](en.md) §3.3/§4 and [architecture](arch.md) §4 for the original
+API and crate layout.
 
 ## 1. Scope and shape of the problem
 
@@ -19,15 +22,24 @@ Inputs that already exist:
   with per-file `FileStatistics` (min/max bounds, null counts) — the pruning
   substrate.
 
-The engine is a **brute-force vector scan**: prune what statistics can prune,
+The baseline is a **brute-force vector scan**: prune what statistics can prune,
 fetch only the columns a query needs, compute distances vectorized, keep a
 bounded Top-K, and fetch payload columns only for the surviving k rows. This is
 deliberately the same role DuckDB gives a plain scan: the execution model, not
-an ANN index, is the correctness and performance baseline. The planned index
-plane (immutable artifacts and a stable index-meta.json) plugs in later as an
-additional scan source behind the same seam (§14).
+an ANN index, is the correctness and performance baseline. The ANN path adds
+global IVF cluster selection, TIDX candidate generation, source-vector reranking
+and exact scanning of uncovered files (§14). Both paths share exact distance
+kernels, final Top-K and late projection.
 
-The cost model makes the pipeline's priorities concrete. One million 768-dim
+A rule-based planner chooses `Scan` or `Ann` from the request mode, fixed source
+view and available index capabilities (§5). There is no cost-based optimizer
+(CBO), cost estimation or separate `Hybrid` plan. An `Ann` plan carries its
+`scan_files`: these are the same snapshot's files deliberately left unindexed by
+the build. The first version serves unfiltered ANN, requires the same source
+snapshot as the index, and falls back to the complete pinned snapshot when an
+index cannot be used. Exact queries remain the default (§10).
+
+The workload explains the pipeline's priorities. One million 768-dim
 f32 vectors are ~2.9 GB of raw vector data; Parquet compresses float payloads
 poorly (~1.2–1.5×), so a full unfiltered scan over object storage is
 seconds-to-tens-of-seconds of I/O regardless of how fast the kernels are.
@@ -58,18 +70,19 @@ generation. One engine, one query shape — done well.
 ## 3. Crate placement and dependency rules
 
 ```text
-tarn-core        + FileStatistics, DataFileInfo (moved from tarn-format-iceberg),
-                   MountSpec.id_column (§9) — pure vocabulary, no new deps
-tarn-query (new) | plan / prune / filter / batch / source / scan /
-                 | distance / topk / project / search
-                 └─ depends on: tarn-core
-tarn-format-parquet (new)
-                 | footer + column-chunk reader over the object store,
-                 | implements tarn-query's scan seam
+tarn-core        | request/response vocabulary, schema, file identity, MountSpec
+tarn-index       | pure index algorithms and persistent codecs;
+                 | proposed shared IndexMeta/binding and query preprocessing
+tarn-query       | binding / rule planning / scan / ANN / rerank /
+                 | filter / distance / topk / projection / search
+                 └─ depends on: tarn-core, tarn-index (proposed)
+tarn-format-parquet
+                 | footer + column-chunk reader, typed candidate-vector fetch;
+                 | implements tarn-query's scanner seam
                  └─ depends on: tarn-query, tarn-storage, tarn-core
-tarn-storage     + ObjectStore::read_range (HTTP byte-range reads)
-tarn-format-iceberg  unchanged behavior; re-exports core types it moved to core
-root crate       + SearchService (composition beside MountService), POST /v1/search
+tarn-storage     | object/range reads, metering and byte limits
+tarn-format-iceberg  resolves the source snapshot and its visibility
+root crate       | SearchService, source/index-store adapters, HTTP composition
 ```
 
 The dependency direction follows the architecture doc's rule that a format
@@ -80,13 +93,20 @@ generic over the seam — so no `dyn`/`async-trait` and no `Arc<dyn Trait>`
 per the architecture rules. Composition (which scanner for which mount)
 stays in the root crate until `tarn-namespace` lands.
 
+`tarn-query` also owns the statically dispatched index-reading seam; the root
+composition supplies its storage adapter. The pure `tarn-index` crate owns TIDX
+decoding and validation, published meta vocabulary, and shared normalization,
+rotation and centroid-ranking kernels. Neither planning nor query execution
+depends on `tarn-index-build` or consumes its intermediate records. Source data
+and Tarn-owned index artifacts have distinct store handles. The executor receives
+reader capabilities, never credentials or catalog access.
+
 Two consequences worth stating:
 
-- `FileStatistics` and `DataFileEntry` are format-neutral data consumed by
-  planning in another crate, so they move to `tarn-core` (renamed
-  `DataFileInfo`). `TableSnapshot` stays in `tarn-format-iceberg` — it carries
-  Iceberg snapshot semantics — and the query layer receives only
-  `schema + Vec<DataFileInfo>`.
+- `FileStatistics` and `DataFileInfo` are format-neutral vocabulary in
+  `tarn-core`. `TableSnapshot` stays in `tarn-format-iceberg`, which owns Iceberg
+  snapshot semantics. Query planning receives the resolved schema, files,
+  position deletes and binding identities through the fixed source view.
 - The executor never sees credentials: the view carries the `ObjectStore`
   built by `DataPlane` for the resolved Source (§4.1).
 
@@ -101,19 +121,25 @@ stands one contract that shapes both: the request-scoped view.
 
 A request resolves the mount exactly once, at entry: catalog mount record →
 Source record → format reader → snapshot. The result is a self-contained view
-that owns everything execution needs and nothing else. Index integration adds
-the two revision fields below to the view; they are proposed design fields, not
-fields already present in the current implementation:
+that owns everything execution needs and nothing else. Index integration must
+retain the revisions and table identity that search currently drops. The
+following is the proposed view; `SourceIdentity` and `TableIdentity` stand for
+validated identities shared with the publication contract, not new runtime APIs:
 
 ```rust
 /// Resolved once per request; immutable afterwards; lives and dies with it.
 pub struct ResolvedMount {
     pub spec: MountSpec,           // cloned at resolve time: vector column, metric, id column
-    pub mount_revision: String,   // proposed: revision of the resolved Mount record
-    pub source_revision: String,  // proposed: revision of the resolved Source record
+    pub mount_path: MountPath,
+    pub mount_revision: String,
+    pub source_revision: String,
+    pub source_identity: SourceIdentity,
+    pub table_identity: TableIdentity,
+    pub metadata_location: String,
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,  // this snapshot's alive data files + statistics
+    pub position_deletes: Vec<DeleteFileInfo>,
     pub store: ObjectStore,        // data-plane operator of the resolved Source
 }
 ```
@@ -144,8 +170,8 @@ lakehouse-side guard.
 catalog, the Source record, or the `DataPlane`: readers open files through
 `view.store`, planning consumes `view.files` and `view.schema`, and the
 Top-K/projection phases see nothing else. This is what makes the executor
-testable without a catalog, and it is the seam the index plane later replaces
-wholesale (§14).
+testable without a catalog. ANN reuses this same fixed view (§14); execution
+does not replace it by loading a newer source snapshot or index meta.
 
 All resolution failures — request-level (missing mount, catalog store down)
 and observed (missing Source, missing table, invalid vector column, corrupt
@@ -169,7 +195,7 @@ raw-`parquet` Mount later produces the same `Vec<DataFileInfo>` by listing
 keys and reading footers — the scan layer never learns which format produced
 the view's file list.
 
-### 4.3 Data reader (new: `tarn-format-parquet`)
+### 4.3 Data reader (`tarn-format-parquet`)
 
 One concrete reader, because every scanned file is Parquet regardless of table
 format (Iceberg data files are Parquet; `milvus_backup` writes Parquet too).
@@ -192,8 +218,9 @@ pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
                   fields: &[Field]) -> impl Future<Output = Result<ProjectionBatch, ScanError>>;
 ```
 
-(the exact async-trait shape — AFIT over a generic executor — is settled at
-implementation; the seam stays static-dispatch.)
+These signatures illustrate the contract; the implemented `FileScanner` uses
+async methods with static dispatch. ANN adds a typed vector-fetch operation
+(§14.5); the current scalar `fetch_rows` cannot supply reranking vectors.
 
 **Projection by field id.** The read contract's column identity is the
 field's stable id, carried on the domain `Field` (`tarn-core`): the plan
@@ -225,7 +252,7 @@ Implementation notes that matter:
   def/rep levels: row boundaries are `rep == 0` marks, definition levels mark
   null vectors (row excluded from scoring) and null elements. Legacy 2-level
   lists are rejected as `Unsupported`.
-- **Page index (offset index), when present, gives sub-chunk granularity:**
+- **Page index (offset index), as a follow-up, gives sub-chunk granularity:**
   fetch only the pages covering the requested row range (§6), and skip
   all-empty vector pages after filtering. Absent index → chunk granularity;
   correctness never depends on it.
@@ -252,10 +279,25 @@ operations over SQL TRUE/UNKNOWN state, and the final mask retains only TRUE
 rows. It compacts to a `Selection` that drives gathering rows' vector slices
 for the kernel. Nulls require explicit `is_null` / `is_not_null` predicates.
 
-## 5. Planning
+## 5. Rule-based planning
 
-`plan(&ResolvedMount, query)` validates and reduces before any byte is fetched;
-every failure here is request-level (400):
+Planning has two steps: bind and validate the query against the fixed source
+view, then choose an access path from known conditions. The current `plan.rs`
+`SearchPlan` primarily supplies binding, type checks, filter compilation and
+projection resolution. Here it is conceptually called `BoundQuery`; the new
+`SearchPlan` combines that binding with an access path. These are proposed types,
+not a requirement to perform a naming-only refactor first.
+
+```text
+SearchQuery + fixed source view → bind → BoundQuery
+BoundQuery + optional index assessment → choose_access → SearchPlan
+```
+
+Binding precedes optional index reads and data scanning; source metadata needed
+to obtain the schema has already been read during resolution. An absent index,
+unsupported predicate or empty input never bypasses request validation.
+
+Binding failures are request errors (400), including:
 
 - **Schema checks:** every `filter` field and `columns` entry must name a
   field of the snapshot schema; the literal in each comparison must coerce to
@@ -266,15 +308,18 @@ every failure here is request-level (400):
   travel through the plan by stable field id (§4.3) — the schema's names are
   for the API, the ids are for the files.
 - **Id column** resolution (§9).
-- **File pruning:** the bounds evaluator (§5.1) runs the filter against each
-  file's `FileStatistics`; certainly-false files are dropped before the pump.
-- **Row-group pruning:** the same evaluator over footer min/max inside the
-  per-file task.
 - **Dimension check:** the query's length is checked against the mount's
   declared `vector_schema.dimension` at resolution time, before any table
   metadata is read (§4.1). The scan additionally checks each decoded row
   against the same declaration (an Iceberg `list<float32>` carries no length):
-  query length ≠ declared dimension → 400, row dimension ≠ declared → 400.
+  a query dimension mismatch is a 400; source-row dimension errors retain the
+  existing scan error behavior.
+
+`BoundQuery` owns the validated vector, metric, Top-K, typed predicate and
+resolved vector/filter/id/projection fields. File statistics prune the files
+selected for scanning after binding; row-group statistics prune after execution
+loads the footer. These are semantically safe skip rules, independent of
+selectivity estimates or a cost model.
 
 ### 5.1 Bounds evaluator (one evaluator, two granularities)
 
@@ -289,6 +334,74 @@ ordinary comparisons even beneath `NOT`, because SQL UNKNOWN never becomes
 TRUE. This is DuckDB's zone-map logic applied to manifest statistics, and it is
 exactly why `FileStatistics` is JSON-typed: the same evaluator runs over typed
 footer min/max via one small trait.
+
+### 5.2 Access plan
+
+```rust
+// Conceptual types: FileRef preserves the original source-view file_idx.
+struct SearchPlan {
+    bound: BoundQuery,
+    access: AccessPlan,
+    reason: PlanReason,
+}
+
+enum AccessPlan {
+    Scan { files: Vec<FileRef> },
+    Ann {
+        index: ValidatedIndex,
+        nprobe: usize,
+        candidate_limit: usize,
+        scan_files: Vec<FileRef>,
+    },
+}
+```
+
+`FileRef` refers to the original fixed source view, preserving file identities
+and ordering when a plan scans a subset. `ValidatedIndex` pins a complete meta
+whose binding and coverage have passed the checks in §14.1. It does not imply
+that every segment payload has already been read and validated. These are
+design types; exact Rust ownership and signatures land with implementation.
+
+The planner performs no catalog or object-store I/O. The composition layer
+resolves the source, binds the query, and, only for `auto`, obtains the index
+assessment needed by access selection. Invalid requests fail before optional
+index reads. Training/segment loading and selected Chunk discovery belong to
+execution; a later failure does not retroactively make the input query invalid.
+
+`Scan.files` normally covers the full fixed snapshot; only a verified generation
+with zero indexed searchable rows may reduce it directly to `scan_files`.
+`Ann.scan_files` contains the same snapshot's unindexed files, not an additional
+`Hybrid` branch or an old index combined with new files. Both paths share exact
+Top-K and final projection.
+
+### 5.3 Access-path rules
+
+Apply these rules in order after binding; a full scan means the request's fixed
+source snapshot, subject to the same safe predicate pruning as today:
+
+| Condition | Plan or result |
+| --- | --- |
+| Invalid request, mode or ANN controls | Request error; do not use fallback to hide it |
+| `mode = exact` | `Scan` over the source files; do not read index meta |
+| Index absent, unreadable, unsupported, invalid, or binding/coverage mismatch | `Scan` over the source files with a reason |
+| Validated generation has zero indexed searchable rows | `Scan` over its `scan_files`; an empty list gives no hits |
+| Index cannot evaluate the complete predicate before candidate truncation | `Scan` over the source files; first-version pure-vector indexes take this branch for every non-null filter |
+| Query cannot use the frozen preprocessing, such as a zero-norm cosine query | `Scan` over the source files |
+| All eligibility conditions pass | `Ann` with the fixed index, effective controls and declared `scan_files` |
+
+The zero-indexed-row shortcut requires verified full coverage and row eligibility
+under the same snapshot; a missing training object or segment is not proof that
+an index is empty. Source/Mount resolution failures remain request failures.
+`Ann.scan_files` supplies same-snapshot coverage; it is not a third plan or mode.
+
+These rules ask whether the index can execute the query correctly under ANN's
+contract, not whether it is cheaper than scanning. Small tables, large `nprobe`,
+many supplement files and cache state do not select a different path through an
+implicit cost heuristic. File and row-group statistics still perform safe
+predicate pruning (§5.1); pruning is independent of cost-based planning.
+
+Keep the `BoundQuery` and original source view alive for execution fallback
+(§14.6), which does not bind the query or resolve catalog records again.
 
 ## 6. Execution: the morsel pump
 
@@ -341,7 +454,7 @@ impl SearchExecutor<_> {
 
 One internal convention: **the score the heap sees is always higher-is-better**
 — cosine similarity and inner product as-is, L2 as negative squared distance.
-The response reports each metric's native value (L2 = distance, lower is
+The response reports each metric's native value (L2 = squared distance, lower is
 better); ordering semantics belong to the metric, not to the engine.
 
 - **One kernel per metric.** L2 uses the direct difference `Σ(q−v)²` (three
@@ -399,20 +512,57 @@ better); ordering semantics belong to the metric, not to the engine.
 ## 9. Late projection and the hit id
 
 - The heap stores locators, never payloads. After the merge, the projection
-  pass fetches the id and the requested `columns` for exactly k rows
+  pass fetches the id and the requested `columns` for the final at-most-k rows
   (`fetch_rows`, re-reading the row group's column chunks; page-index
   targeted reads later). Columns that were also filter columns are re-read
   rather than retained — retention would couple the pump's memory to the
   projection width for no MVP benefit.
-- **Hit id:** `SearchHit.id` needs a source. Proposal: `MountSpec` gains an
-  optional `id_column` (validated like the vector column: must name a String
-  field). Default: the first non-nullable `String` field of the schema; if
-  none exists, the id is the locator `"{file}#{row}"`. Flagged as a decision
-  in §15 — the alternative is making it required.
+- **Hit id:** `MountSpec.id_column` optionally names a String field. Otherwise
+  use the first non-nullable `String` field of the schema; if none exists, the
+  id is the locator `"{file}#{row}"`. Scan and ANN use the same selection and
+  projection behavior.
 
 ## 10. HTTP surface and error mapping
 
-The handler: resolve the mount (`MountService::view` path), execute, map.
+Keep `POST /v1/search/{*path}`. The handler resolves through
+`MountService::resolve_search`, binds the query, obtains eligible index metadata
+when requested, and executes the selected plan. The proposed request additions
+are `mode` and an optional `ann` object; existing fields retain their meanings:
+
+```json
+{
+  "vector": [0.1, 0.2],
+  "top_k": 20,
+  "filter": null,
+  "columns": ["title"],
+  "mode": "auto",
+  "ann": { "nprobe": 16, "candidate_limit": 200 }
+}
+```
+
+The vector and control values illustrate syntax, not production defaults.
+
+| Mode | Contract |
+| --- | --- |
+| `exact` (default) | Global exact Top-K through the scan path; preserves existing requests |
+| `auto` | Permit ANN when eligible, otherwise scan the pinned source snapshot |
+
+There is no separate `ann` or `hybrid` mode in the first release. `ann` controls
+are permitted only with `auto`; `exact` plus an `ann` object is a request error.
+Both controls must be positive and within configured server limits, and
+`candidate_limit >= top_k`. Omitted controls use bounded server policy defaults;
+the default candidate budget must also be at least `top_k`. If resource caps
+cannot satisfy that contract, return an explicit error rather than silently
+reducing R. Their initial numeric values are an evaluation decision (§15), not
+persistent-format constants. For an eligible nonempty generation, effective
+`nprobe = min(requested_or_default_nprobe, K)`; expose the effective value.
+Invalid explicitly supplied controls are errors even if no index is available.
+
+The first release uses a fixed probe count and may return fewer than k hits;
+it does not silently increase probes to fill the response. `nprobe = K` still
+does not guarantee exact Top-K when candidates are truncated by estimated
+scores. Every returned ANN score is recomputed from the source vector, with the
+same metric semantics as scanning (§7); exact scores do not imply exact recall.
 
 Request-level failures follow the established categories:
 
@@ -420,161 +570,319 @@ Request-level failures follow the established categories:
 | --- | --- | --- |
 | Mount path not in catalog | `NotFound` | 404 |
 | No table metadata under an Iceberg mount (`auto` with no table yet) | `NotFound` | 404 |
-| Dimension mismatch, unknown filter field / column, bad literal, bad AST | `InvalidInput` | 400 |
-| Source deleted; object store unreachable | `Unavailable` | 503 |
-| Vector column invalid at observation, corrupt or unsupported metadata | `Internal` | 500 |
+| Dimension mismatch, unknown field, bad literal/AST, invalid mode or controls | `InvalidInput` | 400 |
+| Source deleted; source object store unreachable | `Unavailable` | 503 |
+| Vector column invalid at observation, corrupt or unsupported source metadata | `Internal` | 500 |
 
-One deliberate divergence from the Mount GET status-semantics decision: Mount
-GET returns 200 + `status.phase` for observed table failures because
-inspection is its purpose; **search fails the request** instead, because an
-empty 200 is indistinguishable from "no matches" to a search client and would
-corrupt recall metrics. The error body keeps the `{"error", "message"}`
-shape. Flagged in §15 in case the monitoring argument should win here too.
+Mount GET reports observed table failures in status because inspection is its
+purpose. Search fails the request: an empty successful response cannot stand in
+for unreadable source data. The error body retains `{"error", "message"}`.
+An unusable optional index selects scan or triggers the execution fallback in
+§14.6; it does not hide invalid requests or source-data errors.
 
 ## 11. Observability
 
-One `tracing` span per query with counters: `files_total/files_scanned`,
-`row_groups_scanned`, `rows_scanned/rows_selected`, phase timings
-(plan/scan/merge/project). No per-request cache state is authoritative, per
-the architecture doc — counters only.
+Retain the scan counters and phase timings, then add enough information to
+identify which path actually ran. A benchmark must not count fallback scans as
+successful ANN executions. Proposed response/tracing fields include:
 
-The response carries the request's loss vector, the input a future
-cost-based optimizer reads back: `counters` (the pruning and scan work
-above) and `io` — the object reads the request issued against its Source.
-The meter lives at the storage adapter boundary (`ObjectStore::with_meter`):
-one meter per request covers both the resolution's table-metadata reads and
-the scan's data reads; catalog record reads are fixed per-request overhead
-and stay unmetered. `io` splits whole-object GETs (`object_gets`) and
-byte-range GETs (`range_gets`) and carries the returned `bytes_read`. No
-HEAD requests are issued: pure reads take plain GETs, and the Parquet footer
-probe is a suffix range. Request
-counts cover issued requests whether or not they succeeded — a missing
-object still costs a round trip — while bytes accumulate only for returned
-data. `took_ms` rides along.
+- Actual `execution = scan | ann`, requested mode, source snapshot and the
+  generation used. Record a failed ANN attempt's generation separately; do not
+  label a fallback scan as an ANN success. Supplement files do not create a third
+  execution value. A zero-indexed-row plan reports scan and also records the
+  generation whose validated coverage justified scanning only `scan_files`.
+- Selection/fallback reason, such as absent index, binding or snapshot mismatch,
+  unsupported filter, unencodable query, or invalid required artifact.
+- Effective `nprobe` and per-segment `candidate_limit`; probed clusters, opened
+  segments, read Chunks, scored rows, retained candidates and supplemented files.
+- Reranked rows, source files and row groups, and timings for binding, index
+  preparation, probing, candidate generation, reranking, supplement scanning,
+  merge and projection.
+- Source and index I/O separately, plus metadata/Chunk cache hits and misses.
+  Cached bytes are not reported as object-store bytes read.
+
+Meters live at storage adapter boundaries (`ObjectStore::with_meter`) and cover
+issued whole-object GETs, range GETs and bytes actually returned. Existing source
+`io` accounting remains separate from the added index reads; catalog reads remain
+fixed resolution overhead. No HEAD is needed on pure read paths: Parquet uses a
+suffix footer probe, and immutable index descriptors supply object lengths.
+Failed requests count as requests; only returned bytes count toward byte totals.
+
+A fallback retains the original start time and all attempted ANN, supplement and
+subsequent scan work. Cancellation/deadline and resource limits are not reset.
+These counters support evaluation and future optimization; no CBO consumes them
+to select first-version plans. Cache state is never authoritative.
 
 ## 12. Testing
 
-- **Kernel oracle:** each kernel vs. a naive scalar reference (exact-order
-  summation) with tolerance-based comparison.
-- **Pipeline oracle:** a brute-force reference executor in tests (single
-  thread, no pruning, no late materialization) compared against the real
-  engine on randomized fixtures — the property "filtered Top-K equals
-  brute-force Top-K" is the correctness contract.
-- **Fixtures:** Parquet files written with the `parquet` crate writer in
-  dev-deps (dictionary/RLE variants, nulls, page index on/off), seeded
-  through the existing `ram`/fs store fixtures.
-- **Live suite:** the RustFS/S3 conditional-write suite gets a range-read
-  sibling (byte-range correctness, page-index presence), since
-  `read_range` becomes load-bearing.
+Keep the existing scan kernel and pipeline oracles, Parquet fixtures, and live
+object-store range-read checks. Add ANN acceptance at distinct levels:
+
+- **Planner matrix:** default/explicit exact bypass index reads; valid auto
+  selects ANN; unavailable or incompatible meta, unsupported predicates and
+  unencodable queries select scan with the right reason. Invalid requests remain
+  errors. Verify positive controls, caps, `R >= k`, `nprobe` clamping and the
+  validated zero-indexed-row shortcut.
+- **Identity and visibility:** configuration changes, delete/recreate, table or
+  schema mismatch, snapshot advance and deletes cannot admit an old index.
+  `indexed_files`/`scan_files` cover the snapshot exactly. Physical locators
+  survive multiple segments, local file-ID differences and row-group boundaries.
+- **Execution correctness:** restored preprocessing/quantizer contexts match the
+  build, every selected cluster's Chunks are searched, candidates obey budgets,
+  and final scores/ties/projection match exact execution over those candidates
+  plus supplement files. Null/deleted rows and same-snapshot whole-file fallback
+  preserve the scan contract. An exhaustive candidate fixture can match global
+  exact Top-K; ordinary ANN is not required to do so.
+- **Fallback:** missing/truncated/corrupt required artifacts, version/CRC failures
+  and late errors discard all ANN and supplement results before scanning the
+  original snapshot. Do not resolve new metadata or mix generations. Source
+  errors, cancellation and deadlines fail rather than restarting work. Include
+  attempted work in accounting and prove no duplicate results.
+- **Quality and performance:** measure recall against the scan oracle separately
+  from the correctness checks. Sweep `nprobe` and per-segment R, reporting latency,
+  GETs, bytes, candidate/rerank counts, touched row groups and peak memory under
+  cold and warm cache conditions. Cover skewed clusters, empty probes and
+  candidates spread over many source row groups. Compare global and per-segment
+  budgets only as a separate experiment at comparable rerank cost.
 
 ## 13. Implementation order
 
-1. `tarn-storage`: `read_range` (+ tests).
-2. `tarn-core`: move `FileStatistics`/`DataFileInfo`; `MountSpec.id_column`.
-3. `tarn-format-parquet`: footer/`FileLayout`, chunk reads, `list<f32>` +
-   scalar decode into `RowBatch` (start: batch types land in `tarn-query`).
-4. `tarn-query`: filter/plan/prune + single-file, single-thread scan → Top-K
-   correctness against the oracle.
-5. `tarn-query`: pump (multi-file, bounded), merge, projection, facade.
-6. Root: `SearchService`, route, DTOs, error mapping, tests.
-7. Perf follow-ups, each measured: page-index sub-ranges and empty-page skip,
-   row-group sharding, shared threshold, kernel tuning.
+The existing scan milestone delivered storage range reads, core file vocabulary,
+Parquet scanning, query binding/filtering/pruning, exact distance kernels, bounded
+execution, Top-K/projection and the HTTP service. ANN builds on those pieces:
 
-## 14. Index plane integration
+1. Freeze the shared published `IndexMeta` and validation contract with the
+   publisher. Retain complete source identity in resolution; share preprocessing,
+   rotation and centroid scoring in `tarn-index`.
+2. Split binding from rule-based access selection and add `Scan`/`Ann` plans,
+   reasons and mode/control validation, using test readers for the index seam.
+3. Implement bounded TIDX range reads using the existing pure codecs and
+   validation. Load shared training, select global clusters and read their
+   Chunks; establish immutable metadata/Chunk cache boundaries.
+4. Add candidate scoring and per-segment heaps, typed Parquet vector fetching,
+   exact reranking, supplement scan and shared final merge/projection.
+5. Wire HTTP/service composition, request-level fallback, resource accounting
+   and observability. Exercise published artifacts end to end.
+6. Run correctness, recall and I/O evaluations before choosing default budgets.
+   Page-index reads, more aggressive range coalescing, cache tuning and alternative
+   candidate budgets follow measured bottlenecks.
 
-The index plane plugs into candidate generation and reuses filter semantics,
-exact distance kernels, Top-K and late projection. `FileScanner` continues to
-serve Parquet scans and source-row fetching. The mount references a stable index
-meta key. If establishing that reference requires a Mount update, it must finish
-before the build captures BuildPlan.mount_revision; build and publication do not
-later mutate the Mount to attach the index or switch generations. The reference's
-API representation is not yet fixed. Each generation shares frozen index training
-parameters and global cluster identities. Lightweight page sampling precedes one
-full Map scan on the normal, failure-free path; retry reads are counted separately.
-Map tasks encode rows into durable S3 spill objects. A frozen acceptance manifest
-selects one successful attempt per input range and accepts only complete files;
-a late file fallback withdraws all of that file's contributions. Reducers consume
-only the accepted spill objects, without reading source files again.
+These are proposed implementation steps; writing this document does not imply
+that the ANN interfaces, publication or execution already exist.
 
-Before Map begins, the build freezes K global clusters and S logical segment
-partitions, with `1 <= S <= K`. Cluster c belongs to partition `floor(c*S/K)`;
-each nonempty partition produces one immutable segment. This assignment is fixed
-even when a cluster or partition exceeds the soft byte target, and does not
-promise balanced sizes. Bounded sort runs, merging and Chunks keep working memory
-bounded while preserving each cluster's contiguous Chunks in its owning segment.
-A segment is a storage object, not a source-file boundary or an independently
-trained index.
+## 14. ANN execution
 
-Each query pins the freshly resolved Source/Mount revisions, a source snapshot,
-and one complete index meta JSON. Before trusting any indexed or scan-only
-coverage, compare the meta binding's `source_name`, `source_revision`, `mount_path`,
-and `mount_revision` with the request view (§4.1). A mismatch disables ANN and
-scans the request's independently pinned snapshot. Missing Source/Mount records
-or failed catalog reads retain the existing resolution errors. Any actual
-configuration revision change, including credentials and cache policies, makes
-an old index ineligible for that new configuration; no-op PUTs preserve revisions,
-while deletion/recreation generates new ones. An in-flight query already pinned
-to the old configuration may finish. Unchanged revisions still require snapshot,
-schema, file identities, and the other index bindings to match.
+ANN joins at candidate generation and reuses binding, exact distance kernels,
+Top-K and late projection:
 
-After binding validation, select global clusters using the shared parameters.
-For a nonempty indexed generation, index meta inlines `cluster_routing` with
-`version: 1`, `strategy: "RANGE_UNIFORM"`, `num_clusters: K`, `num_segments: S`
-and `empty_segment_ordinals`. Compute `segment_ordinal = floor(c*S/K)`;
-`segments[]` maps each nonempty ordinal to its segment UUID and object key.
-An explicitly empty partition has no segment object. In a nonempty segment,
-ClusterDirectory contains every cluster in its assigned range, including empty
-clusters with zero rows and zero Chunks. The local cluster ID is
-`c - ceil(segment_ordinal*K/S)`; its directory entry supplies the Chunk range.
-There is no separate global route artifact. `nprobe` counts global clusters,
-regardless of the segment count or Chunk count.
+```text
+Fixed source view → bind query → rule planner
+  Scan ─────────────────────→ exact scan ────────────────────────┐
+  Ann → training/global probes → TIDX Chunks → candidates → rerank ├→ Top-K → projection
+      └─────────────────────→ scan_files exact scan ─────────────┘
+```
 
-Once the owning segment's scalar metadata is loaded, ClusterEquality can prune
-the entire cluster because that segment holds all its rows. Its codec remains
-independent of LocalScalarIndex, which uses a dense bitset per term over the
-Chunk's row domain; sizing accounts for every stored term and NULL/NaN mask.
-Whole-file coverage belongs to the generation:
-`indexed_files` and `scan_files` partition the snapshot's files, while one indexed
-file's rows may appear in several segments. ANN candidates are refined against
-the source vectors before being merged with exact results from `scan_files`.
-Refinement does not recover candidates omitted by ANN, so exact global Top-K
-continues to use the scan path.
+The final merge compares exact scores; ANN scores become exact only after
+reranking. The two access branches are alternatives, while supplement scanning
+belongs to the selected ANN branch.
 
-In the first version, an unusable required index artifact or missing index support
-for the complete scalar predicate abandons the request's ANN path: discard all ANN
-candidates and scan the pinned source snapshot. Scanning only a damaged segment's
-referenced files would overlap rows in healthy segments. Source read failures
-retain their existing error behavior; they must not become successful partial
-results. Invalid queries are still rejected by the existing query compiler.
+### 14.1 Discover and validate a published generation
 
-After all immutable artifacts are written and validated, CAS replaces
-index-meta.json to publish the complete generation; rebuilds do not update the
-mount to switch generations. Builds capture the same configuration binding and
-check the current revisions at phase boundaries, resume, and before publication;
-an observed change ends the build as `invalidated`. A resume with matching revisions
-retains its original pinned source snapshot instead of following the latest one.
-Source/Mount checks and index-meta CAS are separate operations: a change between
-them may still let old meta be written late. CAS makes the complete artifact set
-visible, while the query's binding check prevents using it under new configuration.
-This does not require Source/Mount history or guarantee immediate worker shutdown.
-Old objects remain until in-flight readers and cached older meta records no longer
-need them. Brute force remains the fallback
-and correctness oracle. See the [TIDX design](tidx.md) for publication, file layout,
-and reading contracts, and the [Index build design](index-build.md) for sampled
-training, static routing, durable spill, resource limits, and recovery. Training,
-the builder and TIDX persistence remain planned; `tarn-index` currently provides
-RaBitQ quantization primitives only.
+The first version follows the current build's stable logical index identity:
+`index_id = MountPath::key_component()`, with meta at
+`_tarn/v1/indexes/<index_id>/index-meta.json` in Tarn-owned storage. This avoids a
+Mount update when building or switching generations. The shared key function and
+published-meta types must be accessible without a dependency on the build driver.
+Multiple indexes per mount would need a separate discovery/API design.
 
-## 15. Open questions
+Queries consume only a complete published meta. `completed-outputs.json`, accepted
+manifests, spills and orphan uploaded segments are build records, not a query
+publication. CAS exposes a complete generation after the build's coverage audit;
+publication and garbage-collection details belong to the
+[TIDX design](tidx.md) and [index build design](index-build.md).
 
-1. **Observed-failure status for search** — fail the request (recommended
-   here) vs. 200 + `status.phase` for consistency with Mount GET.
-2. **`id_column`** — optional with default-first-string (proposed) vs.
-   required on the Mount.
-3. **Freshness/TTL** — snapshot cache semantics (`metadata_ttl_seconds`, `-1`
-   pinning) shared by Mount GET and search; interacts with how stale a
-   "current" snapshot may be served.
-4. **Config surface** — concurrency knobs (max tasks, in-flight bytes,
-   deadline) as a `[search]` TOML section vs. internal constants for the MVP.
-5. **Scale ceiling** — at what corpus size brute-force over object storage
-   stops being acceptable, which sets the index plane's priority.
+For `auto`, read one complete meta after fixing the source view and binding the
+request. Before trusting any coverage, validate:
+
+- `source_name/source_revision` and `mount_path/mount_revision` against the
+  freshly resolved records, including changes to credentials or cache policy.
+- Source/table identity, source snapshot, schema field identities and types,
+  vector configuration, and the position-delete visibility contract.
+- Disjoint `indexed_files` and `scan_files` whose union is exactly the pinned
+  source file set, with matching physical file identities and declared counts.
+- Supported meta/training/routing vocabulary, valid descriptors, and exactly one
+  nonempty segment or explicit empty declaration for every ordinal.
+
+First-version reuse requires the same snapshot. A table advance cannot be handled
+by merely scanning newly added files: removals and changed delete visibility need
+an independent cross-snapshot design. Configuration revisions alone do not prove
+snapshot or file identity. Any mismatch selects full scan of the request's own
+fixed snapshot, never the build's older snapshot.
+
+A valid generation with no indexed searchable rows declares no segments,
+training or routing. Only after validating its coverage can planning scan just
+`scan_files`, possibly none. Empty or missing artifacts without that declaration
+are not an empty result. A nonempty generation requires its training descriptor
+and complete ordinal mapping.
+
+Single-object CAS cannot make Source/Mount checks and publication atomic. A late
+old publication may therefore become visible, but its binding cannot pass a query
+resolved under new revisions. A query already pinned to old records may finish.
+Nothing in execution rereads current meta to replace part of the pinned generation.
+
+### 14.2 Prepare the query and select global clusters
+
+Load and validate the frozen shared training artifact. The preprocessing must be
+the build's preprocessing: cosine normalizes in `f64`, applies the frozen rotation
+with that precision and stores the rotated query as `f32`; plain L2/IP do not
+normalize. Move these common kernels into `tarn-index` instead of copying Map
+logic into query code or importing `tarn-index-build`. A zero-norm cosine query
+uses the declared raw-scan fallback policy.
+
+Choose the effective `nprobe` global cluster IDs from the complete centroid table.
+L2 maximizes `2*dot(q,c) - dot(c,c)`; IP/cosine follow the frozen dot-product
+selection convention. Ties go to the lowest global cluster ID. Selecting by dot
+product alone is not the L2 rule.
+
+Route cluster c to `ordinal = floor(c*S/K)` and group probes by ordinal. A
+nonempty partition has one immutable segment; local cluster ID is
+`c - ceil(ordinal*K/S)`. Skip only explicitly empty ordinals or clusters proven
+empty by a validated directory. Missing mappings are failures. Every unpruned
+Chunk of every selected nonempty cluster must be searched. Fixed probes do not
+promise k hits and are not silently expanded.
+
+### 14.3 Read TIDX ranges and cache immutable data
+
+The current `TidxReader` validates an in-memory whole object. The query adapter
+must instead read the tail/footer, required metadata sections and directories,
+then selected Chunk payload ranges. Existing tail/footer parsers and section/
+Chunk codecs provide the validation logic; do not duplicate binary parsing in
+`tarn-query` or download each entire segment for an online query.
+
+Validate lengths, generation/segment/training identities, vector configuration,
+local training values, file-manifest references and directory topology before
+using the corresponding ranges. Validate metadata and each fetched payload using
+its prescribed checksum and structural rules. A whole-section checksum cannot
+validate an arbitrary metadata slice: read complete bounded sections until the
+format provides independently verifiable pages. Optional optimization metadata
+may be skipped; required components must succeed.
+
+Cache shared training and segment metadata separately from Chunk payloads, with
+separate byte budgets. Follow the TIDX cache identity: stable storage namespace,
+generation, segment, Chunk and representation version; training entries also bind
+their immutable training identity. Cached objects remain tied to the pinned
+index. Neither cache absence nor a cache hit changes visibility or coverage.
+Concurrent same-key fetches may be deduplicated. Adjacent range coalescing is
+bounded independently, and each extracted Chunk must still pass validation.
+
+Bound metadata allocations, in-flight reads, decoded payloads, candidate heaps
+and Parquet decode buffers before admitting work. Task counts alone do not bound
+bytes. Cache misses can bypass cache admission within the execution budget;
+reaching a work limit cannot silently stop probing and return partial results.
+
+### 14.4 Generate bounded candidates
+
+For each participating segment, prepare the query's RaBitQ context per selected
+cluster, score its validated Chunks, and retain at most
+`R = candidate_limit >= top_k` across all of that segment's selected clusters.
+Use the persisted code and correction terms; a borrowed or batched scoring seam
+should avoid allocating and copying an encoded vector for every row.
+
+Keep the existing per-segment budget contract: **do not truncate globally by
+estimated score before reranking**. Across P participating segments, at most
+`P * R` candidates survive. The product must be overflow-checked and covered by
+the configured candidate/work budget; execution may process bounded batches but
+must not silently drop a segment's retained candidates to fit memory. A global R
+would be a different recall policy, to compare in a separate evaluation.
+
+Resolve candidate identity through the segment's FileManifest into the original
+source view's file identity and physical row offset. Candidate ties and exact
+Top-K ties share the fixed source-file order plus physical row offset; neither
+segment-local IDs, Chunk boundaries nor task completion order may decide them.
+
+Current TIDX outputs have no complete scalar index, so a query with a filter
+selects scan before ANN starts. A future scalar-capable path must apply the whole
+typed predicate, with existing SQL three-valued semantics, before candidate
+truncation. Fetching only the retained candidates to filter them later is not an
+implementation of that contract. Optional cluster summaries cannot replace exact
+row filtering.
+
+### 14.5 Fetch source vectors, rerank and merge
+
+The same source file may contribute rows to multiple segments. Resolve all local
+file IDs first, group candidates by source file, then use the Parquet footer to
+map physical row offsets to row groups. Reuse scanners and metadata across
+reranking and final projection. Never use segment-local `file_id` alone as the
+cross-segment grouping key.
+
+Add a typed vector-fetch seam, conceptually:
+
+```rust
+fn fetch_vectors(&mut self, row_group: usize, rows: &[usize])
+    -> impl Future<Output = Result<VectorRows, ScanError>> + Send;
+```
+
+The input contains sorted, unique file-absolute physical row positions.
+`VectorRows` carries those positions and typed vector values/validity with a
+one-to-one row-to-value correspondence. The current
+`fetch_rows` returns scalar JSON projections and is not this interface. The first
+implementation can decode a row group's vector column chunk once and gather its
+requested rows. Page-index reads can later reduce physical I/O; R requested rows
+do not imply only `R * D * 4` bytes read. Validate locators against the source
+layout and preserve the existing vector validity and visibility rules.
+
+Rerank retained candidates with the original query and source vectors through
+exact scan kernels, preserving native scores and deterministic ties. Scan
+`Ann.scan_files` with the same bound predicate and pinned position deletes;
+merge its exact Top-K with the reranked candidates. The generation's disjoint
+whole-file coverage prevents overlap. Supplement files are part of this ANN plan,
+not a separate `Hybrid` plan or cross-snapshot update mechanism.
+
+Only after the final exact-score merge, fetch ID and projection fields for the
+surviving at-most-k rows. There is no need to materialize payloads for all R
+candidates. Reranking cannot recover rows in unvisited clusters or candidates
+already discarded by the approximate heaps. The current estimator supplies no
+safe error bound that would justify skipping required reranking.
+
+### 14.6 Runtime fallback and failure boundaries
+
+Planning handles conditions known before execution; execution handles later
+index failures. If a required index artifact is missing, corrupt, unsupported or
+fails an object-store read, stop ANN and supplement tasks,
+discard all their candidates/results, release their scratch resources, and run
+one full scan over the original fixed source view with the same `BoundQuery`.
+The scan still performs valid predicate pruning. Do not resolve catalog records,
+load a newer snapshot, reread current meta, or retry ANN with a different
+published generation inside this request.
+
+Scanning only the damaged segment's referenced files is unsafe: healthy segments
+may contain other rows from those same files. The first version therefore uses
+whole-request fallback. Even already completed supplement results are discarded
+to avoid double counting during the full scan.
+
+Invalid requests and source-data failures retain their existing errors. A bad
+index locator is an index failure; an unreadable source Parquet object is a source
+failure. Cancellation, an expired deadline or an exhausted request resource cap
+ends the request rather than starting fallback. The fallback inherits the
+original deadline and remaining resource/work budget, and every attempted I/O
+and phase remains in accounting.
+If full scan cannot complete within that budget, fail explicitly; never return a
+successful partial result or loop between ANN and scan.
+
+## 15. Remaining implementation choices
+
+1. **Defaults and configuration:** choose `nprobe`, per-segment R, resource caps,
+   cache budgets and their server configuration surface from evaluation. Defaults
+   must satisfy `R >= k` or reject an unserviceable request explicitly.
+2. **Read performance:** typed vector gather, page-index reads, bounded adjacent
+   range coalescing, metadata/Chunk caching and shared fetch behavior.
+3. **Freshness/TTL:** source snapshot-cache semantics shared with Mount GET;
+   catalog revision checks must remain fresh. Cross-snapshot index reuse needs
+   an explicit later visibility and coverage design.
+4. **Alternative candidate budgets:** compare a global R against per-segment R
+   at comparable rerank cost before changing the first-version policy.
+5. **Filtered ANN:** add exact predicate capabilities and optional cluster
+   pruning without changing the predicate-before-truncation requirement.
+
+The first planner intentionally has no CBO. Statistics and execution telemetry
+remain useful for pruning and evaluation without committing to a future optimizer.

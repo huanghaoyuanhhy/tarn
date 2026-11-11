@@ -2,9 +2,11 @@
 
 [English](search.md)
 
-状态：草稿。本文设计 search 数据平面 —— `tarn-query` 与 `tarn-format-parquet`
-两个 crate —— 以 DuckDB 的执行模型为参照。API 契约见 [MVP 设计](ch.md)
-§3.3/§4；本文所填充的 crate 草图见[架构文档](arch.zh-CN.md) §4。
+状态：扫描路径已实现；本文新增的规则 planner、ANN 查询与 API 扩展待实现。
+截至 2026-11，索引构建已贯通训练、Map、Reduce、整代校验与 index meta 的 CAS
+发布，在线查询接入仍待完成。下文新增类型与接口是设计契约，不表示当前代码
+已经提供。基础 API 见 [MVP 设计](ch.md) §3.3/§4；crate 边界见
+[架构文档](arch.zh-CN.md) §4。
 
 ## 1. 范围与问题形态
 
@@ -17,13 +19,17 @@
 - `IcebergReader::current_snapshot` → `TableSnapshot { schema, data_files }`
   附带文件级 `FileStatistics`（min/max 边界、null 计数）—— 剪枝的原料。
 
-引擎是**暴力向量扫描**：能用统计剪枝的先剪枝，只取查询需要的列，向量化地算距离，
-维护有界 Top-K，最后只为存活的 k 行取投影列。这是有意把 DuckDB 交给普通 scan
-的角色复刻过来：执行模型（而非 ANN 索引）是正确性与性能的基线。规划中的索引平面
-（不可变产物与稳定的 index-meta.json）以后作为同一接缝之后的另一种扫描源接入
-（§14）。
+查询有两种访问计划：`Scan` 与 `Ann`。现有**暴力向量扫描**负责精确查询和
+正确性基线：统计剪枝、按需取列、向量化距离、有界 Top-K、最终 k 行延迟投影。
+ANN 通过候选生成接入：全局选簇、读取 TIDX、RaBitQ 候选、Parquet 原向量精排，
+再与同快照 `scan_files` 的扫描结果合并（§14）。补扫是 `Ann` 内部的覆盖处理，
+不引入独立的 `Hybrid` 计划或查询模式。
 
-成本模型让管线的优先级落到实处。一百万条 768 维 f32 向量约 2.9 GB 原始向量数据；
+首版支持无标量过滤的 ANN；索引缺少完整谓词执行能力时使用扫描。规则 planner
+只根据请求、固定源快照和索引能力生成计划（§5），不估算访问路径成本，也没有
+CBO、通用算子树或计划搜索。现有文件/row-group 统计剪枝继续保留。
+
+数据量说明了管线的优化优先级。一百万条 768 维 f32 向量约 2.9 GB 原始向量数据；
 Parquet 对浮点负载压缩率很差（约 1.2–1.5×），所以对象存储上一次全量无过滤扫描是
 数秒到数十秒的 I/O，kernel 再快也改变不了。本设计的所有内容服务于三个目标，按序：
 取更少的字节（剪枝、列投影、延迟物化），让在途字节重叠起来（有界并行泵），让 CPU
@@ -49,18 +55,16 @@ Parquet 对浮点负载压缩率很差（约 1.2–1.5×），所以对象存储
 ## 3. Crate 划分与依赖规则
 
 ```text
-tarn-core        + FileStatistics、DataFileInfo（自 tarn-format-iceberg 迁入）、
-                   MountSpec.id_column（§9）—— 纯词汇，不加依赖
-tarn-query (新)  | plan / prune / filter / batch / source / scan /
-                 | distance / topk / project / search
-                 └─ 依赖：tarn-core
-tarn-format-parquet (新)
-                 | 基于 object store 的 footer + column chunk 读取器，
-                 | 实现 tarn-query 的扫描接缝
+tarn-core        查询、schema、源文件、Mount 等领域词汇
+tarn-index       共享 IndexMeta/绑定、训练预处理/选簇、RaBitQ、TIDX codec/校验
+tarn-query       绑定、规则规划、Scan/Ann 执行、精排、Top-K、投影与回退
+                 └─ 依赖：tarn-core、tarn-index；不依赖 tarn-index-build
+tarn-format-parquet
+                 扫描、类型化候选向量读取、标量投影
                  └─ 依赖：tarn-query、tarn-storage、tarn-core
-tarn-storage     + ObjectStore::read_range（HTTP 字节区间读）
-tarn-format-iceberg  行为不变；把迁走的类型改为引用 tarn-core
-root crate       + SearchService（与 MountService 并列的组合层）、POST /v1/search
+tarn-storage     ObjectStore 范围读、缓存与 I/O 计量接缝
+tarn-format-iceberg  源表快照、schema、文件和删除可见性
+root crate       SearchService、源/索引存储适配、已发布 meta 读取及 HTTP
 ```
 
 依赖方向遵循架构文档的规则：格式适配器"暴露面向查询的规划/扫描接口"——执行契约
@@ -69,12 +73,16 @@ root crate       + SearchService（与 MountService 并列的组合层）、POST
 `Arc<dyn Trait>`"。组合关系（哪种 mount 用哪个扫描器）留在 root crate，直到
 `tarn-namespace` 落地。
 
+新增索引读取接缝也由 `tarn-query` 定义，root 提供持有索引存储句柄的静态适配器，
+用 `tarn-index` 的纯解析器实现范围读取。查询和构建共同消费 `tarn-index` 中的
+发布词汇与算法，不从 `tarn-index-build` 导入计划、任务或恢复记录。当前构建中的
+normalization、rotation 和选簇数值规则应下移为共享实现，避免查询复制另一套算法。
+
 两点值得明说的推论：
 
-- `FileStatistics` 与 `DataFileEntry` 是被另一个 crate 的规划层消费的格式中立数据，
-  所以迁入 `tarn-core`（`DataFileEntry` 更名 `DataFileInfo`）。`TableSnapshot` 留在
-  `tarn-format-iceberg` —— 它承载 Iceberg 快照语义 —— 查询层只接收
-  `schema + Vec<DataFileInfo>`。
+- `FileStatistics` 与 `DataFileInfo` 是 `tarn-core` 中供规划消费的格式中立词汇。
+  `TableSnapshot` 留在 `tarn-format-iceberg` 承载 Iceberg 语义；查询接收已解析的
+  schema、文件、position deletes 和绑定身份，不自己解释表元数据。
 - 执行器永远接触不到凭证：view 携带 `DataPlane` 为已解析 Source 构建的
   `ObjectStore`（§4.1）。
 
@@ -87,18 +95,25 @@ search 落在两层职责清晰的 reader 之上。这就是本设计的"reader 
 ### 4.1 请求作用域 view（`ResolvedMount`）
 
 一个请求在入口处对 mount 恰好解析一次：catalog mount 记录 → Source 记录 → 格式
-reader → 快照。产物是一个自包含的 view，拥有执行所需的一切、也只有这些。索引接入
-需要给 view 增加下列两个 revision 字段；它们是设计中的新增字段，尚非当前实现已有字段：
+reader → 快照。产物是一个自包含的 view。索引接入需要保留当前查询 view 尚未保留的
+Mount 路径、两个 revision、源/表身份及 metadata location；下列类型为概念形态，
+`SourceIdentity`/`TableIdentity` 的表达与发布 binding 共用，不用单独一个 snapshot ID
+代替表身份：
 
 ```rust
 /// 每请求解析一次；此后不可变；随请求生灭。
 pub struct ResolvedMount {
     pub spec: MountSpec,           // 解析时克隆：向量列、metric、id 列
+    pub mount_path: MountPath,
     pub mount_revision: String,   // 待新增：解析得到的 Mount 记录 revision
     pub source_revision: String,  // 待新增：解析得到的 Source 记录 revision
+    pub source_identity: SourceIdentity,
+    pub table_identity: TableIdentity,
+    pub metadata_location: String,
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,  // 该快照的存活数据文件 + 统计
+    pub position_deletes: Vec<DeleteFileInfo>,
     pub store: ObjectStore,        // 已解析 Source 的数据平面 operator
 }
 ```
@@ -107,6 +122,10 @@ pub struct ResolvedMount {
 变化。请求的 mount 路径、`spec.source` 与这两个 revision 共同标识索引绑定必须
 匹配的配置（§14）。这是请求内的记录副本，无需 Source/Mount MVCC 或历史记录。
 Revision 描述配置，不能代替快照、schema 或物理文件身份验证。
+
+`auto` 请求在绑定成功后，由组合层读取并固定一份 published index meta（§14.1）；
+`exact` 不读取索引。索引位于 Tarn 自有存储，源 Parquet 位于 Source 的存储，两者
+分别提供固定的读取句柄。纯 planner 只消费这些读取结果，不自己访问存储或 catalog。
 
 它的生命周期属于请求，并由此推出两条性质。
 
@@ -122,7 +141,8 @@ Iceberg 的 min-snapshot-age 是湖侧的守护。
 **执行过程绝不二次解析。** 从 view 开始，任何代码路径都不再触碰 catalog、Source
 记录或 `DataPlane`：reader 经 `view.store` 打开文件，规划消费 `view.files` 与
 `view.schema`，Top-K/投影阶段看不到别的。这让执行器在没有 catalog 的情况下可测，
-也是索引平面将来整体替换的接缝（§14）。
+也是索引执行复用的接缝（§14）。索引 reader 只使用已经固定的 generation 及其
+不可变对象引用；发生回退也不重新解析源快照或读取 current meta。
 
 所有解析失败 —— 请求级（mount 不存在、catalog 存储故障）与观测态（Source 缺失、
 表缺失、向量列非法、元数据损坏、存储不可达）—— 都在构造时浮出。此后执行只会因
@@ -140,7 +160,7 @@ view 构造（§4.1）恰好就是这一次调用加上背后的 Source/store �
 Mount 以后通过列 key + 读 footer 产出同样的 `Vec<DataFileInfo>` —— 扫描层永远
 不知道 view 的文件列表是谁产的。
 
-### 4.3 数据 reader（新：`tarn-format-parquet`）
+### 4.3 数据 reader（`tarn-format-parquet`）
 
 只有一个具体 reader，因为被扫描的文件一律是 Parquet，与表格式无关（Iceberg 的数据
 文件就是 Parquet；`milvus_backup` 也写 Parquet）。reader 经 view 的 `ObjectStore`
@@ -185,7 +205,8 @@ manifest 与 footer 统计全程按字段 ID 键控。schema 未内嵌 ID 的文
   边界，definition level 标记 null 向量（该行不参与打分）与 null 元素。旧式两层
   LIST 以 `Unsupported` 拒绝。
 - **Page index（offset index）存在时提供子 chunk 粒度：**只取覆盖目标行区间的页
-  （§6），过滤后跳过全空的向量页。缺 index 时退化为 chunk 粒度；正确性从不依赖它。
+  （§6），过滤后跳过全空的向量页。这是后续优化，当前实现读取整个 column chunk。
+  缺 index 时使用 chunk 粒度；正确性从不依赖它。ANN 精排的候选向量接口见 §14.5。
 
 ### 4.4 `RowBatch` —— Vector 的对应物
 
@@ -206,10 +227,19 @@ pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 最终掩码只保留 TRUE 行，再压缩成 `Selection`，驱动 kernel 收集选中行的向量切片。
 缺失值必须显式使用 `is_null` / `is_not_null` 谓词。
 
-## 5. 规划
+## 5. 规则规划
 
-`plan(&ResolvedMount, query)` 在取任何字节之前完成校验与化简；此处的失败一律是请求级
-（400）：
+规划分为查询绑定与访问路径选择。当前 `plan.rs` 的 `SearchPlan` 主要承担前者；
+下文把它概念上称为 `BoundQuery`，由新的 `SearchPlan` 组合绑定结果和访问路径。
+这里的类型是待实现接口，不要求为了命名先做独立重构。
+
+```text
+SearchQuery + 固定源快照 → bind → BoundQuery
+BoundQuery + 索引可用性检查结果 → choose_access → SearchPlan
+```
+
+绑定先于索引读取和数据扫描；读取 schema 所需的源元数据已经在解析阶段完成。
+不能因为无索引、过滤不支持或零行输入而跳过请求校验。绑定失败是请求错误（400）：
 
 - **schema 检查：**`filter` 的每个字段与 `columns` 的每项都必须命名快照 schema 中的
   字段；每个比较的 literal 必须能强转到该字段的 `DataType`（JSON 数值按类型 →
@@ -217,12 +247,14 @@ pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
   向量列在 mount 观测时已验证为 `list<float32>`。解析出的字段在计划里按稳定字段 ID
   传递（§4.3）—— 名字面向 API，ID 面向文件。
 - **id 列**解析（§9）。
-- **文件剪枝：**边界求值器（§5.1）拿 filter 对每个文件的 `FileStatistics` 求值；
-  certainly-false 的文件在泵启动前丢弃。
-- **row-group 剪枝：**同一求值器在文件任务内对 footer min/max 求值。
 - **维度检查**：查询长度在解析期即与 mount 声明的 `vector_schema.dimension`
   比对，先于任何表元数据读取（§4.1）；扫描期再对每个解码行检查同一声明（Iceberg
-  的 `list<float32>` 不携带长度）：查询长度 ≠ 声明维度 → 400，行维度 ≠ 声明 → 400。
+  的 `list<float32>` 不携带长度）。查询长度不符返回 400；源行维度错误沿用现有
+  扫描错误语义，本设计不另改源数据错误分类。
+
+`BoundQuery` 持有查询向量、metric、Top-K、完整类型化谓词、字段 ID、id 和投影。
+文件剪枝在绑定后对被计划扫描的文件执行；row-group 剪枝在执行时取得 footer 后执行。
+两者是语义允许的跳过规则，不需要选择性估算或成本模型。
 
 ### 5.1 边界求值器（一个求值器，两种粒度）
 
@@ -234,6 +266,54 @@ UNKNOWN。缺失或词汇表外的统计保留全部可能性。只有不可能�
 下也一样，因为 SQL UNKNOWN 不会变成 TRUE。
 这就是 DuckDB 的 zone-map 逻辑用到 manifest 统计上，也正是 `FileStatistics` 用 JSON
 类型的原因：同一个求值器经一个小 trait 即可跑在类型化的 footer min/max 上。
+
+### 5.2 访问计划
+
+```rust
+// 概念类型：FileRef 引用固定源快照中的文件，保留原始 file_idx。
+struct SearchPlan {
+    bound: BoundQuery,
+    access: AccessPlan,
+    reason: PlanReason,
+}
+
+enum AccessPlan {
+    Scan { files: Vec<FileRef> },
+    Ann {
+        index: ValidatedIndex,
+        nprobe: usize,
+        candidate_limit: usize,
+        scan_files: Vec<FileRef>,
+    },
+}
+```
+
+`ValidatedIndex` 表示固定 published meta 的结构、配置绑定和整代覆盖已通过检查，
+不是所有 training/segment/Chunk 字节都已读取。不可变产物仍须在消费时校验。
+Planner 输入是组合层给出的 absent/unusable/validated 索引状态，无存储 I/O。
+全局选簇、目录展开及 Chunk 调度在执行阶段完成，不要求计划预先列出全部字节范围。
+
+`Scan.files` 通常为整个固定快照的文件；只有经过验证的零索引行代，才可直接只扫描
+其 `scan_files`。ANN 中的 `scan_files` 表示同快照未索引文件的精确补扫，不是额外的
+`Hybrid` 分支，也不是“旧快照索引加新文件”。扫描、精排后的 Top-K 和投影共用实现。
+
+### 5.3 决策顺序与首版边界
+
+| 顺序 | 条件 | 结果 |
+| --- | --- | --- |
+| 1 | 请求绑定或参数校验失败 | 请求错误，不尝试索引或扫描 |
+| 2 | `mode = exact` | `Scan`；不读取索引 meta |
+| 3 | meta 缺失、不可读、不合法、版本不支持，或绑定/快照/schema/覆盖不匹配 | `Scan` 全固定快照，记录原因 |
+| 4 | 有效发布代的 indexed row 总数为零 | `Scan(scan_files)`；不加载 training/segments，仍执行请求谓词 |
+| 5 | 非空索引缺少完整谓词执行能力 | `Scan` 全固定快照；首版带 filter 的查询走此分支 |
+| 6 | 查询无法按索引数值契约预处理，例如 cosine 零范数 | `Scan` 全固定快照 |
+| 7 | 其余条件满足 | `Ann`，按固定参数执行索引和声明的补扫 |
+
+规则只回答“能否使用”，不回答“哪个更便宜”。小表、较大的 `nprobe` 或较多补扫
+文件都不会触发猜测性的成本切换。缓存命中率也不影响计划合法性。首版没有 CBO、
+通用算子树、优化规则搜索或自动扩大探测；性能计数用于评测和后续决策。
+源解析错误不能降级成缺少索引；取消、deadline 或请求资源限制也不是索引不可用
+的替代表示。执行中的索引失败由 §14.6 的回退状态转换处理。
 
 ## 6. 执行：morsel 泵
 
@@ -279,7 +359,7 @@ impl SearchExecutor<_> {
 ## 7. 距离 kernel
 
 一条内部约定：**堆看到的分数永远高者更优** —— cosine 相似度与内积原样，L2 取负的
-平方距离。响应报告各 metric 的原生气值（L2 = 距离，低者更优）；排序语义属于
+平方距离。响应报告各 metric 的原生分数（L2 = 平方距离，低者更优）；排序语义属于
 metric，不属于引擎。
 
 - **每个 metric 一个 kernel。**L2 用直差 `Σ(q−v)²`（每元素 3 次浮点，无抵消）；
@@ -320,17 +400,34 @@ metric，不属于引擎。
 
 ## 9. 延迟投影与命中 id
 
-- 堆里只有定位器，没有负载。归并后，投影趟只为恰好 k 行取 id 与请求的 `columns`
+- 堆里只有定位器，没有负载。归并后，投影趟只为最终至多 k 行取 id 与请求的 `columns`
   （`fetch_rows`，重读该 row group 的列 chunk；未来用 page index 精确定位）。同时
   也是过滤列的投影列选择重读而非保留 —— 保留会把泵的内存与投影宽度耦合，MVP 无益。
-- **命中 id：**`SearchHit.id` 需要来源。提议：`MountSpec` 增加可选 `id_column`
-  （与向量列同规则校验：必须命名一个 String 字段）。默认：schema 首个 non-nullable
-  `String` 字段；不存在则 id 用定位器 `"{file}#{row}"`。§15 列为决策项 —— 备选是
-  把它设为必填。
+- **命中 id：**`MountSpec.id_column` 可选，存在时必须命名一个 String 字段。
+  默认选 schema 首个 non-nullable `String` 字段；不存在则用定位器
+  `"{file}#{row}"`。扫描与 ANN 复用这一选择和投影行为。
 
 ## 10. HTTP 表面与错误映射
 
-处理器：解析 mount（`MountService::view` 路径），执行，映射。
+处理器：经 `MountService::resolve_search` 固定源 view，绑定请求，按模式检查索引，
+选择访问计划，执行并映射。接口仍为 `POST /v1/search/{*path}`。
+
+新增请求字段如下，当前代码尚未提供：
+
+| 字段 | 契约 |
+| --- | --- |
+| `mode` | `exact`（省略时默认）或 `auto`；保留现有调用的精确语义 |
+| `ann.nprobe` | 可选正整数；全局探测簇预算，使用有效非空索引时取 `min(请求值或服务默认值, K)` |
+| `ann.candidate_limit` | 可选正整数；每个参与 segment 的候选上限 `R >= top_k` |
+
+`ann` 对象只允许用于 `auto`；`exact` 携带该对象、零值、`R < top_k` 或超出
+服务参数上限都返回 400，即使本次没有可用索引。省略的参数由有界服务策略补齐，
+默认候选预算必须至少为 `top_k`；无法满足资源上限时返回明确错误，不能偷偷缩小 R。
+默认数值与资源配置位置仍待评测，格式不固定候选倍数。
+
+`auto` 允许近似召回及回退，第一版不增加严格 `ann` 模式。返回分数总是按原向量
+精确计算；召回仍是近似的，`nprobe = K` 加量化候选截断也不等于全局精确 Top-K。
+固定探测得到不足 k 条候选时，允许返回少于 k 条，不暗中扩大探测或触发补足全扫。
 
 请求级失败沿用既有类别：
 
@@ -338,14 +435,14 @@ metric，不属于引擎。
 | --- | --- | --- |
 | mount 路径不在 catalog | `NotFound` | 404 |
 | Iceberg mount 下没有表元数据（`auto` 且尚无表） | `NotFound` | 404 |
-| 维度不匹配、未知过滤字段/列、坏 literal、坏 AST | `InvalidInput` | 400 |
+| 维度不匹配、未知过滤字段/列、坏 literal/AST、非法模式或参数 | `InvalidInput` | 400 |
 | Source 已删除；对象存储不可达 | `Unavailable` | 503 |
 | 观测时向量列非法、元数据损坏或不支持 | `Internal` | 500 |
 
 一处与 Mount GET 状态语义决策的有意分歧：Mount GET 对观测到的表故障返回 200 +
 `status.phase`，因为检视就是它的目的；**search 则让请求失败**，因为对 search 客户端
 而言，空的 200 与"无命中"无法区分，会污染召回指标。错误体保持 `{"error", "message"}`
-形态。§15 存疑，若可观测性的论点在此也应胜出则可翻转。
+形态。索引故障在 `auto` 下按 §14.6 回退；源数据故障继续使用上表的错误行为。
 
 ## 11. 可观测性
 
@@ -354,7 +451,7 @@ metric，不属于引擎。
 （plan/scan/merge/project）。按架构文档，任何每请求缓存状态都不是权威态 ——
 只做计数。
 
-响应携带本次请求的 loss 向量，即未来基于代价的优化器（CBO）读回的输入：
+响应携带本次请求的工作量与 I/O 统计，用于解释计划和评测，不要求实现 CBO：
 `counters`（上面的剪枝与扫描工作量）和 `io` —— 请求对其 Source 发起的对象读。
 计量器位于存储适配层边界（`ObjectStore::with_meter`）：每请求一个计量器，同时
 覆盖解析阶段的表元数据读取和扫描阶段的数据读取；catalog 记录读取是每请求的固定
@@ -362,6 +459,19 @@ metric，不属于引擎。
 （`range_gets`），并携带返回的 `bytes_read`。不发起任何 HEAD：纯读路径直接整
 对象 GET，Parquet footer 探测用后缀 range。请求计数覆盖所有已发起的请求（对象
 缺失也要一次往返），字节数只累计实际返回的数据。响应同时带 `took_ms`。
+
+ANN 接入新增如下观测项；具体 DTO 分组随实现落地，含义在此固定：
+
+- 请求模式与最终 `execution = scan | ann`，计划/回退原因、固定 snapshot、使用的
+  generation；失败的 ANN 尝试另记录 generation，不能把回退标成 ANN 成功。
+  有效零行代可能帮助生成 `Scan(scan_files)`，这时也记录用于覆盖证明的 generation。
+- 实际 `nprobe`、每 segment 候选上限、已探测簇/segments/Chunks、评分行数、保留
+  候选数、精排行数及精排涉及的源文件/row groups、补扫文件数。
+- 源数据与索引读取分开计量，保留总 I/O；索引的 meta/training/目录/Chunk 与源
+  Parquet 精排读取可按阶段细分，缓存记录命中/未命中。两个存储句柄分别绑定本请求
+  meter，不能因索引和 catalog 共用 backend 就漏算索引读取。
+- 绑定/规划、training 与选簇、索引读取/评分、精排、补扫、归并、投影耗时。
+  总耗时和 I/O 包括最终被放弃的 ANN 工作，回退不重置计数、deadline 或资源预算。
 
 ## 12. 测试
 
@@ -373,7 +483,28 @@ metric，不属于引擎。
 - **在线套件：**RustFS/S3 条件写套件获得区间读姊妹篇（字节区间正确性、page index
   在场），因为 `read_range` 开始承重。
 
+ANN 验收把正确性与召回质量分开：
+
+- **Planner 表驱动测试：**覆盖 §5.3 的分支；无索引、零行索引和不支持谓词也必须
+  拒绝非法查询；exact 不读取索引；绑定失效不能信任旧覆盖；有效零行代只扫描
+  声明的补扫文件。改变统计或缓存状态不会引入未声明的成本决策。
+- **身份和评分：**三个 metric 共用预处理规则；跨 segment 的相同源文件、局部
+  file ID 冲突、跨 row-group locator、并列分数和 position deletes 正确；与扫描
+  对拍候选的原向量分数和最终投影。NULL、零范数和不支持向量沿用源路径语义。
+- **覆盖和回退：**indexed/scan 集合不交且覆盖快照，零行代、空簇、空分区、全补扫
+  都有 fixture；索引对象缺失、截断、CRC/身份错误、版本不支持、快照/revision
+  变化不漏行、不重复。执行中失败须丢弃补扫的已完成结果；源故障/超时/取消不重扫。
+- **确定性和边界：**异步完成次序与 Chunk 切分不影响固定候选策略；`R >= k`、
+  有效 nprobe、资源上限和不足 k 条结果都有验证。全簇探测且预算能保留所有索引行的
+  小 fixture 应与 exact 相同；候选截断时不宣称这一性质。
+- **召回与性能：**固定数据集及独立查询，以 exact 为 oracle 测 recall@k，扫描
+  nprobe/R 组合，报告冷/热缓存延迟、吞吐、请求数、精排 row groups/字节和资源
+  峰值。每 segment 与全局候选预算如作比较，使用相同精排行数/读取字节，单列布局
+  影响；索引回退次数必须可见，不能混入 ANN 成功样本。
+
 ## 13. 实施顺序
+
+原扫描路径的交付顺序如下，基础链路已经实现；page-index 等优化仍以实际能力为准：
 
 1. `tarn-storage`：`read_range`（+ 测试）。
 2. `tarn-core`：迁移 `FileStatistics`/`DataFileInfo`；`MountSpec.id_column`。
@@ -385,75 +516,166 @@ metric，不属于引擎。
 7. 性能后续项，逐项实测：page-index 子区间与空页跳过、row-group 分片、共享阈值、
    kernel 调优。
 
-## 14. 索引平面接入
+ANN 按以下顺序落地，每一步保持扫描路径可用：
 
-索引平面通过候选生成接口接入，复用过滤语义、精确距离、Top-K 和延迟投影。
-`FileScanner` 继续负责 Parquet 扫描和回表。Mount 引用稳定的索引 meta key。
-若首次建立引用需要更新 Mount，必须先完成更新，再由构建捕获 BuildPlan.mount_revision；
-构建与发布阶段不再修改 Mount 来挂接索引或切代。该引用的 API 表达尚未冻结。
-每代共享冻结的索引训练参数和全局簇身份。先轻量跳跃采样，再在正常无故障路径中
-执行一次全量 Map 扫描；重试读取另计。Map 任务将编码行写入 S3 持久 spill。
-冻结的接受清单为每个输入范围选择一个成功 attempt，并且只接受完整成功文件；
-文件末尾才触发回退时，撤回该文件的全部贡献。Reduce 只读取接受的 spill，不再
-读取源文件。
+1. 冻结共享 `IndexMeta`、绑定/覆盖及发布契约；把构建和查询共用的预处理/旋转/
+   选簇内核放入 `tarn-index`。构建整代校验与 CAS 发布是在线入口的前置条件。
+2. 拆清查询绑定与规则选择，保留源身份，加入 `Scan / Ann` 计划及决策原因。
+3. 实现复用 codec 校验的有界 TIDX 范围 reader，加载共享 training 并全局选簇。
+4. 打通每 segment 候选、类型化 Parquet 向量读取、精排、补扫归并和最终 k 行投影。
+5. 接入请求级回退、HTTP 模式/参数和观测，完成故障与绑定变更的端到端验收。
+6. 用扫描 oracle 测召回和真实 I/O，再调整预算、缓存、range 合并及 page-index。
 
-Map 开始前冻结 K 个全局簇与 S 个逻辑 segment 分区，满足 `1 <= S <= K`。
-簇 c 归属 `floor(c*S/K)` 分区，每个非空分区生成一个不可变 segment。即使簇或
-分区超过字节软目标，归属也不改变；静态映射不保证大小均衡。通过有界排序 runs、
-归并和 Chunks 控制工作内存，同簇的 Chunks 在所属 segment 中连续排列。
-Segment 是存储对象，不是源文件边界，也不是独立训练的索引。
+## 14. ANN 查询执行
 
-查询固定新鲜解析的 Source/Mount revision、源快照和一份完整的 index meta JSON。
-信任任何索引或仅扫描覆盖之前，先将 meta binding 的 `source_name`、
-`source_revision`、`mount_path`、`mount_revision` 与请求 view 比较（§4.1）。
-不匹配时禁用 ANN，扫描本次请求独立固定的快照；Source/Mount 缺失或 catalog
-读取失败保持既有解析错误。任何实际配置 revision 变化，包括凭证和缓存策略，
-都让旧索引不再适用于新配置；no-op PUT 保持 revision，删除后重建产生新 revision。
-已经固定旧配置的在途查询仍可完成。Revision 相同仍须验证快照、schema、文件身份
-以及其他索引绑定。
+本节定义查询执行；持久格式与缓存键见 [TIDX 设计](tidx.zh-CN.md)，构建、整代校验
+和发布见[索引构建设计](index-build.zh-CN.md)。索引通过候选生成接口接入，复用
+查询绑定、精确距离、Top-K 和延迟投影。
 
-绑定验证通过后，使用共享参数选择全局簇。对于非空索引代，index meta 内联
-`cluster_routing`，包含 `version: 1`、`strategy: "RANGE_UNIFORM"`、
-`num_clusters: K`、`num_segments: S` 和 `empty_segment_ordinals`。
-计算 `segment_ordinal = floor(c*S/K)`，由 `segments[]` 将非空分区的 ordinal
-映射到 segment UUID 与对象 key；显式标记的空分区没有 segment 对象。
-非空 segment 的 ClusterDirectory 包含所属范围内的所有簇，空簇记零行、零 Chunk。
-本地簇 ID 为 `c - ceil(segment_ordinal*K/S)`，对应目录项给出 Chunk 范围。
-不再有独立的全局路由产物。`nprobe` 统计全局簇数，不随 segment 或 Chunk 数量变化。
+```text
+固定源快照 → 绑定请求 → 规则 planner
+  Scan ─────────────────→ 精确扫描 ─────────────────────────┐
+  Ann → training/全局选簇 → TIDX Chunks → RaBitQ 候选 → 精排 ├→ Top-K → 最终投影
+      └────────────────→ scan_files 精确扫描 ───────────────┘
+```
 
-加载所属 segment 的标量元数据后，ClusterEquality 可以裁剪整个簇，因为该 segment
-保存该簇的全部行。它的 codec 与 LocalScalarIndex 独立；后者为每个 term 保存覆盖
-Chunk 行域的 dense bitset，大小预算计入全部 term 位图及 NULL/NaN 掩码。
-完整源文件覆盖属于 generation：
-`indexed_files` 和 `scan_files` 划分快照的文件集合，一个已索引文件的行可以分布在
-多个 segment 中。ANN 候选用原始向量精排后，再与 `scan_files` 的精确扫描结果合并。
-精排不能补回 ANN 未召回的候选，精确全局 Top-K 继续使用扫描路径。
+### 14.1 索引发现、绑定与覆盖
 
-第一版遇到必需索引产物不可用，或索引缺少执行完整标量谓词的能力时，放弃本请求的 ANN 路径：
-丢弃全部 ANN 候选，扫描已经固定的源快照。只补扫损坏 segment 引用的源文件，会与
-健康 segment 中的行重叠。源数据读取失败保留既有错误行为，不能返回成功的部分结果。
-无效查询仍由现有查询编译器拒绝。
+首版沿用构建端已有的一 Mount 一索引身份：`index_id = MountPath::key_component()`。
+组合层在 Tarn 自有存储读取稳定的
+`_tarn/v1/indexes/<index_id>/index-meta.json`。首次发布和切代均不修改 Mount；
+以后支持多索引时再扩展发现规则。查询只认 CAS 发布的完整 meta，不把
+`completed-outputs.json`、接受清单、staging 或孤立 TIDX 当作已发布索引。
 
-全部不可变产物写完并验证后，通过 CAS 替换 index-meta.json 发布完整的一代索引；
-重建不改写 mount 来切代。构建捕获相同配置绑定，在阶段边界、恢复和发布前核对当前
-revision；发现变化时构建结束为 `invalidated`。Revision 匹配的恢复继续固定原源
-快照，不自动跟随最新快照。Source/Mount 检查和 index-meta CAS 是分开的操作，
-两者之间发生变化仍可能让旧 meta 晚到写入。CAS 使完整产物集合可见，查询的绑定
-检查则保证新配置不会使用它。无需保存 Source/Mount 历史，也不保证 worker 即刻
-停止。旧代对象保留到在途读者与缓存的旧 meta 不再需要它们。
-暴力扫描保留为回退路径与正确性 oracle。发布、文件布局及读取契约见
-[TIDX 设计](tidx.zh-CN.md)；采样训练、静态路由、持久 spill、资源限制与恢复见
-[索引构建设计](index-build.zh-CN.md)。训练、构建器与 TIDX 持久化仍处于设计阶段；
-当前 `tarn-index` 只提供 RaBitQ 量化原语。
+在信任任何覆盖前，将 meta 的 `source_name/source_revision`、
+`mount_path/mount_revision` 与本请求固定记录核对。还需验证源/表身份、快照、
+schema 字段 ID/类型、向量配置、删除语义以及源文件身份。首版要求相同源快照；
+快照变化即全扫本次固定快照，不能只扫描新增文件后复用旧索引。配置变化包含凭证
+与缓存策略；no-op PUT 保持 revision，删除重建更换 revision。
 
-## 15. 存疑项
+`indexed_files` 和 `scan_files` 必须不交且并集恰好等于固定快照文件集合。
+构建无法完整编码一个文件时，它整体进入 `scan_files`，不得仍保留其部分索引贡献。
+同一个 indexed file 可以跨多个 segment，但每条可搜索行只有一个 locator。
+NULL/已删除行按既定资格排除；没有可搜索行的文件可以被完整覆盖而不贡献 segment。
+segment 引用文件须属于 indexed 集合，并与其局部 FileManifest 一致。
 
-1. **search 的观测失败状态** —— 让请求失败（本文推荐）还是为对齐 Mount GET 返回
-   200 + `status.phase`。
-2. **`id_column`** —— 可选加默认首字符串列（提议）还是 Mount 必填。
-3. **新鲜度/TTL** —— Mount GET 与 search 共享的快照缓存语义
+非空代必须提供共享 training、内联 routing 和完整 ordinal 划分：非空 segment
+与显式空 ordinal 不交且覆盖 `[0,S)`。零索引行代用空 segments 和空 training/routing，
+在覆盖验证后只扫描 `scan_files`；零行不是省略绑定检查或请求校验的理由。
+
+CAS 发布保证完整一代可见，不能使 Source/Mount 的独立 revision 检查和发布原子化。
+因此查询仍拒绝迟到且不适用的 meta；已固定旧配置的在途请求可以完成。整个请求
+固定一代，不重读 current meta 来拼接任何部分，旧代保留由独立 GC 策略保证。
+
+### 14.2 共享预处理、全局选簇和路由
+
+读取并校验 meta 指定的不可变 training，核对 generation、training ID、长度、
+checksum、字段/维度/metric、normalization、旋转和选簇版本。索引本地参数也必须
+与这一共享参数集相符，不能为每个 segment 重新训练或独立选簇。
+
+build/query 共用数值实现：cosine 先在 f64 中归一化，再旋转，最后存为 f32；
+普通 L2/IP 不归一化。不能在 cosine 归一化后提前转成 f32 而引入另一套舍入。
+L2 选簇最小化平方距离（等价于最大化 `2*dot(q,c)-dot(c,c)`）；IP/cosine
+按冻结规则最大化 dot。同分时取较小 global cluster ID。cosine 零查询回退扫描。
+
+有效 `nprobe = min(请求值或默认值, K)`，计全局逻辑簇。选出固定数量的簇后，
+计算 `ordinal = floor(c*S/K)`，再按 ordinal 分组。局部簇号为
+`c - ceil(ordinal*K/S)`。每个参与 segment 只打开一次，只有显式空分区或已验证
+目录中的空簇可以跳过；缺失映射属于索引失败。所选非空簇的全部 Chunks 都须执行，
+不能把大簇任意截短来满足任务预算。
+
+### 14.3 范围读取、校验和缓存
+
+当前 `TidxReader` 借用整对象内存；查询需要有界范围 reader。复用已有 tail/footer
+parser、目录/拓扑和 Chunk codec 校验，按 meta 的长度读取 tail/footer、所需目录与
+配置，再读取选中簇的 Chunk payload。不能通过整对象下载实现在线查询，也不能在
+query crate 复制一套字节布局。校验 UUID、training 绑定、section 范围、簇归属、
+Chunk 拓扑和每个已消费 payload 的 CRC；整代完整性审计属于发布门禁。
+
+metadata 与 payload 分开限额。大目录首版可在上限内整段读取并校验；未来分页必须
+有独立校验单位，不能用整段 CRC 为任意切片背书。已知不可变对象长度时直接范围读，
+无需为每次查询额外 HEAD。邻接 Chunk 可以有界合并读取，但仍逐块校验。
+
+共享 training、footer/目录和 Chunk 可缓存；缓存键包含存储身份及不可变 generation、
+segment、Chunk 和表示版本，精确规则见 TIDX §9.1。缓存缺失只增加回源开销，不能
+改变覆盖或召回。缓存后端、预热和持久缓存可以独立推进，首个执行器必须能无缓存运行。
+
+并发任务、在途读取、元数据、解码向量与候选分别有预算；不把已有读取字节 limiter
+当作所有内存的上限。采用有界调度和反压；达不到合法计划所需资源时明确失败，
+不以少读 Chunk 或缩小候选数伪装执行完成。
+
+### 14.4 候选生成与过滤
+
+首版每个参与 segment 对全部选中簇保留最多 `R = candidate_limit >= k` 条候选。
+使用恢复自同一 training 的 RaBitQ 上下文，按已验证的 Chunk 借用/批量评分；
+避免热路径逐行复制 code、分配对象。近似分数统一为内部高者更优，仅用于候选排序。
+所有保留下来的候选都进入精排，精排前不再按估计分数做一次全局截断。
+
+参与 segment 数为 P 时，总候选数最多 P×R，计数乘法须检查溢出并受预算约束。
+允许有界分批精排后归并精确 Top-K，不允许因临时内存不足丢弃候选。每 segment
+预算使召回受 S/分区布局影响；全请求共用 R 是未来需单独评测的策略变化。
+
+locator 先由 segment-local file ID 映射为固定快照的源文件身份和物理行号。
+同分排序使用快照原始文件序号及物理行号，与扫描保持一致；选择文件子集不能重编号。
+不能用 Chunk ID、segment-local file ID 或异步完成次序决定跨段 tie-break。
+
+当前纯向量 TIDX 不提供完整标量谓词执行能力，非空索引遇到 filter 时 planner
+选择全扫。后续标量能力必须在候选截断前按 SQL 三值逻辑求完整谓词，只有 TRUE
+行入候选；不能以 Top-R 后回表过滤替代。可选 ClusterEquality 缺失可跳过粗筛；
+其存在时也须先载入所属 segment 的完整摘要，不能假定全局路由已提供它。
+
+### 14.5 Parquet 精排、补扫与投影
+
+TIDX locator 是文件内绝对物理行号。先核对文件身份/行号范围，用 Parquet footer
+确定 row group，再按源文件、row group 合并候选向量读取。不能跨 segment 直接用
+局部 file ID 分组，也不能按业务 `id_column` 去重不同的物理行。
+
+现有 `fetch_rows` 返回标量投影，不能作为向量精排接口。需要在 `FileScanner` 上
+补类型化接口，例如以下概念形态（行号排序去重，返回行号与向量一一对应）：
+
+```rust
+fn fetch_vectors(&mut self, row_group: usize, rows: &[usize])
+    -> impl Future<Output = Result<VectorRows, ScanError>> + Send;
+```
+
+首版将同一 row group 的候选合并，整 vector column chunk 读取/解码一次，再取
+所需向量。候选跨很多 row groups 时仍可能读大量字节；不能把精排行数 R 等同于
+R×D×4 的实际 I/O。Page-index 定位与稀疏页解码后续优化，接口保持类型化。
+
+用扫描路径相同的原向量 metric/数值规则重算候选分数，L2 对外为正的平方距离。
+`scan_files` 使用相同 `BoundQuery`、快照 position deletes、行资格和扫描内核，
+保留精确 Top-K。两个集合的结果进入同一个全局 Top-K，最后只为存活 k 行读取 id
+和投影列；尽量保留仍需使用的 scanner/footer，避免重开。精排读向量与最终投影
+读取分别计量，不能为了复用接口提前物化所有候选的 payload。
+
+补扫处理同快照的完整覆盖；精排修正候选分数。两者都找不回未访问簇或已被候选
+预算丢弃的 indexed 行，因此 ANN 仍不保证全局精确 Top-K，也不保证返回满 k 条。
+
+### 14.6 执行失败与请求级回退
+
+规划前就知道索引不可用时直接选择全扫。执行中发生索引存储读取失败、必需索引产物
+缺失/损坏、身份/版本不符或精确过滤能力不可用，则进行一次请求级状态转换：
+
+1. 停止并收束 ANN 与补扫任务，丢弃全部候选、精排结果和已完成补扫结果。
+2. 复用固定 view 和 `BoundQuery`，对整个源快照执行 `Scan`，保留正常统计剪枝。
+3. 不重新解析 catalog/源快照，不换 generation，不重置 deadline、取消状态、
+   已消耗的资源预算、耗时和 I/O。剩余资源不足时返回错误。
+
+不能只补扫坏 segment 引用的源文件：健康 segment 可能也含这些文件的行，会使
+覆盖重叠。第一版不做局部回退，也不反复尝试其他 generation。
+
+源 Parquet/position-delete 读取或解码失败继续按源路径报错；取消、超时及请求级
+资源限制也直接终止，不能被宽泛的索引错误捕获后重扫。回退扫描自身失败就返回错误，
+任何路径都不返回成功的部分结果。
+
+## 15. 后续选择与非首版范围
+
+1. **新鲜度/TTL** —— Mount GET 与 search 共享的快照缓存语义
    （`metadata_ttl_seconds`、`-1` 固定）；牵涉"current"快照可容忍多旧。
-4. **配置面** —— 并发旋钮（最大任务数、在途字节、超时）做成 `[search]` TOML 段还是
-   MVP 用内部常量。
-5. **规模天花板** —— 对象存储上的暴力扫描在多大语料后不可接受，这决定索引平面的
-   优先级。
+2. **配置面与默认值** —— nprobe/R 默认值、最大候选量、元数据/解码预算和超时
+   的实测值，以及 `[search]` TOML 的具体表达。
+3. **读取优化** —— Page-index 精排、邻接范围合并、缓存后端与预热、CPU 调度。
+4. **标量 ANN** —— 完整三值谓词和截断前过滤能力落地后，再开放对应计划。
+5. **候选策略** —— 全局候选预算、自适应探测需独立验证召回与资源语义。
+6. **跨快照复用** —— 另行定义文件移除/重写、新增 deletes 和新文件补扫协议；
+   首版严格同快照。多索引选择、局部故障回退与成本优化也不属于本期。
