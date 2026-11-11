@@ -10,15 +10,22 @@
 //! that binds Reduce; [`reduce`] implements Stage 3 — the bounded merge of
 //! accepted spills into immutable TIDX segments with explicit empty results,
 //! the bounded upload and remote readback, per-ordinal completion records
-//! and the frozen output list; [`driver`] advances the durable stage
-//! boundaries. Mount/Source resolution stays at the composition site through
-//! [`BuildResolver`]; this crate depends on the catalog, table reader and
-//! object-store protocols, never on the server binary.
+//! and the frozen output list; [`audit`] implements the Stage-4
+//! generation-wide source-row identity audit; [`meta`] owns the published
+//! index-meta record and the publish intent/result records; [`publish`]
+//! runs the CAS publication under the plan's original condition; [`driver`]
+//! advances the durable stage boundaries. Mount/Source resolution stays at
+//! the composition site through [`BuildResolver`]; this crate depends on
+//! the catalog, table reader and object-store protocols, never on the
+//! server binary.
 
+mod audit;
 mod driver;
 mod manifest;
 mod map;
+mod meta;
 mod plan;
+mod publish;
 mod reduce;
 mod resolve;
 mod rng;
@@ -26,6 +33,7 @@ mod sampling;
 mod stage;
 mod train;
 
+pub use audit::{AuditBudget, AuditWorker};
 pub use driver::{
     BuildDriver, BuildOutcome, BuildState, DriverConfig, DriverError, SegmentSummary,
 };
@@ -38,12 +46,19 @@ pub use map::{
     MapBudget, MapFileDecision, MapRouting, MapTaskAssignment, MapTaskRecord, MapWorker,
     SpillDescriptor, map_assignment_key, map_record_key, map_results_prefix, spill_part_key,
 };
+pub use meta::{
+    DELETE_POLICY, IndexMeta, META_SCHEMA_VERSION, MetaBinding, MetaFileRef, MetaIndexedFile,
+    MetaQueryConfig, MetaRouting, MetaSegment, MetaSegmentInput, MetaSnapshot, MetaTraining,
+    PUBLISH_INTENT_SCHEMA_VERSION, PUBLISH_RESULT_SCHEMA_VERSION, PublishIntent, PublishResult,
+    TRAINING_DESCRIPTOR_VERSION, publish_intent_key, publish_result_key, schema_identity,
+};
 pub use plan::{
     BuildPlanRecord, CapturedPlan, INDEXES_PREFIX, IndexBuildConfig, IndexBuildService,
     InvalidationReason, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile,
     PlanRouting, PlanValidity, PublishCondition, RecoveredBuild, Recovery, index_meta_key,
     plan_key,
 };
+pub use publish::{PublicationOutcome, attempt_publication};
 pub use reduce::{
     AcceptedOutput, OUTPUTS_SCHEMA_VERSION, OutputsManifest, REDUCE_RECORD_SCHEMA_VERSION,
     ReduceBudget, ReduceFileCount, ReduceOutcome, ReduceTaskRecord, ReduceWorker,
@@ -51,7 +66,7 @@ pub use reduce::{
     segment_object_key,
 };
 pub use resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
-pub use sampling::{SampleBudget, SampleError};
+pub use sampling::{SampleBudget, SampleError, SampleOutcome};
 pub use stage::{
     BuildStatus, SampleSummary, StageCheckpoint, StageStop, TrainingAttemptSuccess,
     TrainingOutcome, TrainingRecord, status_key, training_artifact_key, training_record_key,

@@ -80,12 +80,15 @@ pub async fn run_resume(
 }
 
 /// Print the durable outcome and return whether the build completed.
+#[allow(clippy::too_many_lines)] // one report per terminal state
 fn report_outcome(outcome: &BuildOutcome) -> bool {
     println!(
         "index={} plan={} generation={}",
         outcome.index_id, outcome.plan_id, outcome.index_generation
     );
-    match &outcome.state {
+    // ReduceComplete and Published carry the same facts; only the header
+    // line and the `created` flag differ.
+    let facts = match &outcome.state {
         BuildState::ReduceComplete {
             manifest_id,
             training_id,
@@ -96,49 +99,129 @@ fn report_outcome(outcome: &BuildOutcome) -> bool {
             segments,
             empty_ordinals,
             sample,
-        } => {
-            println!(
+        } => Some((
+            manifest_id,
+            training_id,
+            actual_routing,
+            *indexed_files,
+            *indexed_rows,
+            *scan_files,
+            segments,
+            empty_ordinals,
+            sample,
+            None,
+        )),
+        BuildState::Published {
+            manifest_id,
+            training_id,
+            actual_routing,
+            indexed_files,
+            indexed_rows,
+            scan_files,
+            segments,
+            empty_ordinals,
+            sample,
+            created,
+        } => Some((
+            manifest_id,
+            training_id,
+            actual_routing,
+            *indexed_files,
+            *indexed_rows,
+            *scan_files,
+            segments,
+            empty_ordinals,
+            sample,
+            Some(*created),
+        )),
+        _ => None,
+    };
+    if let Some((
+        manifest_id,
+        training_id,
+        actual_routing,
+        indexed_files,
+        indexed_rows,
+        scan_files,
+        segments,
+        empty_ordinals,
+        sample,
+        published,
+    )) = facts
+    {
+        match published {
+            Some(created) => println!(
+                "published: generation {} is the current index meta ({})",
+                outcome.index_generation,
+                if created {
+                    "first publication, created"
+                } else {
+                    "replaced the previous generation"
+                }
+            ),
+            None => println!(
                 "completed: outputs frozen over accepted manifest {manifest_id} \
                  ({} segments, {} empty ordinals)",
                 segments.len(),
                 empty_ordinals.len()
-            );
-            match training_id.as_deref() {
-                Some(id) => println!("training_id={id}"),
-                None => println!("training_id=<scan-only: no artifact>"),
-            }
-            if let Some((k, s)) = actual_routing {
-                println!("frozen routing: K={k} S={s}");
-            }
+            ),
+        }
+        match training_id.as_deref() {
+            Some(id) => println!("training_id={id}"),
+            None => println!("training_id=<scan-only: no artifact>"),
+        }
+        if let Some((k, s)) = actual_routing {
+            println!("frozen routing: K={k} S={s}");
+        }
+        println!(
+            "accepted: indexed_files={indexed_files} indexed_rows={indexed_rows} scan_files={scan_files}"
+        );
+        for segment in segments {
             println!(
-                "accepted: indexed_files={indexed_files} indexed_rows={indexed_rows} scan_files={scan_files}"
+                "segment ordinal={} id={} vectors={} length={}",
+                segment.ordinal, segment.segment_id, segment.total_vectors, segment.length
             );
-            for segment in segments {
-                println!(
-                    "segment ordinal={} id={} vectors={} length={}",
-                    segment.ordinal, segment.segment_id, segment.total_vectors, segment.length
-                );
-            }
-            for ordinal in empty_ordinals {
-                println!("empty ordinal={ordinal}");
-            }
-            if let Some(sample) = sample {
-                println!(
-                    "sample: {} usable of {} physical rows ({} deleted, {} NULL, {} unencodable), {} row groups, {} bytes read",
-                    sample.rows_sampled,
-                    sample.rows_total,
-                    sample.rows_deleted,
-                    sample.rows_null,
-                    sample.rows_unencodable,
-                    sample.row_groups_selected,
-                    sample.read_bytes
-                );
-            }
+        }
+        for ordinal in empty_ordinals {
+            println!("empty ordinal={ordinal}");
+        }
+        if let Some(sample) = sample {
             println!(
-                "resume with: tarn --config <path> index-resume --index {} --plan {}",
-                outcome.index_id, outcome.plan_id
+                "sample: {} usable of {} physical rows ({} deleted, {} NULL, {} unencodable), {} row groups, {} bytes read",
+                sample.rows_sampled,
+                sample.rows_total,
+                sample.rows_deleted,
+                sample.rows_null,
+                sample.rows_unencodable,
+                sample.row_groups_selected,
+                sample.read_bytes
             );
-            true
+        }
+        println!(
+            "resume with: tarn --config <path> index-resume --index {} --plan {}",
+            outcome.index_id, outcome.plan_id
+        );
+        return true;
+    }
+    match &outcome.state {
+        BuildState::ReduceComplete { .. } | BuildState::Published { .. } => {
+            unreachable!("the fact-extracting match above covered these states")
+        }
+        BuildState::PublishConflict => {
+            eprintln!("publish conflict: another generation won the index-meta CAS");
+            eprintln!(
+                "the winning generation is preserved; this build's original condition was \
+                 never refreshed and it will not overwrite"
+            );
+            false
+        }
+        BuildState::PublishUnknown { detail } => {
+            eprintln!("publish result unknown: {detail}");
+            eprintln!(
+                "resume with the same index/plan identities to reconcile against the current \
+                 index meta; nothing was overwritten to resolve the uncertainty"
+            );
+            false
         }
         BuildState::Invalidated { stage, reason } => {
             eprintln!("invalidated at stage {stage}: {reason}");

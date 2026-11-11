@@ -1615,10 +1615,19 @@ fn segment_tail_info(path: &Path, length: u64) -> Result<SegmentTail, StageStop>
     })
 }
 
+/// The footer placement one validated envelope pins: the publication meta
+/// references these as the segment descriptor's tail-read hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SegmentTailInfo {
+    pub footer_offset: u64,
+    pub footer_len: u64,
+}
+
 /// The driver-side independent recheck of one recorded segment: identity,
 /// length and checksum read fresh from the store, bounded to the trailer
 /// and the footer (the worker's full readback covered every payload; the
-/// driver re-verifies the envelope the record pins).
+/// driver re-verifies the envelope the record pins). Returns the footer
+/// placement the validated envelope pins.
 ///
 /// # Errors
 /// A description of the first violated invariant.
@@ -1629,7 +1638,7 @@ pub(crate) async fn verify_segment_envelope(
     expected_generation: uuid::Uuid,
     expected_segment: uuid::Uuid,
     expected_footer_crc: u32,
-) -> Result<(), String> {
+) -> Result<SegmentTailInfo, String> {
     let trailer = state
         .read_suffix(key, TRAILER_LEN)
         .await
@@ -1660,7 +1669,10 @@ pub(crate) async fn verify_segment_envelope(
     if catalog.segment_id.as_uuid() != expected_segment {
         return Err("segment footer id does not match the record".to_owned());
     }
-    Ok(())
+    Ok(SegmentTailInfo {
+        footer_offset: tail.footer_offset,
+        footer_len: tail.footer_len,
+    })
 }
 
 /// The full bounded remote readback (design §10): identity, length, every

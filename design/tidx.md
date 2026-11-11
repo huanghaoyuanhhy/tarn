@@ -132,15 +132,14 @@ segments.
 
 Each logical index has a stable index-meta.json object key. This JSON stores both
 the published manifest and the current-generation reference; one CAS atomically
-replaces its complete contents. A mount only needs to reference the stable index_id
-or meta key. Rebuilds switch generations by updating this JSON with CAS.
-If initially attaching that reference requires updating the Mount, complete the
-update before capturing BuildPlan.mount_revision. Build and publication then leave
-the Mount unchanged; attaching the index or switching generations must not mutate
-the revision already pinned by the plan. The reference's API representation is
-still to be designed.
-An incomplete segment list from an in-progress
-build must not be published as currently queryable state.
+replaces its complete contents. The first implementation uses one logical index
+per Mount: `index_id = MountPath::key_component()`, with publication key
+`_tarn/v1/indexes/<index_id>/index-meta.json` in Tarn-owned storage. Build and query
+derive the same key without adding an index reference to the Mount. Rebuilds
+switch generations by updating this JSON with CAS, leaving the captured Mount
+revision unchanged. The binding still distinguishes deletion and recreation at
+the same path. An incomplete segment list from an in-progress build must not be
+published as currently queryable state.
 
 | Information | Authoritative location | Reason |
 | --- | --- | --- |
@@ -176,8 +175,13 @@ must be fixed with their first writer/reader implementation.
 
 Index meta holds generation-wide bindings. An isolated .tidx can be checked and
 decoded, but table queries also validate the external source binding, shared
-training parameters, route, and coverage. This remains an unimplemented version-1
-design; descriptors are not a claim of existing reader support.
+training parameters, route, and coverage. The record itself is written by the
+index build's publication stage (`tarn-index-build::meta`, `meta_version` 1:
+the layout below, with `u64` lengths and the snapshot id as decimal strings,
+deterministic bytes, and the segment descriptors' footer hints taken from the
+validated trailers); the query side that consumes it is the remaining ANN
+integration (§15 phase 3), so these descriptors still are not a claim of
+existing reader support beyond what the build validates.
 
 The logical JSON structure is shown below. Strings in angle brackets are example
 placeholders:
@@ -185,7 +189,7 @@ placeholders:
 ~~~json
 {
   "meta_version": 1,
-  "index_id": "<uuid>",
+  "index_id": "<mount path key component>",
   "index_generation": "<uuid>",
   "binding": {
     "source_name": "<source name>",
@@ -1304,15 +1308,24 @@ Request deduplication does not merge requests for multiple keys.
 
 ### 9.2 End-to-end search pipeline
 
-1. **Pin meta and compile the complete predicate.** Freshly resolve and pin the
-   request's Source/Mount records and source snapshot, then read one complete
+The [Search design](search.md) §5 owns the rule-based planner; §14 owns ANN
+execution and request-level fallback. The default `exact` mode uses `Scan` without
+loading index artifacts. Explicit `auto` mode selects `Scan` or `Ann` from binding
+and capability checks, without a cost model. An `Ann` plan owns its `scan_files`
+supplement for coverage within the same pinned snapshot; there is no separate
+`Hybrid` plan or request mode. The pure-vector first implementation sends filtered
+queries to `Scan` until complete pre-truncation scalar filtering is available.
+The pipeline below describes the ANN path and its later scalar/cache extensions.
+
+1. **Bind the query and pin meta.** Freshly resolve and pin the request's
+   Source/Mount records and source snapshot. Bind and validate the request,
+   including the complete typed scalar AST, before reading one complete
    index-meta.json. Compare source_name/source_revision and mount_path/mount_revision
    with that request view before trusting any index coverage. Stale catalog cache
    entries must not hide configuration changes. A mismatch disables ANN and scans
    the request's pinned snapshot if independently available; resolution failures
    retain their existing errors. Also verify source/table identities, schema,
    delete semantics, vector configuration, and generation-wide coverage.
-   Compile the complete typed scalar AST. Invalid queries remain compiler errors.
    A verified zero-indexed-row generation skips ANN stages 2–6 and executes only
    its declared supplemental scan. For a nonempty generation, a predicate that
    the index cannot evaluate exactly takes the full-snapshot fallback in chapter
@@ -1326,9 +1339,11 @@ Request deduplication does not merge requests for multiple keys.
    table using the frozen metric-specific selection rule. L2 minimizes squared
    distance, equivalently maximizes 2*dot(q,c)-dot(c,c); maximizing dot(q,c) alone
    is not generally equivalent. IP and cosine use their declared training and
-   selection rules. nprobe counts global clusters independently of partition count. A selective
-   filter may motivate probing more clusters, but this does not guarantee exact
-   global recall. Local ClusterEquality is not a global preselection summary.
+   selection rules. nprobe counts global clusters independently of partition count.
+   The first version keeps the planned probe count fixed, even when candidates
+   are insufficient. Adaptive probing for selective filters is a later policy
+   and cannot guarantee exact global recall. Local ClusterEquality is not a
+   global preselection summary.
 3. **Route clusters to their owning segments.** Compute each selected cluster's
    ordinal through §8.4, skip declared empty partitions, and group by ordinal.
    Open each remaining TIDX once under §3.5; check UUIDs, lengths, training_id,
@@ -1360,15 +1375,15 @@ Request deduplication does not merge requests for multiple keys.
    the frozen partition count can change this candidate budget's effective recall and must be
    benchmarked. Candidates retain segment, chunk, local_id, and estimated score.
 7. **Rerank and merge.** Resolve each candidate's ParquetLocator through its
-   segment-local FileManifest. Coalesce original-vector and projection reads by
+   segment-local FileManifest. Coalesce original-vector reads by
    source-file identity, RowGroup, and Page; segment-local file_id values alone
    cannot group candidates across segments. Recompute scores using the scan path's metric
    and numeric rules, then merge across segments and with the exact scan_files
-   results. Return the final k results. On a full-snapshot fallback, abandon this
-   mixed computation and its candidates, including any supplemental results that
-   would otherwise be counted a second time.
+   results. Fetch IDs and projection fields only for the final k results. On a
+   full-snapshot fallback, abandon the ANN execution and all its candidates,
+   including any supplemental results that would otherwise be counted a second time.
 
-The version 1 hybrid path reranks ANN candidates using original vectors so that
+The version 1 ANN path reranks candidates using original vectors so that
 their scores are comparable with scan results. Increasing candidate_limit or
 nprobe only changes candidate recall. Rows that never enter the candidate set
 may still be missed; reranking does not turn approximate search into globally
@@ -1472,6 +1487,16 @@ training, sorting, resource allocation, and recovery follow the
    Any new publication plan must recheck configuration, snapshot, and coverage;
    do not refresh the token and continue an automatic overwrite loop.
 
+   Implemented in `tarn-index-build::publish` (2026-11) with the order intent →
+   gate → CAS → result: the immutable publish intent binds the candidate's
+   length/CRC32C and the original condition before the write; the result record
+   lands after a definitive success; an ambiguous CAS reconciles against the
+   current meta (candidate bytes confirm success, another generation leaves the
+   outcome unprovable, an absent meta is a provable retryable failure under a
+   create condition and a dead-token conflict under a replace one), and a
+   resume re-attempt that still loses reports unknown — the crash window
+   prevents proving the original attempt's history.
+
 Source and Mount checks and index-meta CAS touch separate objects. A configuration
 change between the final check and CAS may still allow old meta to be written
 late; single-object CAS cannot close that window. The old binding remains in that
@@ -1503,6 +1528,7 @@ generations.
 | A build check observes a changed Source/Mount revision or a missing/deleted/recreated record | End the build as invalidated; discard its unpublished work from reuse and publication, and reclaim it under the build cleanup rules |
 | A build cannot read the current Source/Mount records | Retry or fail the check; do not treat unavailable state as a match or as confirmed invalidation |
 | Source Parquet cannot be read or delete semantics are unsupported | Return an explicit error, not a successful empty result |
+| The request is cancelled, its deadline expires, or its resource budget is exhausted | Stop execution; do not start a fallback scan |
 
 Failure fallback must preserve complete coverage without double counting. It
 cannot ignore a bad Chunk and continue returning partial results. Since a source
@@ -1510,11 +1536,13 @@ file may contribute to healthy and failed segments, scanning only the failed
 segment's referenced_files while retaining the other candidates is invalid. The
 first version restarts as a complete source scan. A future partial fallback must
 exclude each fallback file's contributions across every segment before scanning
-that file in full. All reads and
-fallbacks retain the query's pinned meta and request snapshot; error handling
-must not substitute part of a new generation. Record cache hits, source fetches,
-validation failures, disk cache rejections, and scan
-fallbacks as separate metrics so that performance degradation remains visible.
+that file in full. Stop outstanding ANN and supplemental-scan tasks before the
+restart. Reuse the bound query and pinned source view without resolving the catalog
+again; elapsed time, I/O and any remaining deadline or resource budget carry over.
+All reads and fallbacks retain the query's pinned meta and request snapshot;
+error handling must not substitute part of a new generation. Record cache hits,
+source fetches, validation failures, disk cache rejections, and scan fallbacks as
+separate metrics so that performance degradation remains visible.
 
 ### 10.2 Read validation
 

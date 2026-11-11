@@ -56,6 +56,14 @@ impl StoreToken {
         Self(etag)
     }
 
+    /// Rebuild a token that was captured earlier as an opaque string — the
+    /// plan's publication precondition (TIDX design §9.4): the CAS replay
+    /// of a condition taken before any build work started.
+    #[must_use]
+    pub fn from_captured(token: String) -> Self {
+        Self(token)
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0

@@ -23,9 +23,12 @@ streaming immutable TIDX assembly with explicit empty results, the bounded
 upload and remote readback, per-ordinal completion records, and the frozen
 output list. The single-process Driver advances all of it with revision
 gates, cooperative cancellation and record-driven recovery, exposed through
-`tarn index-build` / `tarn index-resume`. The §10 generation-wide coverage
-audit and CAS publication remain future phases; the phase table below marks
-what landed.
+`tarn index-build` / `tarn index-resume`. Stage 4 (2026-11) landed the
+generation-wide validation and the CAS publication: the exact per-row
+source identity audit (`audit`), the published index-meta record with the
+publish intent/result pair (`meta`), and the one-conditional-write
+publication protocol with its reconciliation rules (`publish`). The phase
+table below marks what landed.
 
 ## 1. Scope and decisions
 
@@ -173,12 +176,13 @@ stages reuse:
 
 ## 4. Resolve once and save the plan
 
-If first-time index setup updates the Mount to reference a stable `index_id` or
-meta key, complete that update before capturing the plan's `mount_revision`.
-The binding can point to an index with no published generation yet; queries use
-the scan path until one is available. Building and publishing must not update
-the Mount to attach or switch generations, which would invalidate the saved
-binding immediately.
+The first implementation derives `index_id = MountPath::key_component()` and the
+stable publication key `_tarn/v1/indexes/<index_id>/index-meta.json`, shared by
+build and query. No Mount update is needed to attach the index. Until a generation
+is published, queries use the scan path. Building and publishing leave the Mount
+unchanged so that attaching or switching generations cannot invalidate the saved
+`mount_revision`; the binding distinguishes deletion and recreation at the same
+path.
 
 Resolve Mount, Source, table metadata, and the target snapshot once for the input
 plan. Save:
@@ -763,6 +767,27 @@ This full row audit is a publication gate. Queries validate the pinned meta and
 complete ordinal mapping plus the local metadata and payloads they actually load; they do
 not read every unselected segment to repeat the builder's source-row audit.
 
+The implemented audit (`tarn-index-build::audit`, 2026-11) makes the
+per-row identity comparison exact: for every ordinal it streams the
+accepted spill records (the manifest's descriptors, re-verified — length,
+CRC32C, header binding, record count — before their identities are
+trusted) through a bounded external sort of fixed-width `TAUD` v1 identity
+records, streams the segment's chunk payloads the same way (every payload
+checksum re-verified; the cluster directory's global ids, the file
+manifest's plan agreement and every locator bound checked before use), and
+merge-compares the two streams on `(input_file_id, physical_row_offset)`
+with the global cluster id as payload: an exact match, no duplicates on
+either side, identical cluster assignment. The audit reads no source
+Parquet — its worker holds no Source store, the same contract Reduce runs
+under — and a fallback-excluded row enters neither side, exactly the filter
+Reduce merged with. Memory is bounded by the `AuditBudget` runs (the same
+driver-level shape as the Map and Reduce budgets); a skewed ordinal audits
+with the same working set as an empty one. Empty ordinals must audit to
+zero accepted records. The validation stage dispatches the audits under the
+concurrency budget with per-ordinal retries; failure, cancellation,
+invalidation or an artifact that cannot be re-verified stops the build
+before publication.
+
 Produce a report with coverage, fallback reasons, cluster-size distribution, output
 sizes, I/O, resource peaks, and training diagnostics. Compare sampled ANN queries
 against the exact scan oracle to assess recall separately from structural
@@ -815,31 +840,71 @@ separate freshness policy; neither choice permits relabeling old artifacts with
 a new snapshot. Source/Mount revision invalidation is mandatory, not this optional
 snapshot policy.
 
-Queries pin the complete meta, load the shared parameters, choose global clusters,
-and compute each owning ordinal. Skip only explicitly empty partitions or clusters
-validated empty in a loaded directory; missing mappings are errors. Segment-local
+The [Search design](search.md) §5 defines rule-based access planning and §14
+defines ANN execution. Default `exact` requests use `Scan`; explicit `auto`
+requests may select `Ann` when binding and capabilities allow it. There is no
+cost model or separate `Hybrid` plan: `Ann` owns the `scan_files` supplement for
+coverage within the same snapshot. Queries consume only published meta, never
+`completed-outputs.json` or other build records.
+
+ANN queries pin the complete meta, load the shared parameters, choose global
+clusters, and compute each owning ordinal. Skip only explicitly empty partitions
+or clusters validated empty in a loaded directory; missing mappings are errors. Segment-local
 ClusterEquality summarizes each whole resident cluster and can prune it using
 sound predicate rules after loading the owning segment's metadata. It is not a
 global summary available before opening those segments; earlier pruning requires
 an explicitly available complete summary.
 
-Evaluate the complete scalar predicate before candidate truncation. The first
-candidate policy may retain a bounded `candidate_limit >= k` per participating
-segment, then refine with original vectors and merge with `scan_files` results.
+Evaluate the complete scalar predicate before candidate truncation; the current
+pure-vector outputs send filtered queries to a full scan. The first candidate
+policy retains a bounded `candidate_limit >= k` per participating segment, then
+refines with original vectors and merges with `scan_files` results.
+Do not globally truncate by estimated scores before refinement.
 This is a candidate-budget policy, not independent training per segment, and its
 recall effects must be measured when routing or layout changes. Refinement does not recover
 unvisited clusters or candidates already omitted.
 
 For this first version, a required index artifact or exact-filter capability that
-is unavailable makes the request discard all ANN candidates and scan the complete
-pinned source snapshot. A failed segment may share source files with healthy
-segments, so independently scanning its referenced files would overlap their
+is unavailable makes the request discard all ANN candidates and supplemental-scan
+results and scan the complete pinned source snapshot. A failed segment may share
+source files with healthy segments, so independently scanning its referenced files would overlap their
 contributions. Local fallback requires explicit cross-segment exclusion by source
 file identity and is deferred. Optional coarse statistics can simply be skipped.
+Cancellation, deadline expiry, request resource exhaustion and source-data read
+failures retain their error or stop behavior rather than initiating another scan.
+Fallback reuses the bound query and fixed source view; it does not refresh the
+catalog, snapshot, or query budget.
 
 Old generations and orphaned uploads are not deleted at publication. Reclamation
 must account for active builds, in-flight readers and cached old meta; retention and
 GC require a separate policy before automatic deletion is enabled.
+
+The implemented publication (`tarn-index-build::publish` + `meta`, 2026-11)
+freezes the remaining choices. The candidate is a deterministic JSON record
+(`meta_version` 1, TIDX §1.4's layout with u64 lengths and the snapshot id
+as decimal strings; `object_identity` repeats the canonical URI, the same
+content-identity convention the segment `FileManifest` uses) — no
+timestamps, so a resumed build re-derives byte-identical candidates and
+reconciliation can compare content. Publication order is intent → gate →
+CAS → result: the publish intent (`builds/<plan>/publish-intent.json`,
+immutable `create_new`) binds the candidate's length and CRC32C plus the
+original condition verbatim; the driver re-runs the §4.1 gate immediately
+before the write; the CAS is `create_new` for a first publication and
+`compare_and_swap` with the captured token for a replacement; the result
+(`publish-result.json`) lands after a definitive success. Verdicts are
+explicit and never repaired by refreshing: `ConditionNotMatch` under an
+intent minted in the same call is a conflict (the verdict is
+authoritative), while a resume re-attempt under a pre-existing intent that
+still loses reports unknown — the crash window means the current
+generation cannot prove the original attempt's history. An ambiguous
+backend fault reconciles against the current meta: the candidate's exact
+bytes confirm success, another generation leaves the outcome unprovable,
+an absent meta under a create condition is a provable retryable failure
+and under a replace condition a dead-token conflict, and a reconciliation
+read that cannot answer stays unknown. A build superseded by a newer
+generation keeps its own history through its result record and never
+overwrites the winner; repeating a resume re-derives the same candidate
+and changes nothing.
 
 ## 12. Recovery, reclamation, and resource accounting
 
@@ -858,6 +923,7 @@ live records. Preserved artifacts do not authorize cross-revision reuse.
 | Reduce incomplete | Retry from its accepted manifest with a fresh segment UUID/key |
 | Final objects uploaded and recorded | Revalidate bindings and reuse without retraining |
 | CAS conflict | Preserve published state and report conflict; do not refresh the token and overwrite |
+| Publication outcome unprovable after an ambiguous CAS or a lost response | Reconcile intent + current meta on resume; report unknown rather than success or failure; never overwrite to resolve it |
 
 Progress can record planned, sampling, training, mapping, reducing, validating and
 publishing, with published/invalidated/failed/conflict/cancelled outcomes. Reconcile
@@ -964,9 +1030,17 @@ segment-local file-id rule (contributing plan files ascending, rank = local
 id, URI as content identity), and the ReduceBudget knobs (`max_run_bytes`,
 `merge_read_buffer_bytes`, `max_fan_in`, `upload_chunk_bytes`,
 `upload_concurrency`, `temp_dir`, `check_every_parts` — documented
-defaults, driver-level). Still open: measured budget defaults beyond the
-documented ones, quality gates, retention windows, the generation-wide
-coverage audit, and the publication API.
+defaults, driver-level). The Stage-4 implementation froze its share: the
+audit-run format (`TAUD` v1, 12-byte fixed-width identity records,
+disposable local disk) and the `AuditBudget` knobs (`max_run_bytes`,
+`run_buffer_bytes`, `max_fan_in`, `temp_dir`, `check_every_objects`), the
+index-meta JSON schema (`meta_version` 1, deterministic bytes), the
+publish-intent/result record schemas (version 1) and their object keys, the
+verdict taxonomy (`published`/`conflict`/`unknown`, with the
+fresh-intent-versus-resume distinction), and the reconciliation rules of
+§11. Still open: measured budget defaults beyond the documented ones,
+quality gates, retention windows, and the ANN query path that consumes the
+published meta.
 
 ## 15. Implementation phases and exit criteria
 
@@ -978,7 +1052,7 @@ model, not a weaker file-acceptance or durability model.
 | Phase | Deliverable | Exit criteria |
 | --- | --- | --- |
 | 1. Planning and format (implemented 2026-11) | Parameter planner, immutable identities, static routing, training/spill framing and minimal vector-only TIDX writer/reader — delivered in `tarn-index` (`plan`, `routing`, `identity`, `training`, `spill`, `tidx` modules) with committed fixtures under `tests/fixtures/` and the phase-1 experiment results in `crates/tarn-index/docs/feasibility.md` | Round-trip fixtures and corrupted/truncated input checks; arbitrary supported dimensions, overflow, empty generation/partition/cluster cases; explicit scalar capability and unknown-version behavior |
-| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries — the Stage 0→1 chain (2026-11), the Map stage (2026-11), and the Reduce stage through the frozen output list (2026-11) are implemented in `tarn-index-build`: budgeted row-group sampling, the seeded trainer, frozen training artifacts + per-attempt completion records, the frozen whole-file Map assignment, the one full scan with bounded spill persistence, per-task attempt selection over durable records, the immutable accepted manifest, and Reduce — one bounded merge per ordinal over the accepted manifest, streaming immutable TIDX assembly with explicit empty results, the bounded upload with worker-side bounded readback, per-ordinal completion records and the frozen output list — all under the single-process Driver (revision gates, bounded periodic checks, cooperative cancellation, record-driven recovery) with the root binary's `tarn index-build`/`tarn index-resume`; the generation-wide coverage audit and CAS publication remain | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes and CAS conflicts are correct; skewed segments larger than memory still finish with bounded working sets |
+| 2. Single-process construction | Budgeted sampling/training, Map to durable spills, accepted manifests, bounded Reduce, validation and CAS; basic restart from durable boundaries — implemented in `tarn-index-build` through the frozen output list and beyond (2026-11): budgeted row-group sampling, the seeded trainer, frozen training artifacts + per-attempt completion records, the frozen whole-file Map assignment, the one full scan with bounded spill persistence, per-task attempt selection over durable records, the immutable accepted manifest, Reduce — one bounded merge per ordinal over the accepted manifest, streaming immutable TIDX assembly with explicit empty results, the bounded upload with worker-side bounded readback, per-ordinal completion records and the frozen output list — and Stage 4: the generation-wide validation (artifact re-verification, the exact per-row spill↔locator identity audit) and the CAS publication of the index meta with the publish intent/result records and their reconciliation rules — all under the single-process Driver (revision gates, bounded periodic checks, cooperative cancellation, record-driven recovery) with the root binary's `tarn index-build`/`tarn index-resume` | A pinned small snapshot has exactly one locator per eligible row; late file fallback, duplicate attempts, process restart, revision changes, CAS conflicts and unprovable publication outcomes are correct; skewed segments larger than memory still finish with bounded working sets |
 | 3. ANN query integration | Meta binding, centroid selection, arithmetic routing, Chunk loading/cache, RaBitQ candidate generation, Parquet refinement and supplemental scan merge | Compare row identities, exact refinement and fallback with the scan oracle; report recall separately; corruption/stale bindings/unsupported predicates discard all ANN contributions and scan the complete pinned snapshot |
 | 4. Scalar filtering | Complete dictionaries, dense postings, NULL/NaN masks, three-valued predicate execution and optional cluster pruning | Differential tests for full predicates before candidate truncation; high-cardinality workloads respect actual payload and memory budgets, with explicit capability fallback |
 | 5. Multiple workers and performance | Run existing task contracts across hosts, improve bounded scheduling/transfer and measured hot paths | Cross-host retries/crashes preserve unique coverage and immutable outputs; measure throughput, request counts, I/O amplification, tail latency and resource peaks |

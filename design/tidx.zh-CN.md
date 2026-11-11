@@ -98,12 +98,12 @@ Source 或 Mount 的任何实际 revision 变化，包括凭证与缓存策略�
 ### 1.4 Index meta JSON 与 TIDX 的职责
 
 每个逻辑索引有一个稳定的 index-meta.json 对象 key。该 JSON 同时保存已发布的
-manifest 和当前代引用，通过一次 CAS 原子替换完整内容。Mount 只需引用稳定的
-index_id 或 meta key；重建通过 CAS 更新这个 JSON 切换索引代。
-若首次挂接引用需要更新 Mount，必须先完成更新，再捕获 BuildPlan.mount_revision。
-构建与发布阶段不再修改 Mount 来挂接索引或切代，避免改变计划已固定的 revision。
-该引用的 API 表达仍待设计。
-构建中的状态不写成当前可查询的半份 segment 清单。
+manifest 和当前代引用，通过一次 CAS 原子替换完整内容。首版每个 Mount 对应一个
+逻辑索引：`index_id = MountPath::key_component()`，发布 key 为 Tarn 自有存储中的
+`_tarn/v1/indexes/<index_id>/index-meta.json`。构建与查询推导同一个 key，不需要
+给 Mount 增加索引引用。重建通过 CAS 更新这个 JSON 切换索引代，保持计划捕获的
+Mount revision 不变；同路径删除重建仍由 binding 区分。构建中的状态不写成当前
+可查询的半份 segment 清单。
 
 | 信息 | 权威位置 | 原因 |
 | --- | --- | --- |
@@ -133,15 +133,18 @@ cluster_routing 见第 8.4 节，不再生成独立路由产物。解析元数�
 字节布局（见 §6.4 与 §5 的布局表），固定格式测试样本随其落地。
 
 整代绑定由 index meta 保存。孤立 .tidx 可检查结构和解码，但查询表时还须验证外部
-源绑定、共享参数、路由与覆盖。本节仍是尚未实现的第一版设计，不表示现有 reader
-已经支持这些产物。
+源绑定、共享参数、路由与覆盖。记录本身由索引构建的发布阶段写入
+（`tarn-index-build::meta`，`meta_version` 1：即下述布局，u64 长度与快照 id 使用
+十进制字符串、字节确定性、segment 描述符的 footer 提示取自校验过的 trailer）；消费
+它的查询侧仍是后续的 ANN 接入（§15 第三期），因此除构建侧校验外，这些描述符仍不
+表示现有 reader 已经支持这些产物。
 
 JSON 的逻辑结构如下，尖括号字符串为示意值：
 
 ~~~json
 {
   "meta_version": 1,
-  "index_id": "<uuid>",
+  "index_id": "<mount path key component>",
   "index_generation": "<uuid>",
   "binding": {
     "source_name": "<source name>",
@@ -1067,13 +1070,20 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
 
 ### 9.2 端到端检索流水线
 
-1. **固定 meta 并编译完整谓词。** 新鲜解析并固定本次请求的 Source/Mount 记录与
-   源快照，再读取一份完整 index-meta.json。信任任何索引覆盖之前，先将
+[查询设计](search.zh-CN.md) §5 定义基于规则的 planner，§14 定义 ANN 执行及
+请求级回退。默认 `exact` 模式直接使用 `Scan`，不读取索引产物；显式 `auto` 模式
+根据绑定和能力检查选择 `Scan` 或 `Ann`，不引入成本模型。`Ann` 计划内的
+`scan_files` 补齐同一固定快照的覆盖，不另设 `Hybrid` 计划或请求模式。首个纯向量
+实现对带过滤的查询使用 `Scan`，直到能在候选截断前执行完整标量谓词。以下流水线
+描述 ANN 路径及后续标量、缓存扩展。
+
+1. **绑定查询并固定 meta。** 新鲜解析并固定本次请求的 Source/Mount 记录与源快照，
+   绑定并校验请求（包括完整类型化标量 AST），再读取一份完整 index-meta.json。
+   信任任何索引覆盖之前，先将
    source_name/source_revision、mount_path/mount_revision 与请求 view 比较；
    不得让过期 catalog 缓存掩盖配置变化。不匹配时禁用 ANN，扫描本次请求独立固定的
    快照；解析失败保持既有错误。还需核对源/表身份、schema、删除语义、向量配置及
-   整代覆盖。编译完整的类型化标量
-   AST；无效查询仍由编译器拒绝。经验证的零索引行代跳过 ANN 步骤 2–6，只执行
+   整代覆盖。经验证的零索引行代跳过 ANN 步骤 2–6，只执行
    声明的补扫。非空代中，索引无法精确执行的谓词走第 10 章完整快照回退；否则按
    描述符和身份读取、验证不可变 training 产物，并验证内联路由和完整 ordinal 划分。不得重新读取
    current meta 来替换固定代的任何部分。
@@ -1082,8 +1092,9 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
    nprobe 个 global_cluster_id。L2 最小化平方距离，等价于最大化
    2*dot(q,c)-dot(c,c)，通常不能只最大化 dot(q,c)；IP 与 cosine 使用各自声明
    的训练及选簇规则。
-   nprobe 统计逻辑簇，不统计 segment 或 Chunk。高选择性过滤可促使扩大探测簇数，
-   但不保证全局精确召回。局部 ClusterEquality 在所属 segment 元数据载入后使用。
+   nprobe 统计逻辑簇，不统计 segment 或 Chunk。首版保持计划中的探测数量，即使
+   候选不足也不自动扩大。面向高选择性过滤的自适应探测属于后续策略，且不保证
+   全局精确召回。局部 ClusterEquality 在所属 segment 元数据载入后使用。
 3. **路由并打开所属 segment。** 按第 8.4 节计算选中簇的 ordinal，跳过已声明
    为空的分区，按 ordinal 分组。其余每个 TIDX 只打开一次，按第 3.5 节核对
    UUID、长度、training_id、本地质心/旋转及算术目录映射；校验局部条目后跳过
@@ -1105,13 +1116,13 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
    改变冻结分区数会改变该预算的实际召回行为，需要基准验证。候选保留
    segment、chunk、local_id 和估计分数。
 7. **回表精排与合并。** 经 segment 局部 FileManifest 解析候选 ParquetLocator，
-   按源文件身份、RowGroup、Page 合并原始向量与投影读取，不能只凭 segment 局部
+   按源文件身份、RowGroup、Page 合并原始向量读取，不能只凭 segment 局部
    file_id 跨段分组。用扫描路径相同的 metric
-   和数值规则重算分数，再跨 segment 并与 scan_files 的精确结果合并，输出最终 k
-   条。触发完整快照回退时，放弃本次混合计算和其全部候选，包括可能被再次计数的
-   已完成补扫结果。
+   和数值规则重算分数，再跨 segment 并与 scan_files 的精确结果合并。只为最终 k
+   行读取 ID 与投影字段。触发完整快照回退时，放弃本次 ANN 执行及其全部候选，
+   包括可能被再次计数的已完成补扫结果。
 
-第一版混合路径对 ANN 候选进行原始向量精排，使其分数与扫描结果可比。
+第一版 ANN 路径对候选进行原始向量精排，使其分数与扫描结果可比。
 candidate_limit 和 nprobe 的扩大只改变候选召回；未进入候选集的行仍可能遗漏，
 精排不会把近似检索变成全局精确 Top-K。现有 RaBitQ 内核没有可用于安全剪枝的
 误差界，不能据“估计误差应当很小”跳过必要回表。精确查询继续走现有扫描路径。
@@ -1183,6 +1194,13 @@ buffer 借给调用方。默认 Bytes 解码会分配并读取，磁盘命中不
    本次发布尝试结束为 conflict。新发布计划必须重新核对配置、快照和覆盖关系；
    不能刷新令牌后继续自动覆盖循环。
 
+   已由 tarn-index-build::publish（2026-11）实现，顺序为 intent → 门禁 → CAS →
+   result：不可变的 publish intent 在写入前绑定候选长度/CRC32C 与原始条件；result
+   记录在确定性成功后落盘；不明确的 CAS 按当前 meta 核对（候选字节精确相等即确认
+   成功；当前是另一代则结果不可证；create 条件下 meta 缺失是可证的可重试失败，
+   replace 条件下则是令牌已死的冲突），携带既有 intent 的 resume 重试仍失败时报告
+   未知——崩溃窗口使最初尝试的历史无法证明。
+
 Source/Mount 检查与 index-meta CAS 涉及不同对象。最终检查到 CAS 之间发生配置
 变化，仍可能让旧 meta 晚到写入；单对象 CAS 无法关闭这个窗口。该 meta 保留旧绑定，
 按新配置解析的查询会拒绝它。取消在检查时被发现，不保证每个 worker 即刻停止。
@@ -1209,11 +1227,14 @@ JSON 的原子替换不是多对象事务，因此所有引用对象必须先完
 | 构建检查发现 Source/Mount revision 改变或记录缺失、删除、重建 | 构建结束为 invalidated；其未发布工作不得复用或发布，按构建清理规则回收 |
 | 构建无法读取当前 Source/Mount 记录 | 重试或报错；不可用状态既不算匹配，也不算确认失效 |
 | 源 Parquet 无法读取或删除语义不受支持 | 返回显式错误，不报告成功的空结果 |
+| 请求取消、deadline 到期或请求资源预算耗尽 | 停止执行，不启动回退扫描 |
 
 失败回退必须保证完整覆盖且不重复计数，不能忽略坏 Chunk 后继续返回部分结果。
 同一源文件可能同时贡献给健康和故障 segment，因此不能只补扫坏 segment 的
 referenced_files 并保留其他候选。第一版重启为完整源扫描；未来若做局部回退，必须
 先从全部 segment 中排除回退文件的贡献，再完整扫描这些文件。
+重启前停止仍在运行的 ANN 和补扫任务，复用已绑定的查询和固定源 view，不重新解析
+catalog；已消耗时间、I/O 和剩余 deadline、资源预算继续累计。
 所有读取和回退沿用查询固定的 meta 与请求快照，不能在错误处理时换入新代的一部分。
 缓存命中、回源、校验失败、拒绝入盘和扫描回退分别记录指标，避免性能退化被隐藏。
 

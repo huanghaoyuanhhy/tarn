@@ -15,8 +15,10 @@ spill 持久化、逐 task 的成功 attempt 选择，以及供 Reduce 绑定的
 以及 Reduce 阶段（§8–§10）：按接受清单对每个 ordinal 执行有界归并、流式组装
 不可变 TIDX 与显式空结果、有界上传与远端回读校验、逐 ordinal 完成记录，以及
 冻结的输出清单。单进程 Driver 以 revision 门禁、协作取消与记录驱动恢复推进全部
-阶段，通过 `tarn index-build` / `tarn index-resume` 暴露。§10 的整代覆盖审计与
-CAS 发布仍属后续阶段；下表分期标注了已落地内容。
+阶段，通过 `tarn index-build` / `tarn index-resume` 暴露。Stage 4（2026-11）落地
+整代校验与 CAS 发布：精确的逐行源身份审计（`audit`）、发布用 index-meta 记录及
+publish intent/result 记录对（`meta`）、以及单条件写发布协议与其核对规则
+（`publish`）。下表分期标注了已落地内容。
 
 ## 1 范围与决策
 
@@ -138,10 +140,10 @@ tidx_staging/<index_generation>/
 
 ## 4 一次解析并保存计划
 
-如果首次配置索引需要更新 Mount，让它引用稳定的 `index_id` 或 meta key，必须在
-捕获计划的 `mount_revision` 之前完成这次更新。允许此时还没有已发布的 generation，
-查询先走扫描路径。构建和发布阶段不再修改 Mount 来挂接索引或切代，否则会立即让
-已保存的绑定失效。
+首版推导 `index_id = MountPath::key_component()`，构建与查询共用稳定的发布 key
+`_tarn/v1/indexes/<index_id>/index-meta.json`，不需要修改 Mount 来挂接索引。
+尚无已发布 generation 时查询走扫描路径。构建与发布保持 Mount 不变，避免挂接或
+切代使已保存的 `mount_revision` 失效；同路径删除重建由 binding 区分。
 
 为输入计划解析一次 Mount、Source、表元数据和目标快照，保存：
 
@@ -616,6 +618,19 @@ meta 的 `indexed_files` 项包含十进制 u64 字符串 `indexed_row_count`，
 这份完整行审计是发布门槛。查询验证固定 meta、完整 ordinal 映射及实际载入的本地元数据
 和 payload；不会读取全部未选中 segment 来重复构建器的源行审计。
 
+已实现的审计（`tarn-index-build::audit`，2026-11）把逐行身份比较做到精确：对每个
+ordinal，先把接受清单命名的 spill 记录（其描述符先重新核验长度、CRC32C、头部绑定
+与记录数，才允许信任其身份）流入 `TAUD` v1 固定宽度身份记录的有界外部排序；再把
+segment 的 chunk payload 按同样方式流入（每个 payload 的 checksum 重新核验；簇目录
+的全局 id、文件清单与计划的一致性、以及每个 locator 的边界在使用前全部检查）；最后
+两条流在 `(input_file_id, physical_row_offset)` 上按序归并比较，全局簇 id 作为
+payload：要求完全相等、任一侧无重复、簇归属一致。审计不读源 Parquet——它的 worker
+不持有 Source store，与 Reduce 同一契约；被整文件回退排除的行不进入任何一侧，正是
+Reduce 归并所用的过滤。内存由 `AuditBudget` 的 runs 界定（与 Map、Reduce 预算同一
+driver 层形态）；倾斜的 ordinal 与空的 ordinal 用同样的工作集完成审计。显式空的
+ordinal 必须审计为零条被接受记录。校验阶段在并发预算下派发各 ordinal 的审计并允许
+逐 ordinal 重试；失败、取消、失效或产物无法重新核验都会在发布之前终止构建。
+
 输出覆盖率、回退原因、簇大小分布、产物大小、I/O、资源峰值及训练诊断报告。抽样
 ANN 查询与精确扫描 oracle 比较，将召回质量与结构正确性分开评估。是否每次构建
 强制质量门槛属于策略，不是 RaBitQ 或固定 `nprobe` 自动提供的保证。
@@ -653,24 +668,50 @@ Catalog 读取失败沿用请求解析的错误策略，不能静默用旧 bindi
 是否取消旧表快照的构建或追加新构建，属于独立的新鲜度策略；两者都不能把旧产物
 改标成新快照。Source/Mount revision 失效是强制规则，不属于这项可选的快照策略。
 
-查询固定完整 meta，加载共享参数，全局选簇后计算所属 ordinal。只跳过显式空分区
-或已加载目录中证实为空的簇；缺失映射属于错误。
+[查询设计](search.zh-CN.md) §5 定义基于规则的访问规划，§14 定义 ANN 执行。
+默认 `exact` 请求使用 `Scan`；显式 `auto` 请求在绑定和能力满足时可选择 `Ann`。
+不引入成本模型或独立的 `Hybrid` 计划：`Ann` 内的 `scan_files` 补齐同一快照的
+覆盖。查询只消费已发布 meta，不读取 `completed-outputs.json` 或其他构建记录。
+
+ANN 查询固定完整 meta，加载共享参数，全局选簇后计算所属 ordinal。只跳过显式
+空分区或已加载目录中证实为空的簇；缺失映射属于错误。
 Segment-local 的 ClusterEquality 汇总本文件内各个完整簇；加载所属 segment 的
 元数据后，可以按正确的谓词规则裁剪整个簇。它不是打开这些 segment 前就可用的
 全局摘要；更早执行剪枝需要另有明确可用的完整摘要。
 
-候选截断前执行完整标量谓词。第一版候选策略可在各参与 segment 保留有界的
-`candidate_limit >= k`，回表精排后与 `scan_files` 结果合并。这是候选预算策略，
-不是每个 segment 独立训练；布局变化对召回的影响仍需测量。精排不能找回未访问簇
-或此前已丢弃的候选。
+候选截断前执行完整标量谓词；当前纯向量产物对带过滤的查询使用完整扫描。
+第一版候选策略在各参与 segment 保留有界的 `candidate_limit >= k`，回表精排后
+与 `scan_files` 结果合并。这是候选预算策略，
+不是每个 segment 独立训练；精排前不按估计分数做全局截断。布局变化对召回的影响
+仍需测量。精排不能找回未访问簇或此前已丢弃的候选。
 
-第一版中，必需索引产物或精确过滤能力不可用时，本次请求丢弃全部 ANN 候选并完整
-扫描固定源快照。损坏 segment 可能与健康 segment 引用相同源文件，单独扫描它的
-引用文件会与其他贡献重叠。局部回退需要按源文件身份显式跨 segment 排除，后续再做。
+第一版中，必需索引产物或精确过滤能力不可用时，本次请求丢弃全部 ANN 候选及补扫
+结果，完整扫描固定源快照。损坏 segment 可能与健康 segment 引用相同源文件，
+单独扫描它的引用文件会与其他贡献重叠。局部回退需要按源文件身份显式跨 segment
+排除，后续再做。
 缺少可选粗筛统计可以直接跳过该项优化。
+取消、deadline 到期、请求资源耗尽及源数据读取失败保持停止或报错语义，不再次启动扫描。
+回退复用已绑定查询和固定源 view，不刷新 catalog、快照或查询预算。
 
 发布时不立即删除旧代或孤立上传对象。回收需要考虑活动构建、在途读者和缓存的旧
 meta；自动删除启用前应另行定义保留与 GC 策略。
+
+已实现的发布（`tarn-index-build::publish` + `meta`，2026-11）冻结了剩余选择。候选
+meta 是确定性 JSON 记录（`meta_version` 1，TIDX §1.4 的布局，u64 长度与快照 id 用
+十进制字符串；`object_identity` 沿用规范 URI，与 segment `FileManifest` 的内容身份
+约定一致）——不含时间戳，因此恢复后的构建重新推导出逐字节相同的候选，核对时比较
+内容而非仅比较 id。发布顺序为 intent → 门禁 → CAS → result：发布意图
+（`builds/<plan>/publish-intent.json`，不可变 `create_new`）绑定候选的长度与
+CRC32C 及逐字原始条件；driver 在写入前重新运行 §4.1 门禁；CAS 对首次发布用
+`create_new`，对替换用捕获 token 的 `compare_and_swap`；结果记录
+（`publish-result.json`）在确定性成功之后落盘。判定明确且绝不通过刷新修复：同一
+次调用内新建 intent 下的 `ConditionNotMatch` 是冲突（判定权威）；而携带既有 intent
+的 resume 重试仍然失败时报告未知——崩溃窗口使当前 generation 无法证明最初尝试的
+历史。后端故障不明确时按当前 meta 核对：候选字节精确相等即确认成功；当前是另一代
+则结果不可证；create 条件下 meta 缺失是可证的可重试失败，replace 条件下则是
+token 已死的冲突；核对读取也无法回答时保持未知。被新代替换的构建通过自己的
+result 记录保留自己的历史，且绝不覆盖胜出方；重复 resume 重新推导相同候选，
+不改变任何状态。
 
 ## 12 恢复、回收与资源计账
 
@@ -689,6 +730,7 @@ meta；自动删除启用前应另行定义保留与 GC 策略。
 | Reduce 未完成 | 从其接受清单重试，分配新 segment UUID/key |
 | 最终对象已上传并记录 | 重新核对绑定后复用，不重新训练 |
 | CAS 冲突 | 保留已发布状态并报告冲突，不刷新 token 后覆盖 |
+| 不明确 CAS 或响应丢失导致发布结果不可证 | resume 时以 intent + 当前 meta 核对；报告未知而非伪报成败；绝不覆盖以求确定 |
 
 进度可区分 planned、sampling、training、mapping、reducing、validating、publishing，
 以及 published/invalidated/failed/conflict/cancelled 结果。重启时核对进度、真实产物
@@ -769,8 +811,13 @@ JSON schema（版本 1）、本地排序 run 格式（`TRUN` v1、固定宽度�
 名次即本地 id，URI 兼作内容身份），以及 ReduceBudget 旋钮（`max_run_bytes`、
 `merge_read_buffer_bytes`、`max_fan_in`、`upload_chunk_bytes`、
 `upload_concurrency`、`temp_dir`、`check_every_parts` —— 默认值已文档化，
-driver 层）。仍未决：默认值之外的实测预算、质量门槛、保留窗口、整代覆盖审计
-与发布 API。
+driver 层）。Stage-4 实现冻结了它的份额：审计 run 格式（`TAUD` v1，12 字节固定
+宽度身份记录，可丢弃本地磁盘）与 `AuditBudget` 旋钮（`max_run_bytes`、
+`run_buffer_bytes`、`max_fan_in`、`temp_dir`、`check_every_objects`）、index-meta
+JSON schema（`meta_version` 1，确定性字节）、publish intent/result 记录 schema
+（版本 1）及其对象键、判定分类（`published`/`conflict`/`unknown`，含新建 intent 与
+resume 的区分），以及 §11 的核对规则。仍未决：默认值之外的实测预算、质量门槛、
+保留窗口，以及消费已发布 meta 的 ANN 查询路径。
 
 ## 15 实现分期与验收条件
 
@@ -781,7 +828,7 @@ driver 层）。仍未决：默认值之外的实测预算、质量门槛、保�
 | 阶段 | 交付内容 | 验收条件 |
 | --- | --- | --- |
 | 1. 规划与格式（2026-11 已实现） | 参数规划、不可变身份、静态路由、训练/spill 编码，以及最小纯向量 TIDX 读写 —— 已在 `tarn-index` 交付（`plan`、`routing`、`identity`、`training`、`spill`、`tidx` 模块），fixtures 提交于 `tests/fixtures/`，第一期实验结果见 `crates/tarn-index/docs/feasibility.md` | 读写 fixtures、损坏/截断检查；覆盖任意支持维度、溢出、空代/分区/簇；明确标量能力声明与未知版本处理 |
-| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 —— Stage 0→1 链路（2026-11）、Map 阶段（2026-11）与直到冻结输出清单的 Reduce 阶段（2026-11）已在 `tarn-index-build` 实现：有预算的 row-group 采样、带 seed 的训练器、冻结训练产物 + 逐 attempt 完成记录、冻结的整文件 Map 分配、一次全量扫描与有界 spill 持久化、基于持久记录的逐 task attempt 选择、不可变接受清单，以及 Reduce——按接受清单对每个 ordinal 的有界归并、流式组装不可变 TIDX 与显式空结果、带 worker 侧有界回读的有界上传、逐 ordinal 完成记录与冻结输出清单；全部由单进程 Driver（revision 门禁、有界周期检查、协作取消、记录驱动恢复）推进，根二进制提供 `tarn index-build`/`tarn index-resume`；整代覆盖审计与 CAS 发布仍待实现 | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化与 CAS 冲突正确；倾斜且大于内存的 segment 仍可有界完成 |
+| 2. 单进程完整构建 | 有预算的采样/训练、Map 持久 Spill、接受清单、有界 Reduce、校验与 CAS，以及持久边界恢复 —— Stage 0→1 链路（2026-11）、Map 阶段（2026-11）与直到冻结输出清单的 Reduce 阶段（2026-11）已在 `tarn-index-build` 实现：有预算的 row-group 采样、带 seed 的训练器、冻结训练产物 + 逐 attempt 完成记录、冻结的整文件 Map 分配、一次全量扫描与有界 spill 持久化、基于持久记录的逐 task attempt 选择、不可变接受清单，以及 Reduce——按接受清单对每个 ordinal 的有界归并、流式组装不可变 TIDX 与显式空结果、带 worker 侧有界回读的有界上传、逐 ordinal 完成记录与冻结输出清单——以及 Stage 4：整代校验（产物重新核验、精确的逐行 spill↔locator 身份审计）与 index meta 的 CAS 发布（publish intent/result 记录及其核对规则）——全部由单进程 Driver（revision 门禁、有界周期检查、协作取消、记录驱动恢复）推进，根二进制提供 `tarn index-build`/`tarn index-resume` | 固定小快照每条合格行恰好一个 locator；末尾回退、重复 attempt、进程重启、revision 变化、CAS 冲突与不可证的发布结果均正确；倾斜且大于内存的 segment 仍可有界完成 |
 | 3. ANN 查询接入 | Meta 绑定、选簇、算术路由、Chunk 读取/缓存、RaBitQ 候选、Parquet 精排与补扫合并 | 与扫描 oracle 比较行身份、精排与回退；召回单独报告；产物损坏、绑定过期或不支持谓词时丢弃全部 ANN 并完整扫描固定快照 |
 | 4. 标量过滤 | 完整字典、Dense postings、NULL/NaN 掩码、三值谓词执行和可选簇剪枝 | 候选截断前执行完整谓词并做差分验收；高基数数据按实际 payload 和内存预算处理，能力降级显式声明 |
 | 5. 多机与性能 | 将已有 task 契约运行在多机上，优化有界调度/传输及实测热点 | 跨机重试/崩溃保持唯一覆盖与不可变输出；测量吞吐、请求数、I/O 放大、尾延迟和资源峰值 |

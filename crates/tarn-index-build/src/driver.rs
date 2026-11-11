@@ -40,19 +40,22 @@ use tarn_storage::opendal::ObjectStore;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
+use crate::audit::{AuditBudget, AuditWorker};
 use crate::manifest::{AcceptedManifest, accepted_manifest_key, accepted_prefix};
 use crate::map::{
     MapAssignment, MapAttemptSuccess, MapBudget, MapRouting, MapTaskAssignment, MapTaskRecord,
     MapWorker, map_assignment_key, map_record_key, map_results_prefix, verify_spill_part,
 };
+use crate::meta::{IndexMeta, MetaSegmentInput};
 use crate::plan::{
     BuildPlanRecord, CapturedPlan, IndexBuildConfig, IndexBuildService, InvalidationReason,
     PlanError, PlanValidity, Recovery,
 };
+use crate::publish::{PublicationOutcome, attempt_publication};
 use crate::reduce::{
-    OutputsManifest, ReduceAttemptSuccess, ReduceBudget, ReduceOutcome, ReduceTaskRecord,
-    ReduceWorker, completed_outputs_key, reduce_ordinal_prefix, reduce_record_key,
-    verify_segment_envelope,
+    AcceptedOutput, OutputsManifest, ReduceAttemptSuccess, ReduceBudget, ReduceFileCount,
+    ReduceOutcome, ReduceTaskRecord, ReduceWorker, SegmentTailInfo, completed_outputs_key,
+    reduce_ordinal_prefix, reduce_record_key, verify_segment_envelope,
 };
 use crate::resolve::BuildResolver;
 use crate::sampling::{SampleBudget, SampleError, sample_vectors};
@@ -72,6 +75,8 @@ pub struct DriverConfig {
     pub map_budget: MapBudget,
     /// The Reduce stage's merge/upload budgets.
     pub reduce_budget: ReduceBudget,
+    /// The generation-wide validation audit's sort/merge budgets.
+    pub audit_budget: AuditBudget,
     /// Whole files per Map task for the frozen assignment (design §7: tasks
     /// own disjoint sets of whole files). Recorded in the assignment record;
     /// a resumed build reuses the persisted assignment regardless of this
@@ -93,6 +98,7 @@ impl Default for DriverConfig {
             sample_budget: SampleBudget::default(),
             map_budget: MapBudget::default(),
             reduce_budget: ReduceBudget::default(),
+            audit_budget: AuditBudget::default(),
             map_files_per_task: 4,
             max_stage_attempts: 3,
             max_stage_concurrency: 1,
@@ -109,6 +115,7 @@ impl DriverConfig {
         self.sample_budget.validate(plan.dimension)?;
         self.map_budget.validate(plan.dimension)?;
         self.reduce_budget.validate(plan)?;
+        self.audit_budget.validate()?;
         if self.map_files_per_task == 0 {
             return Err("map_files_per_task must be positive".to_owned());
         }
@@ -131,6 +138,21 @@ pub struct SegmentSummary {
     pub key: String,
     pub length: u64,
     pub total_vectors: u64,
+}
+
+/// One nonempty ordinal's fully validated segment facts: what the
+/// publication meta needs beyond the summary — the footer placement the
+/// freshly checked envelope pinned, and the contributing files whose
+/// identities the meta lists as the segment's references.
+#[derive(Clone, Debug, PartialEq)]
+struct SegmentDetail {
+    ordinal: u32,
+    segment_id: String,
+    key: String,
+    length: u64,
+    footer_offset: u64,
+    footer_len: u64,
+    files: Vec<ReduceFileCount>,
 }
 
 /// The identity triple every outcome reports, plus the observed build
@@ -171,6 +193,32 @@ pub enum BuildState {
         empty_ordinals: Vec<u32>,
         sample: Option<SampleSummary>,
     },
+    /// The complete generation passed the whole-generation validation and
+    /// its index meta is visible through the original CAS condition: the
+    /// publication boundary of design §11. `created` distinguishes a first
+    /// publication (create-on-absent) from a token replacement.
+    Published {
+        manifest_id: String,
+        training_id: Option<String>,
+        actual_routing: Option<(u32, u32)>,
+        indexed_files: u32,
+        indexed_rows: u64,
+        scan_files: u32,
+        segments: Vec<SegmentSummary>,
+        empty_ordinals: Vec<u32>,
+        sample: Option<SampleSummary>,
+        created: bool,
+    },
+    /// The index-meta CAS lost to another writer. The winning generation is
+    /// preserved untouched; the original condition was never refreshed and
+    /// this build never overwrites (design §11). Artifacts stay in place.
+    PublishConflict,
+    /// The publication's outcome is not provable from the durable evidence:
+    /// the CAS ended ambiguously and the current meta neither carries this
+    /// candidate nor answers the reconciliation read. No retry may refresh
+    /// the token or overwrite another generation (§11); a resume
+    /// reconciles again from the persisted intent.
+    PublishUnknown { detail: String },
     /// The §4.1 gate observed a revision change; the build is terminal and
     /// late results were refused. Artifacts stay in place for reclamation.
     Invalidated {
@@ -529,7 +577,8 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
 
     /// The drive loop for one recovered build: acquire the in-process
     /// guard, validate the configuration, then run the implemented chain
-    /// plan → training → Map → Reduce.
+    /// plan → training → Map → Reduce → whole-generation validation → CAS
+    /// publication.
     async fn drive(
         &self,
         plan: BuildPlanRecord,
@@ -546,7 +595,16 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 match self.map_stage(&plan, &source, &state, &training).await? {
                     MapEnd::Terminal(state) => Ok(build_outcome(&plan, state)),
                     MapEnd::Complete(manifest) => {
-                        self.reduce_stage(&plan, &state, &manifest, &training).await
+                        let reduced = self
+                            .reduce_stage(&plan, &state, &manifest, &training)
+                            .await?;
+                        if !matches!(reduced.state, BuildState::ReduceComplete { .. }) {
+                            return Ok(reduced);
+                        }
+                        // Stage 4 (design §3, §10–§11): the generation-wide
+                        // validation and the CAS publication of the index meta.
+                        self.validate_stage(&plan, &state, &manifest, &training)
+                            .await
                     }
                 }
             }
@@ -943,9 +1001,19 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 )
                 .await
             {
-                Ok(segments) => {
+                Ok(details) => {
                     self.write_status(plan, "reduce", "completed", 0, None)
                         .await;
+                    let segments = details
+                        .iter()
+                        .map(|detail| SegmentSummary {
+                            ordinal: detail.ordinal,
+                            segment_id: detail.segment_id.clone(),
+                            key: detail.key.clone(),
+                            length: detail.length,
+                            total_vectors: detail.files.iter().map(|file| file.rows).sum(),
+                        })
+                        .collect::<Vec<SegmentSummary>>();
                     return Ok(build_outcome(
                         plan,
                         Self::reduce_complete_state(
@@ -995,7 +1063,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                     )
                     .await
                 {
-                    Ok(()) => {
+                    Ok(_) => {
                         tracing::info!(
                             plan = %plan.plan_id,
                             ordinal,
@@ -1117,6 +1185,505 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             plan,
             Self::reduce_complete_state(manifest, training, training_id, routing, &segments),
         ))
+    }
+
+    /// The whole-generation validation stage (design §3 Stage 4, §10): every
+    /// referenced artifact's identity binding, length and checksum
+    /// re-verified fresh from the store, the frozen output list re-derived
+    /// from its records, and the exact per-row source identity audit over
+    /// accepted spills versus final TIDX locators. Only a fully validated
+    /// generation reaches the publication stage; anything else — failure,
+    /// cancellation, invalidation, an uncertain artifact — stops before it.
+    ///
+    /// The evidence rules reuse Reduce's trusted verification where it
+    /// exists (the worker's full payload readback, the driver's envelope
+    /// recheck) and add what only publication can prove: the exact
+    /// spill-record ↔ locator identity match per ordinal.
+    async fn validate_stage(
+        &self,
+        plan: &BuildPlanRecord,
+        state: &ObjectStore,
+        manifest: &AcceptedManifest,
+        training: &AcceptedTraining,
+    ) -> Result<BuildOutcome, DriverError> {
+        self.write_status(plan, "validating", "in_progress", 0, None)
+            .await;
+        if let Err(stop) = self.gate(plan).await {
+            return Ok(build_outcome(
+                plan,
+                self.gate_outcome(plan, "validating", stop, 0).await,
+            ));
+        }
+
+        // The training artifact, re-verified independently: the record the
+        // build accepted re-read fresh, its artifact re-read and
+        // re-checksummed, its bindings re-parsed (design §3: "verify that
+        // every Reduce result used the same accepted manifest, training and
+        // finalized plan").
+        if let Err(reason) = self.verify_training_artifact(state, plan, training).await {
+            self.write_status(plan, "validating", "failed", 0, Some(reason.clone()))
+                .await;
+            return Ok(build_outcome(
+                plan,
+                BuildState::Failed {
+                    stage: "validating",
+                    attempts: 0,
+                    reason,
+                },
+            ));
+        }
+
+        // The frozen output list: the Reduce stage's durable endpoint and
+        // the audit's binding. Its records are re-read, re-accepted
+        // (envelope recheck) and the content re-derived — the same
+        // validation recovery runs, so a resumed validation sees exactly
+        // what a first pass saw.
+        let Some(outputs) = self.load_completed_outputs(state, plan).await? else {
+            let reason = "the frozen output list is missing; the Reduce stage's endpoint is \
+                          absent and nothing can be validated or published"
+                .to_owned();
+            self.write_status(plan, "validating", "failed", 0, Some(reason.clone()))
+                .await;
+            return Ok(build_outcome(
+                plan,
+                BuildState::Failed {
+                    stage: "validating",
+                    attempts: 0,
+                    reason,
+                },
+            ));
+        };
+        let training_id = training.training_id();
+        let routing = training.actual_routing.map(|(k, s)| MapRouting {
+            num_clusters: k,
+            num_segments: s,
+        });
+        let details = match self
+            .validate_outputs(
+                state,
+                plan,
+                manifest,
+                training_id.as_deref(),
+                routing,
+                &outputs,
+            )
+            .await
+        {
+            Ok(details) => details,
+            Err(reason) => {
+                self.write_status(plan, "validating", "failed", 0, Some(reason.clone()))
+                    .await;
+                return Ok(build_outcome(
+                    plan,
+                    BuildState::Failed {
+                        stage: "validating",
+                        attempts: 0,
+                        reason,
+                    },
+                ));
+            }
+        };
+
+        // The per-ordinal source-row identity audit: accepted spill records
+        // versus final locators, exact match per ordinal. A count-only
+        // generation-wide check cannot catch a duplicate paired with an
+        // omission; this can.
+        if let Err(stop) = self
+            .dispatch_audit_ordinals(plan, state, manifest, training, &outputs)
+            .await
+        {
+            return Ok(build_outcome(
+                plan,
+                self.gate_outcome(plan, "validating", stop, 0).await,
+            ));
+        }
+
+        self.write_status(plan, "validating", "completed", 0, None)
+            .await;
+        self.publish_stage(plan, state, manifest, training, &outputs, &details)
+            .await
+    }
+
+    /// Dispatch the per-ordinal identity audits through a `JoinSet` under
+    /// the concurrency budget. The audit is read-only over immutable
+    /// artifacts: a retry re-runs the same ordinal with fresh local runs
+    /// and no new identities. An invalidated or cancelled audit is terminal
+    /// for the build; an ordinal that exhausts its budget fails the stage.
+    /// Returns the attempts the dispatch consumed; a stop carries the
+    /// stage's stop taxonomy, which the caller maps to the outcome.
+    #[allow(clippy::too_many_lines)] // the dispatch rules, spelled out once
+    async fn dispatch_audit_ordinals(
+        &self,
+        plan: &BuildPlanRecord,
+        state: &ObjectStore,
+        manifest: &AcceptedManifest,
+        training: &AcceptedTraining,
+        outputs: &OutputsManifest,
+    ) -> Result<u32, StageStop> {
+        let Some(routing) = outputs.routing else {
+            // A declared scan-only generation has no ordinals and no
+            // segments; its coverage was validated above from the empty
+            // output list and the empty plan inputs.
+            return Ok(0);
+        };
+        let training_id = training
+            .training_id()
+            .expect("a routed output list binds training");
+        let selected: HashMap<u32, AcceptedOutput> = outputs
+            .outputs
+            .iter()
+            .map(|output| (output.ordinal, output.clone()))
+            .collect();
+        let mut pending: VecDeque<u32> = (0..routing.num_segments).collect();
+        let mut used: HashMap<u32, u32> = HashMap::new();
+        let mut set: JoinSet<(u32, Result<u64, StageStop>)> = JoinSet::new();
+        let mut running = 0usize;
+        let mut attempts_used = 0u32;
+        loop {
+            while running < self.config.max_stage_concurrency {
+                let Some(ordinal) = pending.pop_front() else {
+                    break;
+                };
+                if let Err(stop) = self.gate(plan).await {
+                    set.abort_all();
+                    return Err(stop);
+                }
+                let count = used.entry(ordinal).and_modify(|c| *c += 1).or_insert(1);
+                let worker = AuditWorker {
+                    plan: plan.clone(),
+                    state: state.clone(),
+                    manifest: Arc::new(manifest.clone()),
+                    training_id: training_id.clone(),
+                    ordinal,
+                    output: selected.get(&ordinal).cloned(),
+                    budget: self.config.audit_budget.clone(),
+                    checkpoint: Arc::new(RevisionCheckpoint {
+                        service: Arc::clone(&self.service),
+                        plan: plan.clone(),
+                        check_every: self.config.audit_budget.check_every_objects,
+                        calls: AtomicU32::new(0),
+                        cancel: Arc::clone(&self.cancel),
+                    }),
+                };
+                set.spawn(async move {
+                    let result = worker.run().await;
+                    (ordinal, result)
+                });
+                running += 1;
+                attempts_used += 1;
+                let _ = count;
+            }
+            if running == 0 {
+                break;
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            running -= 1;
+            let (ordinal, result) = match joined {
+                Ok(pair) => pair,
+                Err(err) => {
+                    set.abort_all();
+                    return Err(StageStop::Failed(format!("audit worker failed: {err}")));
+                }
+            };
+            match result {
+                Ok(rows) => {
+                    tracing::info!(
+                        plan = %plan.plan_id,
+                        ordinal,
+                        rows,
+                        "ordinal's source-row identity audit passed"
+                    );
+                }
+                Err(StageStop::Invalidated(reason)) => {
+                    set.abort_all();
+                    return Err(StageStop::Invalidated(reason));
+                }
+                Err(StageStop::Cancelled) => {
+                    set.abort_all();
+                    return Err(StageStop::Cancelled);
+                }
+                Err(StageStop::Failed(detail)) => {
+                    tracing::warn!(
+                        plan = %plan.plan_id,
+                        ordinal,
+                        detail = %detail,
+                        "ordinal identity audit failed"
+                    );
+                    let used_count = used.get(&ordinal).copied().unwrap_or(0);
+                    if used_count >= self.config.max_stage_attempts {
+                        set.abort_all();
+                        return Err(StageStop::Failed(format!(
+                            "ordinal {ordinal}'s identity audit failed after {used_count} \
+                             attempts: {detail}"
+                        )));
+                    }
+                    pending.push_back(ordinal);
+                }
+            }
+        }
+        Ok(attempts_used)
+    }
+
+    /// Re-verify the frozen training artifact end to end: the accepted
+    /// attempt's record re-read fresh, its artifact re-read, re-checksummed
+    /// and re-parsed against the plan. The training stage's own acceptance
+    /// did this once; the publication gate does it again because only the
+    /// store's current bytes count.
+    async fn verify_training_artifact(
+        &self,
+        state: &ObjectStore,
+        plan: &BuildPlanRecord,
+        training: &AcceptedTraining,
+    ) -> Result<(), String> {
+        let key = training_record_key(&plan.index_id, &plan.plan_id, training.record.attempt);
+        let Some(bytes) = state
+            .read_plain(&key)
+            .await
+            .map_err(|err| err.to_string())?
+        else {
+            return Err(format!(
+                "the accepted training record `{key}` is missing from the store"
+            ));
+        };
+        let record: TrainingRecord = serde_json::from_slice(&bytes)
+            .map_err(|err| format!("the training record `{key}` is corrupt: {err}"))?;
+        if record != training.record {
+            return Err(format!(
+                "the training record at `{key}` differs from the attempt the build accepted"
+            ));
+        }
+        self.accept_record(state, plan, &record)
+            .await
+            .map(|_| ())
+            .map_err(|failure| failure.0)
+    }
+
+    /// The publication stage (design §11, TIDX design §9.4): construct the
+    /// complete index meta from the validated facts, persist the publish
+    /// intent binding the candidate and the original condition, re-run the
+    /// §4.1 gate immediately before the CAS, then publish through exactly
+    /// one conditional write with the condition captured at build start.
+    /// A conflict preserves the winner; an ambiguous ending is reported as
+    /// unknown and never resolved by refreshing or overwriting.
+    #[allow(clippy::too_many_lines)] // the publication rules, spelled out once
+    async fn publish_stage(
+        &self,
+        plan: &BuildPlanRecord,
+        state: &ObjectStore,
+        manifest: &AcceptedManifest,
+        training: &AcceptedTraining,
+        outputs: &OutputsManifest,
+        details: &[SegmentDetail],
+    ) -> Result<BuildOutcome, DriverError> {
+        self.write_status(plan, "publishing", "in_progress", 0, None)
+            .await;
+        if let Err(stop) = self.gate(plan).await {
+            return Ok(build_outcome(
+                plan,
+                self.gate_outcome(plan, "publishing", stop, 0).await,
+            ));
+        }
+        let meta = match Self::construct_meta(plan, manifest, training, outputs, details) {
+            Ok(meta) => meta,
+            Err(reason) => {
+                self.write_status(plan, "publishing", "failed", 0, Some(reason.clone()))
+                    .await;
+                return Ok(build_outcome(
+                    plan,
+                    BuildState::Failed {
+                        stage: "publishing",
+                        attempts: 0,
+                        reason: format!("the publication candidate cannot be built: {reason}"),
+                    },
+                ));
+            }
+        };
+        if let Err(reason) = meta.validate(plan, training.actual_routing) {
+            let reason = format!("the constructed index meta fails its own validation: {reason}");
+            self.write_status(plan, "publishing", "failed", 0, Some(reason.clone()))
+                .await;
+            return Ok(build_outcome(
+                plan,
+                BuildState::Failed {
+                    stage: "publishing",
+                    attempts: 0,
+                    reason,
+                },
+            ));
+        }
+        let bytes = match serde_json::to_vec_pretty(&meta) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let reason = format!("the index meta cannot be encoded: {err}");
+                self.write_status(plan, "publishing", "failed", 0, Some(reason.clone()))
+                    .await;
+                return Ok(build_outcome(
+                    plan,
+                    BuildState::Failed {
+                        stage: "publishing",
+                        attempts: 0,
+                        reason,
+                    },
+                ));
+            }
+        };
+
+        // The gate immediately before the CAS (design §11): a change ends
+        // the build as invalidated; a read error does not authorize
+        // publication. The window between this check and the conditional
+        // write is real and acknowledged — Source, Mount and index meta are
+        // separate objects, and the published binding is what lets a later
+        // query reject a late write.
+        if let Err(stop) = self.gate(plan).await {
+            return Ok(build_outcome(
+                plan,
+                self.gate_outcome(plan, "publishing", stop, 0).await,
+            ));
+        }
+        let verdict = match attempt_publication(state, plan, &bytes).await {
+            Ok((verdict, _intent)) => verdict,
+            Err(stop) => {
+                return Ok(build_outcome(
+                    plan,
+                    self.gate_outcome(plan, "publishing", stop, 0).await,
+                ));
+            }
+        };
+        let outcome = match verdict {
+            PublicationOutcome::Published { created } => {
+                self.write_status(plan, "publishing", "published", 0, None)
+                    .await;
+                let summaries = details
+                    .iter()
+                    .map(|detail| SegmentSummary {
+                        ordinal: detail.ordinal,
+                        segment_id: detail.segment_id.clone(),
+                        key: detail.key.clone(),
+                        length: detail.length,
+                        total_vectors: detail.files.iter().map(|file| file.rows).sum(),
+                    })
+                    .collect();
+                BuildState::Published {
+                    manifest_id: manifest.manifest_id.clone(),
+                    training_id: training.training_id(),
+                    actual_routing: training.actual_routing,
+                    indexed_files: u32::try_from(manifest.indexed_files.len())
+                        .expect("file count fits u32"),
+                    indexed_rows: manifest
+                        .indexed_files
+                        .iter()
+                        .map(|file| file.indexed_row_count)
+                        .sum(),
+                    scan_files: u32::try_from(manifest.scan_files.len())
+                        .expect("file count fits u32"),
+                    segments: summaries,
+                    empty_ordinals: outputs
+                        .outputs
+                        .iter()
+                        .filter(|output| matches!(output.outcome, ReduceOutcome::Empty { .. }))
+                        .map(|output| output.ordinal)
+                        .collect(),
+                    sample: Some(training.record.sample.clone()),
+                    created,
+                }
+            }
+            PublicationOutcome::Conflict => {
+                self.write_status(plan, "publishing", "conflict", 0, None)
+                    .await;
+                BuildState::PublishConflict
+            }
+            PublicationOutcome::Unknown { detail } => {
+                self.write_status(plan, "publishing", "unknown", 0, Some(detail.clone()))
+                    .await;
+                BuildState::PublishUnknown { detail }
+            }
+        };
+        Ok(build_outcome(plan, outcome))
+    }
+
+    /// Construct the publication candidate from the validated facts. Every
+    /// input here has already been proven: the accepted manifest's file
+    /// partition, the output list's selected completions, the re-verified
+    /// training descriptor, and each segment's freshly checked envelope
+    /// (which pinned the footer placement the meta references).
+    fn construct_meta(
+        plan: &BuildPlanRecord,
+        manifest: &AcceptedManifest,
+        training: &AcceptedTraining,
+        outputs: &OutputsManifest,
+        details: &[SegmentDetail],
+    ) -> Result<IndexMeta, String> {
+        let total_indexed: u64 = manifest
+            .indexed_files
+            .iter()
+            .map(|file| file.indexed_row_count)
+            .sum();
+        let indexed_rows: Vec<(u32, u64)> = manifest
+            .indexed_files
+            .iter()
+            .map(|file| (file.input_file_id, file.indexed_row_count))
+            .collect();
+        let scan_files: Vec<u32> = manifest
+            .scan_files
+            .iter()
+            .map(|file| file.input_file_id)
+            .collect();
+        // The zero-indexed-vector contract (§5): any generation with no
+        // indexed rows — a scan-only training over an empty pinned input, or
+        // a trained build whose every ordinal came out empty — publishes
+        // without training, routing or segments. Build artifacts may retain
+        // the training result; the published generation omits it.
+        let trained = match &training.record.outcome {
+            TrainingOutcome::Trained {
+                training_id,
+                artifact_key,
+                artifact_len,
+                artifact_crc32c,
+                ..
+            } if total_indexed > 0 => Some((
+                training_id.clone(),
+                artifact_key.clone(),
+                *artifact_len,
+                *artifact_crc32c,
+            )),
+            _ => None,
+        };
+        let routing = training
+            .actual_routing
+            .filter(|_| total_indexed > 0)
+            .map(|(k, s)| MapRouting {
+                num_clusters: k,
+                num_segments: s,
+            });
+        let empty_ordinals: Vec<u32> = outputs
+            .outputs
+            .iter()
+            .filter(|output| matches!(output.outcome, ReduceOutcome::Empty { .. }))
+            .map(|output| output.ordinal)
+            .collect();
+        let segments = details
+            .iter()
+            .map(|detail| MetaSegmentInput {
+                ordinal: detail.ordinal,
+                segment_id: detail.segment_id.clone(),
+                object_key: detail.key.clone(),
+                length: detail.length,
+                footer_offset: detail.footer_offset,
+                footer_len: detail.footer_len,
+                referenced_files: detail.files.iter().map(|file| file.input_file_id).collect(),
+            })
+            .collect::<Vec<MetaSegmentInput>>();
+        IndexMeta::build(
+            plan,
+            trained,
+            routing,
+            &empty_ordinals,
+            &segments,
+            &indexed_rows,
+            &scan_files,
+        )
     }
 
     /// The terminal `ReduceComplete` outcome for a frozen output list.
@@ -1292,7 +1859,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                         )
                         .await
                     {
-                        Ok(()) => {
+                        Ok(_) => {
                             accepted[ordinal as usize] = Some(success.record);
                         }
                         Err(AcceptFailure(detail)) => {
@@ -1405,7 +1972,8 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
     /// structural validation against the plan, the accepted manifest and
     /// the frozen training, then — for a segment outcome — the remote
     /// object's envelope read fresh from the store (identity, length,
-    /// checksum).
+    /// checksum). Returns the footer placement the validated envelope
+    /// pinned; `None` for an explicit empty outcome.
     async fn accept_reduce_record(
         &self,
         state: &ObjectStore,
@@ -1414,7 +1982,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
         training_id: Option<&str>,
         routing: Option<MapRouting>,
         record: &ReduceTaskRecord,
-    ) -> Result<(), AcceptFailure> {
+    ) -> Result<Option<SegmentTailInfo>, AcceptFailure> {
         let Some(training_id) = training_id else {
             return Err(AcceptFailure(
                 "the build has no frozen training binding".to_owned(),
@@ -1438,11 +2006,19 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 .map_err(|_| AcceptFailure("plan generation is not a UUID".to_owned()))?;
             let segment = uuid::Uuid::parse_str(segment_id)
                 .map_err(|_| AcceptFailure("record segment id is not a UUID".to_owned()))?;
-            verify_segment_envelope(state, key, *length, generation, segment, *footer_crc32c)
-                .await
-                .map_err(AcceptFailure)?;
+            return verify_segment_envelope(
+                state,
+                key,
+                *length,
+                generation,
+                segment,
+                *footer_crc32c,
+            )
+            .await
+            .map(Some)
+            .map_err(AcceptFailure);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Load the build's frozen output list, if one exists.
@@ -1463,8 +2039,9 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
 
     /// Verify a frozen output list end to end: every named record must
     /// exist, validate and accept against durable truth, and the list must
-    /// equal the content those records derive. Returns the segment
-    /// summaries the terminal outcome reports.
+    /// equal the content those records derive. Returns the validated
+    /// segment facts — including the footer placement each envelope recheck
+    /// pinned — the publication meta references.
     #[allow(clippy::too_many_arguments)] // the verification inputs, spelled out
     async fn validate_outputs(
         &self,
@@ -1474,8 +2051,9 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
         training_id: Option<&str>,
         routing: Option<MapRouting>,
         outputs: &OutputsManifest,
-    ) -> Result<Vec<SegmentSummary>, String> {
+    ) -> Result<Vec<SegmentDetail>, String> {
         let mut records: Vec<(u32, u32, ReduceTaskRecord)> = Vec::new();
+        let mut tails: HashMap<u32, SegmentTailInfo> = HashMap::new();
         for output in &outputs.outputs {
             let key = reduce_record_key(
                 &plan.index_id,
@@ -1506,9 +2084,13 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                     output.ordinal
                 ));
             }
-            self.accept_reduce_record(state, plan, manifest, training_id, routing, &record)
+            let tail = self
+                .accept_reduce_record(state, plan, manifest, training_id, routing, &record)
                 .await
                 .map_err(|AcceptFailure(detail)| detail)?;
+            if let Some(tail) = tail {
+                tails.insert(output.ordinal, tail);
+            }
             records.push((output.ordinal, output.attempt, record));
         }
         let accepted_refs: Vec<(u32, u32, &ReduceTaskRecord)> = records
@@ -1520,9 +2102,40 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             .map_err(|detail| {
                 format!("output list content does not match its records: {detail}")
             })?;
-        let derived = OutputsManifest::derive(plan, manifest, training_id, routing, &accepted_refs)
-            .map_err(|err| format!("output list records do not derive a valid list: {err}"))?;
-        Ok(segments_of(&derived))
+        // (The content equality above already re-derived the list from its
+        // records, cross-checking the per-file accounting against the
+        // accepted manifest.)
+        // Pair each segment outcome's identity facts with the footer
+        // placement its envelope recheck pinned.
+        let mut details = Vec::new();
+        for output in &outputs.outputs {
+            let ReduceOutcome::Segment {
+                segment_id,
+                key,
+                length,
+                files,
+                ..
+            } = &output.outcome
+            else {
+                continue;
+            };
+            let tail = tails.get(&output.ordinal).ok_or_else(|| {
+                format!(
+                    "output ordinal {}'s envelope was not rechecked",
+                    output.ordinal
+                )
+            })?;
+            details.push(SegmentDetail {
+                ordinal: output.ordinal,
+                segment_id: segment_id.clone(),
+                key: key.clone(),
+                length: *length,
+                footer_offset: tail.footer_offset,
+                footer_len: tail.footer_len,
+                files: files.clone(),
+            });
+        }
+        Ok(details)
     }
 
     /// The Map dispatch loop: run the remaining tasks through a `JoinSet`
@@ -2374,6 +2987,10 @@ mod tests {
         MAP_ASSIGNMENT_RULE, MAP_ASSIGNMENT_SCHEMA_VERSION, MAP_RECORD_SCHEMA_VERSION,
         MapFileDecision, SpillDescriptor, map_assignment_key, spill_part_key,
     };
+    use crate::meta::{
+        IndexMeta, PublishIntent, PublishResult, publish_intent_key, publish_result_key,
+    };
+    use crate::plan::index_meta_key;
     use crate::plan::{
         INDEXES_PREFIX, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanInputFile,
         PlanRouting, PublishCondition, plan_key,
@@ -2394,7 +3011,8 @@ mod tests {
         FixtureColumn, FixtureVector, ParquetFixture, ScalarValues,
     };
     use tarn_index::identity::{
-        ChunkId, IndexGeneration, InputFileId, PlanId, SegmentId, SegmentOrdinal, TrainingId,
+        ChunkId, GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId,
+        SegmentId, SegmentOrdinal, TrainingId,
     };
     use tarn_index::plan::BITS_PER_DIM;
     use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};
@@ -2491,6 +3109,34 @@ mod tests {
             };
             let service = IndexBuildService::new(catalog.clone(), resolver, data_plane.clone());
             let driver = BuildDriver::new(catalog.clone(), service, config);
+            Self {
+                catalog,
+                data_plane,
+                driver,
+            }
+        }
+
+        /// A fixture whose durable build state lives on the local
+        /// filesystem: the crash-window and reconciliation tests delete
+        /// individual objects (a result record, an intent) the way a real
+        /// crash would leave them missing.
+        fn new_fs(root: &std::path::Path) -> Self {
+            let catalog = Catalog::new(
+                ObjectStore::from_source_spec(&SourceSpec::Fs(
+                    tarn_core::source::FsProviderConfig {
+                        root: root.to_string_lossy().to_string(),
+                    },
+                ))
+                .unwrap(),
+                Vault::Noop,
+            );
+            let data_plane = DataPlane::new();
+            let resolver = TestResolver {
+                catalog: catalog.clone(),
+                data_plane: data_plane.clone(),
+            };
+            let service = IndexBuildService::new(catalog.clone(), resolver, data_plane.clone());
+            let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
             Self {
                 catalog,
                 data_plane,
@@ -3082,7 +3728,8 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.index_id, INDEX);
         let plan_view = captured_plan(&outcome);
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             training_id,
             actual_routing,
@@ -3161,10 +3808,10 @@ mod tests {
             .unwrap()
             .expect("status persisted");
         let status: BuildStatus = serde_json::from_slice(&status_bytes).unwrap();
-        assert_eq!(status.outcome, "completed");
-        // The chain's last advanced stage is Reduce; the map stage's own
-        // completion was reported when its manifest froze.
-        assert_eq!(status.stage, "reduce");
+        // The chain now runs through validating and publishing; the last
+        // status write records the publication outcome.
+        assert_eq!(status.outcome, "published");
+        assert_eq!(status.stage, "publishing");
     }
 
     /// The captured plan behind a `run` outcome, for manifest reads.
@@ -3232,7 +3879,8 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             training_id: Some(id),
             segments,
@@ -3264,7 +3912,8 @@ mod tests {
         let segments_before = segment_objects(&fixture, &plan).await;
 
         let second = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id: again,
             training_id: Some(again_id),
             segments: again_segments,
@@ -3406,7 +4055,12 @@ mod tests {
         );
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         assert_eq!(manifest_id, manifest.manifest_id);
@@ -3460,7 +4114,12 @@ mod tests {
         assert_eq!(segment_objects(&fixture, &plan).await.len(), 1);
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { segments, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            segments,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         assert!(
@@ -3498,7 +4157,12 @@ mod tests {
         let fixture = Fixture::new();
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = first.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = first.state
+        else {
             panic!("expected completion: {first:?}")
         };
 
@@ -3566,7 +4230,8 @@ mod tests {
         }
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             indexed_rows,
             segments,
             ..
@@ -3592,7 +4257,8 @@ mod tests {
             .unwrap();
 
         let resumed = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             training_id: Some(training_id),
             ..
         } = resumed.state
@@ -3778,7 +4444,8 @@ mod tests {
             .await
             .unwrap();
         let plan_view = captured_plan(&outcome);
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             training_id,
             actual_routing,
@@ -3944,7 +4611,8 @@ mod tests {
         capture_and_train(&fixture, &plan).await;
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             indexed_rows,
             indexed_files,
@@ -4062,7 +4730,8 @@ mod tests {
         capture_and_train(&fixture, &plan).await;
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             indexed_files,
             indexed_rows,
@@ -4139,7 +4808,8 @@ mod tests {
         capture_and_train(&fixture, &plan).await;
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete {
+        let BuildState::Published {
+            created: _,
             manifest_id,
             indexed_files,
             indexed_rows,
@@ -4267,7 +4937,12 @@ mod tests {
         assert_eq!(map_record_keys(&fixture, &plan.plan_id, 0).await.len(), 2);
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4327,7 +5002,12 @@ mod tests {
         );
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4369,7 +5049,12 @@ mod tests {
         .unwrap();
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4433,7 +5118,12 @@ mod tests {
             .unwrap();
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected a retried completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4513,7 +5203,12 @@ mod tests {
         overwrite(&fixture.state_store(), &part_key, &corrupted).await;
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected a retried completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4613,7 +5308,12 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = first.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = first.state
+        else {
             panic!("expected completion: {first:?}")
         };
 
@@ -4694,7 +5394,12 @@ mod tests {
             .unwrap();
 
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4802,7 +5507,12 @@ mod tests {
         let plan = persist_plan(&fixture, &files, &[]).await;
         capture_and_train(&fixture, &plan).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
-        let BuildState::ReduceComplete { manifest_id, .. } = outcome.state else {
+        let BuildState::Published {
+            created: _,
+            manifest_id,
+            ..
+        } = outcome.state
+        else {
             panic!("expected completion: {outcome:?}")
         };
         let manifest = read_manifest(&fixture, &plan, &manifest_id).await;
@@ -4818,5 +5528,803 @@ mod tests {
             })
             .collect();
         assert_eq!(audited, expected_rows(&views));
+    }
+
+    // ------------------------------------------------------------------
+    // Stage 4: whole-generation validation and CAS publication (design
+    // §10–§11). The published meta, the original condition, the audit's
+    // identity compare, and the crash windows.
+
+    /// The full capture → publish chain over one pinned snapshot: the
+    /// published index meta exists, validates against the plan and the
+    /// frozen routing, and the intent/result records bind the exact
+    /// candidate.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn the_full_chain_publishes_a_validated_index_meta() {
+        let fixture = Fixture::new();
+        seed_searchable_table(
+            &fixture,
+            &[usable_row(0), usable_row(1), usable_row(2)],
+            &[3],
+        )
+        .await;
+        let captured = capture(&fixture).await;
+        let outcome = fixture
+            .driver
+            .resume(&captured.record.index_id, &captured.record.plan_id)
+            .await
+            .unwrap();
+        let BuildState::Published { created: true, .. } = outcome.state else {
+            panic!("expected a first publication: {outcome:?}")
+        };
+
+        // The meta exists, decodes, and validates against the plan and the
+        // frozen routing.
+        let plan = captured.record;
+        let meta_bytes = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("the index meta was published");
+        let meta: IndexMeta = serde_json::from_slice(&meta_bytes).unwrap();
+        let (_, _, routing) = accepted_training(&fixture, &plan).await;
+        meta.validate(&plan, Some((routing.num_clusters, routing.num_segments)))
+            .expect("the published meta validates");
+        assert_eq!(meta.index_generation, plan.index_generation);
+        assert_eq!(meta.binding.mount_path, "/finance/reports");
+        assert_eq!(meta.binding.source_revision, plan.binding.source_revision);
+        assert_eq!(
+            meta.binding
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.id.clone()),
+            plan.snapshot_id.map(|id| id.to_string())
+        );
+        assert_eq!(meta.query_config.dimension, plan.dimension);
+        // The segments' footer hints match the objects' real trailers.
+        for segment in &meta.segments {
+            let trailer = fixture
+                .state_store()
+                .read_suffix(&segment.object_key, tarn_index::tidx::TRAILER_LEN)
+                .await
+                .unwrap();
+            let tail = tarn_index::tidx::verify::parse_tail(
+                &trailer,
+                Some(segment.file_len.parse::<u64>().unwrap()),
+            )
+            .expect("the published trailer parses");
+            assert_eq!(
+                tail.footer_offset,
+                segment.footer_offset.parse::<u64>().unwrap()
+            );
+            assert_eq!(tail.footer_len, segment.footer_len.parse::<u64>().unwrap());
+        }
+
+        // The intent and the result bind the exact candidate bytes.
+        let intent: PublishIntent = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&publish_intent_key(INDEX, &plan.plan_id))
+                .await
+                .unwrap()
+                .expect("intent persisted"),
+        )
+        .unwrap();
+        let result: PublishResult = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&publish_result_key(INDEX, &plan.plan_id))
+                .await
+                .unwrap()
+                .expect("result persisted"),
+        )
+        .unwrap();
+        assert_eq!(intent.condition, PublishCondition::CreateNew);
+        assert_eq!(result.condition, PublishCondition::CreateNew);
+        assert_eq!(intent.candidate_len, meta_bytes.len() as u64);
+        assert_eq!(
+            intent.candidate_crc32c,
+            tarn_index::crc32c::crc32c(&meta_bytes)
+        );
+        assert_eq!(result.candidate_crc32c, intent.candidate_crc32c);
+    }
+
+    /// A second build over the same mount publishes a replacement through
+    /// the token its plan captured: the first publication was a create,
+    /// the second a compare-and-swap replace.
+    #[tokio::test]
+    async fn a_replacement_publication_uses_the_captured_token() {
+        let fixture = Fixture::new();
+        seed_searchable_table(
+            &fixture,
+            &[usable_row(0), usable_row(1), usable_row(2)],
+            &[3],
+        )
+        .await;
+        let first = fixture
+            .driver
+            .run(&mount_path(), build_config())
+            .await
+            .unwrap();
+        let BuildState::Published { created: true, .. } = first.state else {
+            panic!("expected a first publication: {:?}", first.state)
+        };
+        let first_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("meta published");
+        assert_eq!(
+            serde_json::from_slice::<IndexMeta>(&first_meta)
+                .unwrap()
+                .index_generation,
+            first.index_generation
+        );
+        // The token the next build will capture: the first meta's, read
+        // before anything replaces it.
+        let first_token = fixture
+            .state_store()
+            .read(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("meta exists")
+            .token;
+
+        let second = fixture
+            .driver
+            .run(&mount_path(), build_config())
+            .await
+            .unwrap();
+        let BuildState::Published { created: false, .. } = second.state else {
+            panic!("expected a replacement: {:?}", second.state)
+        };
+        let second_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("meta replaced");
+        assert_eq!(
+            serde_json::from_slice::<IndexMeta>(&second_meta)
+                .unwrap()
+                .index_generation,
+            second.index_generation
+        );
+        assert_ne!(first.index_generation, second.index_generation);
+        // The second plan's intent carries the original token (the first
+        // meta's), verbatim.
+        let intent: PublishIntent = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&publish_intent_key(INDEX, &second.plan_id))
+                .await
+                .unwrap()
+                .expect("second intent"),
+        )
+        .unwrap();
+        let PublishCondition::Replace { token } = intent.condition else {
+            panic!("expected a replace condition")
+        };
+        // The captured token is the first meta's, verbatim.
+        assert_eq!(first_token.as_str(), token);
+    }
+
+    /// Two builds captured against the same pre-existing meta race: the
+    /// first to publish wins through the original token, the loser ends
+    /// in conflict and never overwrites the winner — and a repeated
+    /// resume of the loser reports the unprovable history without
+    /// refreshing anything.
+    #[tokio::test]
+    async fn a_conflicting_build_preserves_the_winner() {
+        let fixture = Fixture::new();
+        // A pre-existing meta both plans capture as their replace condition.
+        let seeded = b"{\"seeded\":true}".to_vec();
+        fixture
+            .state_store()
+            .create_new(&index_meta_key(INDEX), &seeded)
+            .await
+            .unwrap();
+        let seeded_token = fixture
+            .state_store()
+            .read(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("seeded meta")
+            .token;
+
+        let mut first =
+            persist_plan_at(&fixture, "table/data-a", &[TestFile::uniform(6, &[6])], &[]).await;
+        let mut second =
+            persist_plan_at(&fixture, "table/data-b", &[TestFile::uniform(6, &[6])], &[]).await;
+        for plan in [&mut first, &mut second] {
+            plan.publish_condition = PublishCondition::Replace {
+                token: seeded_token.as_str().to_owned(),
+            };
+            let bytes = serde_json::to_vec(&*plan).unwrap();
+            overwrite(
+                &fixture.state_store(),
+                &plan_key(INDEX, &plan.plan_id),
+                &bytes,
+            )
+            .await;
+        }
+
+        let winner = fixture.driver.resume(INDEX, &first.plan_id).await.unwrap();
+        let BuildState::Published { created: false, .. } = winner.state else {
+            panic!("expected the winner to replace the seeded meta: {winner:?}")
+        };
+        let winner_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("winner meta");
+
+        let loser = fixture.driver.resume(INDEX, &second.plan_id).await.unwrap();
+        let BuildState::PublishConflict = loser.state else {
+            panic!("expected a conflict: {loser:?}")
+        };
+        // The winner's meta is untouched.
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("winner meta survives"),
+            winner_meta
+        );
+        // The loser's intent carries its original token, never refreshed.
+        let intent: PublishIntent = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&publish_intent_key(INDEX, &second.plan_id))
+                .await
+                .unwrap()
+                .expect("loser intent"),
+        )
+        .unwrap();
+        assert_eq!(
+            intent.condition,
+            PublishCondition::Replace {
+                token: seeded_token.as_str().to_owned(),
+            }
+        );
+        // A repeated resume of the conflicted build cannot prove its
+        // history — and preserves the winner all the same.
+        let again = fixture.driver.resume(INDEX, &second.plan_id).await.unwrap();
+        let BuildState::PublishUnknown { .. } = again.state else {
+            panic!("a repeated resume of a conflicted build cannot prove its history: {again:?}")
+        };
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("winner meta survives the resume"),
+            winner_meta
+        );
+    }
+
+    /// A spill whose records duplicate one source row while omitting
+    /// another — every total intact — fails the exact source-row audit,
+    /// and the published meta is preserved untouched.
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { manifest_id, .. } = outcome.state else {
+            panic!("expected a published build: {outcome:?}")
+        };
+        let published_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("published meta");
+
+        // Doctor one spill part: rename record 0's source row onto record
+        // 1's identity — one duplicate, one omission, same count and
+        // length. Rewrite the part, then keep the map record and the
+        // accepted manifest consistent (they pin the part's checksum).
+        let mut manifest = read_manifest(&fixture, &plan, &manifest_id).await;
+        let target = manifest
+            .spills
+            .iter()
+            .max_by_key(|spill| spill.record_count)
+            .expect("the manifest names spill parts")
+            .clone();
+        let routing = manifest.routing.expect("trained manifest");
+        let training_id = manifest.training_id.clone().expect("trained manifest");
+        let binding = SpillBinding {
+            index_generation: IndexGeneration::from_uuid(
+                uuid::Uuid::parse_str(&plan.index_generation).unwrap(),
+            ),
+            training_id: TrainingId::from_uuid(uuid::Uuid::parse_str(&training_id).unwrap()),
+            plan_id: PlanId::from_uuid(uuid::Uuid::parse_str(&plan.plan_id).unwrap()),
+            target_ordinal: SegmentOrdinal::new(target.target_ordinal),
+            dimension: plan.dimension,
+            num_clusters: routing.num_clusters,
+            num_segments: routing.num_segments,
+        };
+        let bytes = fixture
+            .state_store()
+            .read_plain(&target.key)
+            .await
+            .unwrap()
+            .expect("part exists");
+        let reader = SpillReader::open(&bytes, &binding, &SpillLimits::default()).unwrap();
+        let input_files: Vec<tarn_index::spill::InputFile> = reader.input_files().to_vec();
+        let mut records: Vec<tarn_index::spill::SpillRecord> = reader
+            .records()
+            .map(|view| tarn_index::spill::SpillRecord {
+                global_cluster_id: GlobalClusterId::new(view.global_cluster_id.get()),
+                input_file_id: InputFileId::new(view.input_file_id.get()),
+                physical_row_offset: PhysicalRowOffset::new(view.physical_row_offset.get()),
+                bias: view.bias,
+                multiplier: view.multiplier,
+                code: view.code.to_vec(),
+            })
+            .collect();
+        assert!(records.len() >= 2, "the doctored part needs two records");
+        records[0].physical_row_offset =
+            PhysicalRowOffset::new(records[1].physical_row_offset.get());
+        let mut writer =
+            tarn_index::spill::SpillWriter::new(Vec::<u8>::new(), *reader.identity(), &input_files)
+                .unwrap();
+        for record in &records {
+            writer.push(record).unwrap();
+        }
+        let (doctored, summary) = writer.finish().unwrap();
+        overwrite(&fixture.state_store(), &target.key, &doctored).await;
+        // The rewritten part's CRC differs from the pinned descriptor.
+        assert_ne!(summary.crc32c, target.crc32c);
+
+        // Keep the map record and the manifest consistent with the new
+        // bytes — every count and length still matches, only the checksum
+        // moves, so the audit's identity compare is the only gate that
+        // can catch the swap.
+        let task_id = target.task_id;
+        let attempt = target.attempt;
+        let mut record: crate::map::MapTaskRecord = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&map_record_key(INDEX, &plan.plan_id, task_id, attempt))
+                .await
+                .unwrap()
+                .expect("map record"),
+        )
+        .unwrap();
+        for spill in &mut record.spills {
+            if spill.key == target.key {
+                spill.crc32c = summary.crc32c;
+            }
+        }
+        overwrite(
+            &fixture.state_store(),
+            &map_record_key(INDEX, &plan.plan_id, task_id, attempt),
+            &serde_json::to_vec(&record).unwrap(),
+        )
+        .await;
+        for spill in &mut manifest.spills {
+            if spill.key == target.key {
+                spill.crc32c = summary.crc32c;
+            }
+        }
+        overwrite(
+            &fixture.state_store(),
+            &accepted_manifest_key(INDEX, &plan.plan_id, &manifest_id),
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .await;
+
+        let tampered = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Failed {
+            stage: "validating",
+            reason,
+            ..
+        } = tampered.state
+        else {
+            panic!("the identity audit must fail the build: {tampered:?}")
+        };
+        assert!(
+            reason.contains("ordinal"),
+            "the failure names the ordinal: {reason}"
+        );
+        // The published meta is preserved — validation never re-publishes
+        // over a failed audit.
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("meta preserved"),
+            published_meta
+        );
+    }
+
+    /// A corrupt segment object fails the validation stage's envelope
+    /// recheck on resume; the published meta stays exactly as it was.
+    #[tokio::test]
+    async fn a_corrupt_segment_fails_validation_and_preserves_the_meta() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { segments, .. } = outcome.state else {
+            panic!("expected a published build: {outcome:?}")
+        };
+        let published_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("published meta");
+        let victim = segments.first().expect("at least one segment");
+        let stored = fixture
+            .state_store()
+            .read(&victim.key)
+            .await
+            .unwrap()
+            .expect("segment object");
+        let garbage = vec![0u8; usize::try_from(victim.length).expect("length fits usize")];
+        fixture
+            .state_store()
+            .compare_and_swap(&victim.key, &stored.token, &garbage)
+            .await
+            .unwrap();
+
+        let tampered = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        // The frozen output list's recovery verification (the reduce
+        // stage) rechecks every named envelope, so the corruption fails
+        // there; the build is failed either way and nothing is
+        // re-published.
+        let BuildState::Failed { reason, .. } = tampered.state else {
+            panic!("corruption must fail the resume: {tampered:?}")
+        };
+        assert_ne!(reason, "");
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("meta preserved"),
+            published_meta
+        );
+    }
+
+    /// Swapping two segment objects — each a valid TIDX, identities
+    /// exchanged — fails the validation stage's envelope identity check.
+    #[tokio::test]
+    async fn swapped_segment_identities_fail_validation() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[4, 4])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { segments, .. } = outcome.state else {
+            panic!("expected a published build: {outcome:?}")
+        };
+        assert!(segments.len() >= 2, "the fixture produces two segments");
+        let first = fixture
+            .state_store()
+            .read(&segments[0].key)
+            .await
+            .unwrap()
+            .expect("segment 0");
+        let second = fixture
+            .state_store()
+            .read(&segments[1].key)
+            .await
+            .unwrap()
+            .expect("segment 1");
+        fixture
+            .state_store()
+            .compare_and_swap(&segments[0].key, &first.token, &second.bytes)
+            .await
+            .unwrap();
+        fixture
+            .state_store()
+            .compare_and_swap(&segments[1].key, &second.token, &first.bytes)
+            .await
+            .unwrap();
+
+        let tampered = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Failed { reason, .. } = tampered.state else {
+            panic!("swapped identities must fail the resume: {tampered:?}")
+        };
+        assert_ne!(reason, "");
+    }
+
+    /// A Source revision change after publication invalidates the build:
+    /// the resume ends invalidated and never re-publishes.
+    #[tokio::test]
+    async fn a_revision_change_invalidates_the_resume() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { .. } = outcome.state else {
+            panic!("expected a published build: {outcome:?}")
+        };
+        let published_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("published meta");
+
+        let mut changed = mount_spec();
+        changed.cache_policy.metadata_ttl_seconds = 900;
+        fixture
+            .catalog
+            .mounts()
+            .put(&mount_path(), changed, unix_now())
+            .await
+            .unwrap();
+
+        let resumed = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Invalidated { reason, .. } = resumed.state else {
+            panic!("a revision change invalidates the resume: {resumed:?}")
+        };
+        assert!(
+            matches!(reason, InvalidationReason::MountRevisionChanged { .. }),
+            "{reason}"
+        );
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("meta preserved"),
+            published_meta
+        );
+    }
+
+    /// An empty pinned input publishes the null contract: no training, no
+    /// routing, no segments — with the coverage still explicit.
+    #[tokio::test]
+    async fn scan_only_publication_uses_the_null_contract() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published {
+            created: true,
+            training_id: None,
+            ..
+        } = outcome.state
+        else {
+            panic!("expected a scan-only publication: {outcome:?}")
+        };
+        let meta: IndexMeta = serde_json::from_slice(
+            &fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("published meta"),
+        )
+        .unwrap();
+        assert!(meta.training.is_none());
+        assert!(meta.cluster_routing.is_none());
+        assert_eq!(meta.segments.len(), 0);
+        assert_eq!(meta.indexed_files.len(), 0);
+        assert_eq!(meta.scan_files.len(), 0);
+        meta.validate(&plan, None).expect("the null meta validates");
+    }
+
+    /// On a filesystem-backed store the crash windows are real: a result
+    /// record lost after a successful CAS reconciles as published on the
+    /// next resume, through the current meta's content.
+    #[tokio::test]
+    async fn a_lost_result_record_reconciles_as_published() {
+        let root = std::env::temp_dir().join(format!(
+            "tarn-publish-crash-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fixture = Fixture::new_fs(&root);
+        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { created: true, .. } = outcome.state else {
+            panic!("expected a first publication: {outcome:?}")
+        };
+        let published_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("published meta");
+
+        // The crash: the result record never made it to disk.
+        let result_path = root.join(publish_result_key(INDEX, &plan.plan_id));
+        std::fs::remove_file(&result_path).expect("the fs store keeps objects as files");
+
+        let resumed = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { created: true, .. } = resumed.state else {
+            panic!("the resume confirms through the current meta: {resumed:?}")
+        };
+        // The meta was never rewritten, and the result record is back.
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("meta unchanged"),
+            published_meta
+        );
+        assert!(result_path.exists(), "the result record is re-persisted");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A build published, then superseded by a newer generation, with its
+    /// result record lost: the resume reports unknown — it cannot prove
+    /// its own history — and never overwrites the winner.
+    #[tokio::test]
+    async fn a_superseded_build_without_evidence_reports_unknown() {
+        let root = std::env::temp_dir().join(format!(
+            "tarn-publish-super-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fixture = Fixture::new_fs(&root);
+        seed_searchable_table(
+            &fixture,
+            &[usable_row(0), usable_row(1), usable_row(2)],
+            &[3],
+        )
+        .await;
+        let first = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &first.plan_id).await.unwrap();
+        let BuildState::Published { created: true, .. } = outcome.state else {
+            panic!("expected a first publication: {outcome:?}")
+        };
+
+        // The winner's result record is lost, then a newer build wins.
+        std::fs::remove_file(root.join(publish_result_key(INDEX, &first.plan_id)))
+            .expect("result record is a file");
+        let successor = fixture
+            .driver
+            .run(&mount_path(), build_config())
+            .await
+            .unwrap();
+        let BuildState::Published { created: false, .. } = successor.state else {
+            panic!("expected the successor to replace: {:?}", successor.state)
+        };
+        let winner_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("successor meta");
+        assert_eq!(
+            serde_json::from_slice::<IndexMeta>(&winner_meta)
+                .unwrap()
+                .index_generation,
+            successor.index_generation
+        );
+
+        let resumed = fixture.driver.resume(INDEX, &first.plan_id).await.unwrap();
+        let BuildState::PublishUnknown { detail } = resumed.state else {
+            panic!("the superseded build cannot prove its history: {resumed:?}")
+        };
+        assert_ne!(detail, "");
+        // The winner is preserved, byte for byte.
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("winner meta"),
+            winner_meta
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A superseded build whose result record survives keeps its own
+    /// history: the resume reports published — from the record, not from
+    /// the current meta — and still never touches the winner.
+    #[tokio::test]
+    async fn a_superseded_build_with_a_result_record_keeps_its_history() {
+        let root = std::env::temp_dir().join(format!(
+            "tarn-publish-history-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let fixture = Fixture::new_fs(&root);
+        seed_searchable_table(
+            &fixture,
+            &[usable_row(0), usable_row(1), usable_row(2)],
+            &[3],
+        )
+        .await;
+        let first = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let outcome = fixture.driver.resume(INDEX, &first.plan_id).await.unwrap();
+        let BuildState::Published { .. } = outcome.state else {
+            panic!("expected a first publication: {outcome:?}")
+        };
+
+        let successor = fixture
+            .driver
+            .run(&mount_path(), build_config())
+            .await
+            .unwrap();
+        let BuildState::Published { created: false, .. } = successor.state else {
+            panic!("expected the successor to replace: {:?}", successor.state)
+        };
+        let winner_meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("successor meta");
+
+        let resumed = fixture.driver.resume(INDEX, &first.plan_id).await.unwrap();
+        let BuildState::Published { created: true, .. } = resumed.state else {
+            panic!("the result record proves the build's own history: {resumed:?}")
+        };
+        assert_eq!(
+            fixture
+                .state_store()
+                .read_plain(&index_meta_key(INDEX))
+                .await
+                .unwrap()
+                .expect("winner meta"),
+            winner_meta
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Repeated resumes of a published build are idempotent: the meta is
+    /// never rewritten, and the original condition never changes.
+    #[tokio::test]
+    async fn repeated_resumes_of_a_published_build_change_nothing() {
+        let fixture = Fixture::new();
+        let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
+        let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+        let BuildState::Published { .. } = first.state else {
+            panic!("expected a publication: {first:?}")
+        };
+        let meta = fixture
+            .state_store()
+            .read_plain(&index_meta_key(INDEX))
+            .await
+            .unwrap()
+            .expect("published meta");
+        let intent = fixture
+            .state_store()
+            .read_plain(&publish_intent_key(INDEX, &plan.plan_id))
+            .await
+            .unwrap()
+            .expect("intent");
+
+        for _ in 0..2 {
+            let again = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
+            let BuildState::Published { created: true, .. } = again.state else {
+                panic!("each resume reports the same publication: {again:?}")
+            };
+            assert_eq!(
+                fixture
+                    .state_store()
+                    .read_plain(&index_meta_key(INDEX))
+                    .await
+                    .unwrap()
+                    .expect("meta unchanged"),
+                meta
+            );
+            assert_eq!(
+                fixture
+                    .state_store()
+                    .read_plain(&publish_intent_key(INDEX, &plan.plan_id))
+                    .await
+                    .unwrap()
+                    .expect("intent unchanged"),
+                intent
+            );
+        }
     }
 }
