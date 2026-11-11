@@ -84,12 +84,12 @@ use tarn_index::tidx::{SectionKind, TRAILER_LEN};
 use tarn_index::training::{Training, TrainingLimits};
 use tarn_index_build::{
     AcceptedManifest, AcceptedOutput, AcceptedScanFile, AuditBudget, AuditWorker, BuildPlanRecord,
-    INDEXES_PREFIX, IndexBuildConfig, IndexMeta, META_SCHEMA_VERSION, MapAssignment, MapBudget,
-    MapRouting, MapTaskRecord, MapWorker, MetaSegmentInput, OutputsManifest, PLAN_SCHEMA_VERSION,
-    PlanBinding, PlanInputFile, PlanRouting, PublicationOutcome, PublishCondition, PublishIntent,
-    PublishResult, ReduceBudget, ReduceOutcome, ReduceTaskRecord, ReduceWorker, SampleOutcome,
-    SampleSummary, StageCheckpoint, StageStop, rotate, segment_object_key, train,
-    training_artifact_key,
+    INDEXES_PREFIX, IndexBuildConfig, META_SCHEMA_VERSION, MapAssignment, MapBudget, MapRouting,
+    MapTaskRecord, MapWorker, MetaSegmentInput, OutputsManifest, PLAN_SCHEMA_VERSION, PlanBinding,
+    PlanInputFile, PlanRouting, PublicationOutcome, PublishCondition, PublishIntent, PublishResult,
+    ReduceBudget, ReduceOutcome, ReduceTaskRecord, ReduceWorker, SampleOutcome, SampleSummary,
+    StageCheckpoint, StageStop, build_index_meta, rotate, segment_object_key, train,
+    training_artifact_key, validate_index_meta,
 };
 use tarn_index_build::{attempt_publication, publish_intent_key, publish_result_key};
 use tarn_storage::opendal::ObjectStore;
@@ -1315,7 +1315,7 @@ async fn main() -> Result<(), StageStop> {
             }
         })
         .collect();
-    let mut meta = IndexMeta::build(
+    let mut meta = build_index_meta(
         &plan,
         trained_descriptor,
         meta_routing,
@@ -1343,8 +1343,12 @@ async fn main() -> Result<(), StageStop> {
         segment.footer_offset = tail.footer_offset.to_string();
         segment.footer_len = tail.footer_len.to_string();
     }
-    meta.validate(&plan, Some((routing.num_clusters, routing.num_segments)))
-        .expect("the candidate validates");
+    validate_index_meta(
+        &meta,
+        &plan,
+        Some((routing.num_clusters, routing.num_segments)),
+    )
+    .expect("the candidate validates");
     assert_eq!(meta.meta_version, META_SCHEMA_VERSION);
     let meta_bytes = serde_json::to_vec_pretty(&meta).expect("the candidate encodes");
 

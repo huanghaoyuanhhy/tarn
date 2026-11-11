@@ -47,15 +47,10 @@ use crate::resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 pub const PLAN_SCHEMA_VERSION: u32 = 1;
 
 /// The index plane's prefix in the shared Tarn-owned storage, beside the
-/// catalog's `_tarn/v1/catalog/` subtree.
-pub const INDEXES_PREFIX: &str = "_tarn/v1/indexes/";
-
-/// Object key of an index's published meta — the CAS publication target
-/// whose condition token the plan captures (TIDX design §9.4).
-#[must_use]
-pub fn index_meta_key(index_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/index-meta.json")
-}
+/// catalog's `_tarn/v1/catalog/` subtree, and the published-meta key the
+/// plan's CAS condition targets (TIDX design §9.4). Both live in
+/// `tarn-index::meta` so the query side derives the same key.
+pub use tarn_index::meta::{INDEXES_PREFIX, index_meta_key};
 
 /// Object key of one build's immutable plan.
 #[must_use]

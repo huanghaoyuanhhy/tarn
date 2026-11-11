@@ -23,6 +23,8 @@ phases.
 | `training` | Immutable training artifact (rotation, centroids, algorithm contract) with validated `RaBitQ` context restore |
 | `spill` | Versioned Map-stage spill parts: streaming writer, binding-checked reader, 16-byte `SPL0` trailer |
 | `tidx` | Minimal pure-vector `.tidx`: streaming segment writer and fully validating reader (tail anchors, section catalog, chunk topology, resource limits) |
+| `meta` | The published `index-meta.json` vocabulary: record types, the schema-identity digest, and structure/binding validation a query can run against its own resolved view |
+| `preprocess` | Metric preprocessing (cosine unit-normalization), the seeded rotation application and its eight-lane `f64` dot kernel, shared by build and query |
 | `bitset` | `PLAIN_DENSE_LSB` dense bitsets and the scalar-bitmap cost model |
 | `config` | The frozen logical-configuration vocabulary shared by the training artifact and `VectorConfig` |
 | `crc32c` | CRC-32C over the `crc` crate |

@@ -50,7 +50,8 @@ pub use meta::{
     DELETE_POLICY, IndexMeta, META_SCHEMA_VERSION, MetaBinding, MetaFileRef, MetaIndexedFile,
     MetaQueryConfig, MetaRouting, MetaSegment, MetaSegmentInput, MetaSnapshot, MetaTraining,
     PUBLISH_INTENT_SCHEMA_VERSION, PUBLISH_RESULT_SCHEMA_VERSION, PublishIntent, PublishResult,
-    TRAINING_DESCRIPTOR_VERSION, publish_intent_key, publish_result_key, schema_identity,
+    TRAINING_DESCRIPTOR_VERSION, build as build_index_meta, publish_intent_key, publish_result_key,
+    schema_identity, validate as validate_index_meta,
 };
 pub use plan::{
     BuildPlanRecord, CapturedPlan, INDEXES_PREFIX, IndexBuildConfig, IndexBuildService,

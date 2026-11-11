@@ -1500,7 +1500,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 ));
             }
         };
-        if let Err(reason) = meta.validate(plan, training.actual_routing) {
+        if let Err(reason) = crate::meta::validate(&meta, plan, training.actual_routing) {
             let reason = format!("the constructed index meta fails its own validation: {reason}");
             self.write_status(plan, "publishing", "failed", 0, Some(reason.clone()))
                 .await;
@@ -1675,7 +1675,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 referenced_files: detail.files.iter().map(|file| file.input_file_id).collect(),
             })
             .collect::<Vec<MetaSegmentInput>>();
-        IndexMeta::build(
+        crate::meta::build(
             plan,
             trained,
             routing,
@@ -5481,8 +5481,12 @@ mod tests {
             .expect("the index meta was published");
         let meta: IndexMeta = serde_json::from_slice(&meta_bytes).unwrap();
         let (_, _, routing) = accepted_training(&fixture, &plan).await;
-        meta.validate(&plan, Some((routing.num_clusters, routing.num_segments)))
-            .expect("the published meta validates");
+        crate::meta::validate(
+            &meta,
+            &plan,
+            Some((routing.num_clusters, routing.num_segments)),
+        )
+        .expect("the published meta validates");
         assert_eq!(meta.index_generation, plan.index_generation);
         assert_eq!(meta.binding.mount_path, "/finance/reports");
         assert_eq!(meta.binding.source_revision, plan.binding.source_revision);
@@ -6034,7 +6038,7 @@ mod tests {
         assert_eq!(meta.segments.len(), 0);
         assert_eq!(meta.indexed_files.len(), 0);
         assert_eq!(meta.scan_files.len(), 0);
-        meta.validate(&plan, None).expect("the null meta validates");
+        crate::meta::validate(&meta, &plan, None).expect("the null meta validates");
     }
 
     /// On a filesystem-backed store the crash windows are real: a result
