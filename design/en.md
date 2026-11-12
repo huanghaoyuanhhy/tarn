@@ -299,7 +299,9 @@ Request body:
 }
 ```
 
-Filter AST structure:
+Filter AST structure. Each JSON object is exactly one node: a logical key
+cannot coexist with another logical key or with comparison keys, and unknown
+keys are rejected.
 
 - Logical branches: `"and": [...]`, `"or": [...]`, and `"not": {...}`.
 - Comparison predicates:

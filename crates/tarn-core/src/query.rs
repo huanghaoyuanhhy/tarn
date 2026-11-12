@@ -15,7 +15,11 @@ pub struct SearchQuery {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a filter object with exactly one of `and`, `or`, `not`, or a comparison"
+)]
 pub enum Filter {
     And { and: Vec<Filter> },
     Or { or: Vec<Filter> },
@@ -80,4 +84,69 @@ pub struct SearchHit {
     pub id: String,
     pub score: f32,
     pub fields: BTreeMap<String, Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn comparison(field: &str, op: CompareOp, value: Value) -> Filter {
+        Filter::Comparison(Comparison {
+            field: field.into(),
+            op,
+            value: Some(value),
+        })
+    }
+
+    #[test]
+    fn filter_objects_carry_exactly_one_node() {
+        // An untagged enum takes the first variant whose matching keys are
+        // present, so without `deny_unknown_fields` a sibling `or` or `not`
+        // next to `and` was silently dropped.
+        for json in [
+            r#"{"and":[{"field":"a","op":"eq","value":1}],"or":[{"field":"b","op":"eq","value":2}]}"#,
+            r#"{"and":[{"field":"a","op":"eq","value":1}],"field":"b","op":"eq","value":2}"#,
+            r#"{"or":[{"field":"a","op":"eq","value":1}],"not":{"field":"b","op":"eq","value":2}}"#,
+            r#"{"and":[{"field":"a","op":"eq","value":1}],"bogus":true}"#,
+            r#"{"and":[{"and":[],"or":[]}]}"#,
+            r#"{"field":"a","op":"eq","value":1,"bogus":true}"#,
+        ] {
+            assert!(serde_json::from_str::<Filter>(json).is_err(), "{json}");
+        }
+        assert!(serde_json::from_str::<Filter>("{}").is_err());
+
+        let err = serde_json::from_str::<Filter>(r#"{"and":[],"or":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("exactly one of"), "{err}");
+    }
+
+    #[test]
+    fn filter_nodes_keep_their_own_shape() {
+        let a = comparison("a", CompareOp::Eq, serde_json::json!(1));
+        let b = comparison("b", CompareOp::Eq, serde_json::json!(2));
+        let c = comparison("c", CompareOp::Eq, serde_json::json!(3));
+
+        let json =
+            r#"{"and":[{"field":"a","op":"eq","value":1},{"field":"b","op":"eq","value":2}]}"#;
+        assert_eq!(
+            serde_json::from_str::<Filter>(json).unwrap(),
+            Filter::And {
+                and: vec![a.clone(), b.clone()]
+            }
+        );
+        let json = r#"{"or":[{"field":"a","op":"eq","value":1}]}"#;
+        assert_eq!(
+            serde_json::from_str::<Filter>(json).unwrap(),
+            Filter::Or { or: vec![a] }
+        );
+        let json = r#"{"not":{"field":"c","op":"eq","value":3}}"#;
+        assert_eq!(
+            serde_json::from_str::<Filter>(json).unwrap(),
+            Filter::Not { not: Box::new(c) }
+        );
+        // Comparison keys are order-independent.
+        assert_eq!(
+            serde_json::from_str::<Filter>(r#"{"op":"eq","value":2,"field":"b"}"#).unwrap(),
+            b
+        );
+    }
 }
