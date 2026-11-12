@@ -176,6 +176,10 @@ fn evaluate_possibility(
                 _ => Possibility::UNKNOWN,
             }
         }
+        // The vector column's null check has no statistics to consult: the
+        // footer's null count misses empty and partial lists, which decode
+        // as unusable too, so no row group can be ruled in or out.
+        CompiledFilter::VectorNullCheck { .. } => Possibility::UNKNOWN,
         CompiledFilter::InList { slot, literals } => {
             if literals.is_empty() {
                 return Possibility::FALSE;

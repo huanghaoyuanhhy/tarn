@@ -387,7 +387,7 @@ async fn read_selected_group(
             read.rows_deleted += 1;
             continue;
         }
-        if !batch.vector.validity[row] {
+        if !batch.vector.is_usable(row) {
             read.rows_null += 1;
             continue;
         }

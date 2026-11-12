@@ -172,6 +172,14 @@ fn compile_comparison(
                 comparison.field
             )));
         }
+        // A list field has no scalar slot: its rows' null answer is the
+        // vector column's validity, which the batch carries when the filter
+        // reads it.
+        if is_list(&field.data_type) {
+            return Ok(CompiledFilter::VectorNullCheck {
+                is_null: comparison.op == CompareOp::IsNull,
+            });
+        }
         let slot = used_field(field);
         return Ok(CompiledFilter::NullCheck {
             slot,
@@ -522,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn null_checks_have_no_value_and_accept_list_fields() {
+    fn null_checks_have_no_value_and_list_fields_read_the_vector() {
         let source = source_of(
             vec![field(
                 1,
@@ -540,9 +548,24 @@ mod tests {
             let planned = plan(&source, &query(Some(filter), vec![])).unwrap();
             assert!(matches!(
                 planned.filter,
-                Some(CompiledFilter::NullCheck { is_null, .. }) if is_null == expected
+                Some(CompiledFilter::VectorNullCheck { is_null }) if is_null == expected
             ));
+            // A list null check takes no scalar slot: the column rides the
+            // batch as the vector, and no list field can be pruned by stats.
+            assert_eq!(planned.filter_fields, []);
         }
+
+        let scalar = source_of(vec![field(1, "year", DataType::Int64, true)], None);
+        let filter: Filter = serde_json::from_str(r#"{"field":"year","op":"is_null"}"#).unwrap();
+        let planned = plan(&scalar, &query(Some(filter), vec![])).unwrap();
+        assert!(matches!(
+            planned.filter,
+            Some(CompiledFilter::NullCheck {
+                slot: 0,
+                is_null: true
+            })
+        ));
+        assert_eq!(planned.filter_fields.len(), 1);
 
         let filter: Filter =
             serde_json::from_str(r#"{"field":"embedding","op":"is_null","value":null}"#).unwrap();

@@ -15,7 +15,8 @@ use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
 use tarn_core::schema::{DataType, Field, FieldId, Schema};
 use tarn_core::source::SourceName;
 use tarn_query::batch::{
-    ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, StrColumn, TypedColumn, VectorColumn,
+    ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, StrColumn, TypedColumn, Validity,
+    VectorColumn,
 };
 use tarn_query::error::{ScanError, SearchError};
 use tarn_query::scan::{FileLayout, FileScanner, FileScannerFactory, RowGroupLayout, SearchLimits};
@@ -287,17 +288,18 @@ impl FileScanner for FakeScanner {
 fn vector_column(group: &FakeGroup, start: usize, len: usize) -> VectorColumn {
     let mut offsets = vec![0usize];
     let mut values = Vec::new();
-    let mut validity = Vec::new();
+    let mut flags = Vec::new();
     for row in start..start + len {
         match &group.vectors[row] {
             Some(vector) => {
                 values.extend_from_slice(vector);
-                validity.push(true);
+                flags.push(true);
             }
-            None => validity.push(false),
+            None => flags.push(false),
         }
         offsets.push(values.len());
     }
+    let validity = Validity::from_flags(flags.into_iter());
     VectorColumn {
         offsets,
         values,
@@ -698,6 +700,43 @@ async fn null_semantics_match_file_pruning_and_null_checks() {
     .await
     .unwrap();
     assert_eq!(response.returned_hits, 5);
+}
+
+#[tokio::test]
+async fn vector_null_checks_filter_through_the_pump() {
+    let store = store_fixture();
+    let is_null: Filter = serde_json::from_str(r#"{"field":"embedding","op":"is_null"}"#).unwrap();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(is_null), &[]),
+    )
+    .await
+    .unwrap();
+
+    // `is_null` selects exactly `f`, which carries no vector — and a row
+    // without a vector has no distance to rank by, so the scorer yields no
+    // hit. The filter still ran through the vector column: each row group
+    // was scanned once, the filter batch doubling as the scoring batch.
+    assert_eq!(response.returned_hits, 0);
+    let mut scans = store.scans.lock().unwrap().clone();
+    scans.sort_unstable();
+    assert_eq!(scans, vec![(0, 0), (0, 1), (1, 0)]);
+
+    // `is_not_null` is the useful direction: every row but `f` survives and
+    // ranks.
+    let store = store_fixture();
+    let not_null: Filter =
+        serde_json::from_str(r#"{"field":"embedding","op":"is_not_null"}"#).unwrap();
+    let response = run(
+        &store,
+        DistanceMetric::Cosine,
+        query(vec![1.0, 0.0, 0.0], 5, Some(not_null), &[]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.returned_hits, 5);
+    assert!(response.hits.iter().all(|hit| hit.id != "f"));
 }
 
 #[tokio::test]

@@ -260,7 +260,15 @@ pub async fn scan_file<S: FileScanner>(
         counters.row_groups_scanned += 1;
 
         // Filter pass: scalar columns first; the vector column is fetched
-        // only when some row survives (search design §6, "filter-then-fetch").
+        // only when some row survives (search design §6, "filter-then-fetch")
+        // or when the filter itself reads the vector's validity — a list
+        // null check — in which case the same batch also feeds the scoring
+        // pass instead of decoding the chunk twice.
+        let filter_needs_vector = task
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.needs_vector());
+        let mut filter_batch = None;
         let mut mask = if let Some(filter) = &task.filter {
             let batch = task
                 .scanner
@@ -268,13 +276,15 @@ pub async fn scan_file<S: FileScanner>(
                     rg_idx,
                     rows.clone(),
                     &ScanColumns {
-                        vector: false,
+                        vector: filter_needs_vector,
                         scalars: task.filter_fields.clone(),
                     },
                 )
                 .await
                 .map_err(SearchError::from)?;
-            crate::filter::evaluate(filter, &batch)
+            let mask = crate::filter::evaluate(filter, &batch);
+            filter_batch = Some(batch);
+            mask
         } else {
             let mut mask = RowMask::unset(row_group.num_rows);
             for row in 0..row_group.num_rows {
@@ -286,6 +296,9 @@ pub async fn scan_file<S: FileScanner>(
         // compacts, so they never reach the kernels or the Top-K.
         clear_deleted_rows(&mut mask, &task.deleted_rows, &mut deleted_cursor, &rows);
         if !mask.any() {
+            // The filter batch drops here, as before: recycling is the
+            // scoring batch's contract, and a group nothing survived in has
+            // no buffers worth keeping.
             continue;
         }
         let selection = mask.selection();
@@ -295,18 +308,14 @@ pub async fn scan_file<S: FileScanner>(
         // morsel-sized slices. The metric is dispatched once per row group;
         // the row loop itself is monomorphized per metric, so no metric
         // branch reaches the hot path.
-        let batch = task
-            .scanner
-            .scan_batch(
-                rg_idx,
-                rows.clone(),
-                &ScanColumns {
-                    vector: true,
-                    scalars: Vec::new(),
-                },
-            )
-            .await
-            .map_err(SearchError::from)?;
+        let batch = match filter_batch.take() {
+            // The filter pass already fetched the vector column; score from
+            // that batch instead of decoding the chunk twice.
+            Some(batch) if filter_needs_vector => batch,
+            // Otherwise the filter batch drops (recycling is the scoring
+            // batch's contract) and the vector column decodes here.
+            _ => vector_batch(task, rg_idx, &rows).await?,
+        };
         check_dimension(&batch.vector, &task.query, &task.file.path)?;
         counters.rows_scanned += batch.vector.row_count();
 
@@ -342,6 +351,29 @@ pub async fn scan_file<S: FileScanner>(
         task.scanner.recycle_batch(batch);
     }
     Ok(top)
+}
+
+/// The scoring pass's batch: the vector column over the same row range the
+/// filter pass ran on.
+///
+/// # Errors
+/// Scan failures surface from the scanner.
+async fn vector_batch<S: FileScanner>(
+    task: &mut FileTask<S>,
+    rg_idx: usize,
+    rows: &Range<usize>,
+) -> Result<RowBatch, SearchError> {
+    task.scanner
+        .scan_batch(
+            rg_idx,
+            rows.clone(),
+            &ScanColumns {
+                vector: true,
+                scalars: Vec::new(),
+            },
+        )
+        .await
+        .map_err(SearchError::from)
 }
 
 /// Clear one row group's position-deleted rows from the mask. `cursor` walks
@@ -391,7 +423,7 @@ where
 {
     for morsel in scan.selection.0.chunks(scan.morsel_rows) {
         for &row in morsel {
-            if !scan.vector.validity.get(row).copied().unwrap_or(false) {
+            if !scan.vector.is_usable(row) {
                 continue;
             }
             let vector = scan.vector.slice(row);

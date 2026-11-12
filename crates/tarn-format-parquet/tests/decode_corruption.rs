@@ -13,6 +13,7 @@ use parquet::file::writer::{SerializedPageWriter, TrackedWrite};
 use parquet::schema::types::{SchemaDescriptor, Type};
 use tarn_core::source::SourceSpec;
 use tarn_format_parquet::ParquetScannerFactory;
+use tarn_query::batch::Validity;
 use tarn_query::error::ScanError;
 use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory};
 use tarn_storage::opendal::ObjectStore;
@@ -309,7 +310,7 @@ async fn list_preserves_null_and_empty_rows_without_values() {
         .await
         .unwrap();
     assert_eq!(batch.vector.offsets, vec![0, 0, 1, 1, 1]);
-    assert_eq!(batch.vector.validity, vec![false, true, false, false]);
+    assert_eq!(batch.vector.validity, Validity::Bits(vec![0b0010]));
     assert_eq!(batch.vector.slice(1), &[7.0]);
 }
 
@@ -320,7 +321,7 @@ async fn null_element_continuation_preserves_the_row_boundary() {
             .await
             .unwrap();
         assert_eq!(batch.vector.offsets, vec![0, 0]);
-        assert_eq!(batch.vector.validity, vec![false]);
+        assert_eq!(batch.vector.validity, Validity::AllNull);
     }
 }
 
@@ -337,7 +338,7 @@ async fn required_element_empty_list_does_not_consume_a_value() {
     )
     .await
     .unwrap_or_else(|err| panic!("required-element layout: {err}"));
-    assert_eq!(batch.vector.validity, vec![false, true]);
+    assert_eq!(batch.vector.validity, Validity::Bits(vec![0b10]));
     assert_eq!(batch.vector.slice(0), &[] as &[f32]);
     assert_eq!(batch.vector.slice(1), &[4.0, 5.0]);
 }

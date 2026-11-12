@@ -14,8 +14,8 @@
 //! nulls never enter the comparison loop.
 
 use crate::batch::{
-    RowBatch, RowMask, ScalarColumn, StrColumn, TypedColumn, Validity, clear_bit_range,
-    set_bit_range,
+    RowBatch, RowMask, ScalarColumn, StrColumn, TypedColumn, Validity, VectorColumn,
+    clear_bit_range, set_bit_range,
 };
 use tarn_core::query::CompareOp;
 
@@ -81,11 +81,37 @@ pub enum CompiledFilter {
         slot: usize,
         is_null: bool,
     },
+    /// `is_null`/`is_not_null` over the scan plane's one list field, which
+    /// rides the batch as the vector column instead of a scalar slot. Decode
+    /// collapses null, empty and partial lists into unusable rows, so
+    /// `is_null: true` matches unusable rows — there is no finer distinction
+    /// to evaluate, and none of these leaves reads a scalar slot. A bare
+    /// `is_null` selects rows no distance can rank, so the scorer yields no
+    /// hits for them; the leaf earns its keep as `is_not_null` and inside
+    /// compositions.
+    VectorNullCheck {
+        is_null: bool,
+    },
     /// `in` over coerced elements; an empty list matches nothing.
     InList {
         slot: usize,
         literals: Vec<LiteralValue>,
     },
+}
+
+impl CompiledFilter {
+    /// Whether any leaf reads the vector column's validity. Such a filter
+    /// needs the vector fetched for the filter pass itself, not only after
+    /// rows survive.
+    #[must_use]
+    pub fn needs_vector(&self) -> bool {
+        match self {
+            Self::And(children) | Self::Or(children) => children.iter().any(Self::needs_vector),
+            Self::Not(child) => child.needs_vector(),
+            Self::VectorNullCheck { .. } => true,
+            Self::Comparison { .. } | Self::NullCheck { .. } | Self::InList { .. } => false,
+        }
+    }
 }
 
 /// Evaluate a compiled filter: only TRUE rows survive. UNKNOWN and FALSE both
@@ -179,6 +205,9 @@ fn evaluate_truth(filter: &CompiledFilter, batch: &RowBatch) -> TruthMask {
             Some(column) => null_check_truth(column, *is_null, row_count),
             None => TruthMask::all_unknown(row_count),
         },
+        CompiledFilter::VectorNullCheck { is_null } => {
+            vector_null_check_truth(&batch.vector, *is_null, row_count)
+        }
         CompiledFilter::InList { slot, literals } => match batch.scalars.get(*slot) {
             Some(column) => in_list_truth(column, literals, row_count),
             None => TruthMask::all_unknown(row_count),
@@ -425,6 +454,42 @@ fn null_check_truth(column: &ScalarColumn, is_null: bool, rows: usize) -> TruthM
         }
     }
     // A null check never leaves a row UNKNOWN while the slot exists.
+    let false_words: Vec<u64> = true_words.iter().map(|word| !word).collect();
+    TruthMask {
+        true_rows: RowMask::from_words(true_words, rows),
+        false_rows: RowMask::from_words(false_words, rows),
+    }
+}
+
+/// A list-field null check reads the vector column's validity — a list has
+/// no scalar slot. Decode collapses null, empty and partial lists into
+/// unusable rows, so `is_null` matches unusable rows and nothing finer. The
+/// check never yields UNKNOWN; rows past a short column read as null,
+/// exactly like the scalar kernel's tail.
+fn vector_null_check_truth(vector: &VectorColumn, is_null: bool, rows: usize) -> TruthMask {
+    let n = vector.row_count().min(rows);
+    let wide = rows.div_ceil(64);
+    let mut true_words = match (&vector.validity, is_null) {
+        (Validity::AllValid, true) | (Validity::AllNull, false) => vec![0_u64; wide],
+        (Validity::AllValid, false) | (Validity::AllNull, true) => vec![u64::MAX; wide],
+        (Validity::Bits(words), true) => {
+            let mut bits: Vec<u64> = words.iter().take(wide).map(|word| !word).collect();
+            bits.resize(wide, u64::MAX);
+            bits
+        }
+        (Validity::Bits(words), false) => {
+            let mut bits: Vec<u64> = words.iter().take(wide).copied().collect();
+            bits.resize(wide, 0);
+            bits
+        }
+    };
+    if n < rows {
+        if is_null {
+            set_bit_range(&mut true_words, n, rows);
+        } else {
+            clear_bit_range(&mut true_words, n, rows);
+        }
+    }
     let false_words: Vec<u64> = true_words.iter().map(|word| !word).collect();
     TruthMask {
         true_rows: RowMask::from_words(true_words, rows),
@@ -840,6 +905,15 @@ pub mod reference {
                 }
                 result
             }
+            CompiledFilter::VectorNullCheck { is_null } => {
+                let mut result = false_rows();
+                for row in 0..row_count {
+                    if batch.vector.is_usable(row) != *is_null {
+                        result.true_rows.set(row);
+                    }
+                }
+                result
+            }
             CompiledFilter::InList { slot, literals } => {
                 let mut result = false_rows();
                 if let Some(column) = batch.scalars.get(*slot) {
@@ -1078,6 +1152,64 @@ mod tests {
             comparison,
         ]);
         assert_eq!(evaluate(&both, &batch).selection().0, vec![0]);
+    }
+
+    #[test]
+    fn vector_null_checks_read_the_vector_column() {
+        let mut batch = batch_of(Vec::new(), 4);
+        batch.vector = VectorColumn {
+            offsets: vec![0, 2, 2, 2, 4],
+            values: vec![1.0, 2.0, 3.0, 4.0],
+            validity: Validity::Bits(vec![0b1001]),
+        };
+        let is_null = CompiledFilter::VectorNullCheck { is_null: true };
+        assert_eq!(evaluate(&is_null, &batch).selection().0, vec![1, 2]);
+        let not_null = CompiledFilter::VectorNullCheck { is_null: false };
+        assert_eq!(evaluate(&not_null, &batch).selection().0, vec![0, 3]);
+
+        // NOT flips the check: unusable rows satisfy NOT(is_not_null).
+        let flipped =
+            CompiledFilter::Not(Box::new(CompiledFilter::VectorNullCheck { is_null: false }));
+        assert_eq!(evaluate(&flipped, &batch).selection().0, vec![1, 2]);
+
+        // A uniformly usable column answers without consulting bits; rows
+        // past a short column read as unusable (null).
+        let mut batch = batch_of(Vec::new(), 4);
+        batch.vector = VectorColumn {
+            offsets: vec![0, 1, 2, 3],
+            values: vec![1.0, 2.0, 3.0],
+            validity: Validity::AllValid,
+        };
+        assert_eq!(
+            evaluate(&CompiledFilter::VectorNullCheck { is_null: false }, &batch)
+                .selection()
+                .0,
+            vec![0, 1, 2]
+        );
+        assert_eq!(
+            evaluate(&CompiledFilter::VectorNullCheck { is_null: true }, &batch)
+                .selection()
+                .0,
+            vec![3]
+        );
+
+        // needs_vector marks exactly the filters that read the column.
+        assert!(CompiledFilter::VectorNullCheck { is_null: true }.needs_vector());
+        assert!(!cmp(0, CompareOp::Eq, LiteralValue::Int64(1)).needs_vector());
+        assert!(
+            !CompiledFilter::NullCheck {
+                slot: 0,
+                is_null: true
+            }
+            .needs_vector()
+        );
+        assert!(
+            CompiledFilter::And(vec![
+                cmp(0, CompareOp::Eq, LiteralValue::Int64(1)),
+                CompiledFilter::VectorNullCheck { is_null: false },
+            ])
+            .needs_vector()
+        );
     }
 
     #[test]
@@ -1489,9 +1621,32 @@ mod tests {
         }
     }
 
+    /// A vector column with random per-row usability; usable rows carry one
+    /// element, unusable ones none — only validity matters to null checks.
+    /// Sometimes short, to exercise the null tail past a short column.
+    fn random_vector(rng: &mut Rng, rows: usize) -> VectorColumn {
+        let mut offsets = Vec::with_capacity(rows + 1);
+        let mut values = Vec::new();
+        let mut flags = Vec::with_capacity(rows);
+        offsets.push(0);
+        for _ in 0..rows {
+            let usable = rng.below(4) != 0;
+            if usable {
+                values.push(1.0);
+            }
+            flags.push(usable);
+            offsets.push(values.len());
+        }
+        VectorColumn {
+            offsets,
+            values,
+            validity: Validity::from_flags(flags.into_iter()),
+        }
+    }
+
     fn random_leaf(rng: &mut Rng, kinds: [Kind; 2]) -> CompiledFilter {
         let slot = rng.below(3); // 2 names a slot no column fills.
-        match rng.below(5) {
+        match rng.below(6) {
             0 => CompiledFilter::NullCheck {
                 slot,
                 is_null: rng.below(2) == 0,
@@ -1524,6 +1679,11 @@ mod tests {
                 };
                 CompiledFilter::Comparison { slot, op, literal }
             }
+            // The vector column's null check: usability is binary, so this
+            // leaf never yields UNKNOWN.
+            4 => CompiledFilter::VectorNullCheck {
+                is_null: rng.below(2) == 0,
+            },
             // A hand-built `Comparison` with a null-check operator (the
             // planner never makes one): UNKNOWN everywhere.
             _ => CompiledFilter::Comparison {
@@ -1572,6 +1732,8 @@ mod tests {
 
     /// Two scalar slots of random types; the second is sometimes shorter or
     /// empty, exercising the short-column tail and the empty-column paths.
+    /// The vector column is sometimes absent, short or random, for the same
+    /// coverage on the vector null check.
     fn random_batch(rng: &mut Rng, rows: usize) -> RowBatch {
         let kinds = [KINDS[rng.below(6)], KINDS[rng.below(6)]];
         let mut scalars = vec![random_column(rng, kinds[0], rows)];
@@ -1580,9 +1742,14 @@ mod tests {
             1 => scalars.push(random_column(rng, kinds[1], 0)),
             _ => scalars.push(random_column(rng, kinds[1], rows)),
         }
+        let vector = match rng.below(4) {
+            0 => VectorColumn::default(),
+            1 => random_vector(rng, rows / 2),
+            _ => random_vector(rng, rows),
+        };
         RowBatch {
             rows: 0..rows,
-            vector: VectorColumn::default(),
+            vector,
             scalars,
         }
     }

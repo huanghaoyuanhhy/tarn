@@ -797,7 +797,7 @@ async fn scan_file<C: StageCheckpoint>(
                 counters.deleted += 1;
                 continue;
             }
-            if !batch.vector.validity[row] {
+            if !batch.vector.is_usable(row) {
                 counters.null += 1;
                 continue;
             }

@@ -10,9 +10,9 @@ use tarn_core::schema::{DataType, Field, FieldId};
 use tarn_core::source::SourceSpec;
 use tarn_format_parquet::ParquetScannerFactory;
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
-use tarn_query::batch::ScalarColumn;
+use tarn_query::batch::{ScalarColumn, Validity};
 use tarn_query::error::ScanError;
-use tarn_query::filter::{CompiledFilter, LiteralValue};
+use tarn_query::filter::{CompiledFilter, LiteralValue, evaluate};
 use tarn_query::prune::{PruneDecision, evaluate_bounds};
 use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory};
 use tarn_storage::opendal::ObjectStore;
@@ -271,9 +271,42 @@ async fn scan_batch_decodes_scalars_vectors_and_nulls() {
     );
 
     // Vectors: row 0 usable, row 1 null, row 2 empty, row 3 usable.
-    assert_eq!(batch.vector.validity, vec![true, false, false, true, false]);
+    assert_eq!(batch.vector.validity, Validity::Bits(vec![0b01001]));
     assert_eq!(batch.vector.slice(0), &[1.0, 0.0]);
     assert_eq!(batch.vector.slice(3), &[0.5, -0.5]);
+}
+
+#[tokio::test]
+async fn list_null_checks_evaluate_the_decoded_vector_validity() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "table/data/part-c.parquet", &fixture).await;
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+    let mut scanner = factory
+        .open(&file_info("table/data/part-c.parquet", size, 5))
+        .unwrap();
+
+    // The pump's filter pass when the filter reads the vector's validity:
+    // the column rides the batch instead of a scalar slot (search design §6).
+    let batch = scanner
+        .scan_batch(
+            0,
+            0..5,
+            &tarn_query::batch::ScanColumns {
+                vector: true,
+                scalars: vec![],
+            },
+        )
+        .await
+        .unwrap();
+
+    // Null, empty and partial lists all decode to unusable rows — the
+    // finest distinction a null check on a list can serve.
+    let is_null = CompiledFilter::VectorNullCheck { is_null: true };
+    assert_eq!(evaluate(&is_null, &batch).selection().0, vec![1, 2, 4]);
+    let not_null = CompiledFilter::VectorNullCheck { is_null: false };
+    assert_eq!(evaluate(&not_null, &batch).selection().0, vec![0, 3]);
 }
 
 #[tokio::test]
@@ -354,7 +387,7 @@ async fn writer_v2_pages_decode() {
         .await
         .unwrap();
     assert_eq!(first.rows, 0..2);
-    assert_eq!(first.vector.validity, vec![true, false]);
+    assert_eq!(first.vector.validity, Validity::Bits(vec![0b01]));
 
     // The second group's rows are file-local ids 2..5.
     let second = scanner
@@ -369,7 +402,7 @@ async fn writer_v2_pages_decode() {
         .await
         .unwrap();
     assert_eq!(second.rows, 2..5);
-    assert_eq!(second.vector.validity, vec![false, true, false]);
+    assert_eq!(second.vector.validity, Validity::Bits(vec![0b010]));
     assert_eq!(second.vector.slice(1), &[0.5, -0.5]);
 }
 
@@ -392,7 +425,7 @@ async fn scalar_only_scan_skips_the_vector_column() {
         )
         .await
         .unwrap();
-    assert!(batch.vector.validity.is_empty(), "no vector rows decoded");
+    assert_eq!(batch.vector.row_count(), 0, "no vector rows decoded");
     assert_eq!(batch.scalars.len(), 1);
 }
 
@@ -436,15 +469,10 @@ async fn recycled_vectors_reuse_capacity_without_retaining_previous_rows() {
         };
 
         let first = scanner.scan_batch(0, 0..6, &columns).await.unwrap();
-        let allocations = (
-            first.vector.values.as_ptr(),
-            first.vector.offsets.as_ptr(),
-            first.vector.validity.as_ptr(),
-        );
+        let allocations = (first.vector.values.as_ptr(), first.vector.offsets.as_ptr());
         let capacities = (
             first.vector.values.capacity(),
             first.vector.offsets.capacity(),
-            first.vector.validity.capacity(),
         );
         scanner.recycle_batch(first);
 
@@ -454,12 +482,11 @@ async fn recycled_vectors_reuse_capacity_without_retaining_previous_rows() {
         let second = scanner.scan_batch(1, 6..10, &columns).await.unwrap();
         assert_eq!(second.vector.values, vec![8.0, -8.0, 3.0, 4.0]);
         assert_eq!(second.vector.offsets, vec![0, 0, 0, 2, 4]);
-        assert_eq!(second.vector.validity, vec![false, false, false, true]);
+        assert_eq!(second.vector.validity, Validity::Bits(vec![0b1000]));
         assert_eq!(
             (
                 second.vector.values.as_ptr(),
                 second.vector.offsets.as_ptr(),
-                second.vector.validity.as_ptr(),
             ),
             allocations,
             "dictionary: {dictionary}"
@@ -468,7 +495,6 @@ async fn recycled_vectors_reuse_capacity_without_retaining_previous_rows() {
             (
                 second.vector.values.capacity(),
                 second.vector.offsets.capacity(),
-                second.vector.validity.capacity(),
             ),
             capacities
         );
@@ -482,7 +508,7 @@ async fn recycled_vectors_reuse_capacity_without_retaining_previous_rows() {
             third.vector.offsets,
             (0..=8).map(|row| row * 4).collect::<Vec<_>>()
         );
-        assert_eq!(third.vector.validity, vec![true; 8]);
+        assert_eq!(third.vector.validity, Validity::AllValid);
     }
 }
 
@@ -510,10 +536,10 @@ async fn unrecycled_batches_keep_their_owned_vectors_across_later_reads() {
     let again = scanner.scan_batch(1, 2..5, &columns).await.unwrap();
     assert_eq!(again.vector.values, vec![0.5, -0.5]);
     assert_eq!(again.vector.offsets, vec![0, 0, 2, 2]);
-    assert_eq!(again.vector.validity, vec![false, true, false]);
+    assert_eq!(again.vector.validity, Validity::Bits(vec![0b010]));
     assert_eq!(first.vector.values, vec![1.0, 0.0]);
     assert_eq!(first.vector.offsets, vec![0, 2, 2]);
-    assert_eq!(first.vector.validity, vec![true, false]);
+    assert_eq!(first.vector.validity, Validity::Bits(vec![0b01]));
 }
 
 #[tokio::test]
@@ -538,7 +564,7 @@ async fn recycled_partial_vector_slice_does_not_shift_the_next_full_group() {
     assert_eq!(full.rows, 0..5);
     assert_eq!(full.vector.values, vec![1.0, 0.0, 0.5, -0.5]);
     assert_eq!(full.vector.offsets, vec![0, 2, 2, 2, 4, 4]);
-    assert_eq!(full.vector.validity, vec![true, false, false, true, false]);
+    assert_eq!(full.vector.validity, Validity::Bits(vec![0b01001]));
 }
 
 #[tokio::test]
@@ -757,6 +783,6 @@ async fn vector_fields_added_later_serve_unusable_rows() {
         .unwrap();
     // A file predating the vector field carries no vectors: every row is
     // unusable and none can score.
-    assert_eq!(batch.vector.validity, vec![false, false]);
+    assert_eq!(batch.vector.validity, Validity::AllNull);
     assert_eq!(batch.vector.slice(0), &[] as &[f32]);
 }

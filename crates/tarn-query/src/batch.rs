@@ -35,23 +35,42 @@ pub struct RowBatch {
 }
 
 /// The vector column of a batch: flat values plus row boundaries. `offsets`
-/// has `row_count + 1` entries (prefix sums); `validity` has one entry per
-/// row — `false` for null or unusable vectors, which never reach the kernel.
+/// has `row_count + 1` entries (prefix sums); `validity` marks one bit per
+/// row — unset for null or unusable vectors, which never reach the kernel.
 #[derive(Debug, Default)]
 pub struct VectorColumn {
     pub offsets: Vec<usize>,
     pub values: Vec<f32>,
-    pub validity: Vec<bool>,
+    pub validity: Validity,
 }
 
 impl VectorColumn {
     /// The usable dimension of the first valid vector, if any.
     #[must_use]
     pub fn first_valid_dimension(&self) -> Option<usize> {
-        self.validity
-            .iter()
-            .position(|valid| *valid)
-            .map(|row| self.offsets[row + 1] - self.offsets[row])
+        let row =
+            match &self.validity {
+                Validity::AllValid if self.row_count() > 0 => Some(0),
+                Validity::AllValid | Validity::AllNull => None,
+                Validity::Bits(words) => words
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &word)| word != 0)
+                    .map(|(index, &word)| {
+                        index * 64 + usize::try_from(word.trailing_zeros()).unwrap_or(64)
+                    }),
+            }?;
+        let start = *self.offsets.get(row)?;
+        let end = *self.offsets.get(row + 1)?;
+        Some(end - start)
+    }
+
+    /// Whether the row's vector is usable: present and complete. Null, empty
+    /// and partial lists all decode to unusable, so this is the finest
+    /// distinction the column carries.
+    #[must_use]
+    pub fn is_usable(&self, row: usize) -> bool {
+        self.validity.is_valid(row, self.row_count())
     }
 
     /// The vector slice for a row; empty when the row is out of range.
@@ -68,7 +87,7 @@ impl VectorColumn {
 
     #[must_use]
     pub fn row_count(&self) -> usize {
-        self.validity.len()
+        self.offsets.len().saturating_sub(1)
     }
 }
 
@@ -83,6 +102,13 @@ pub enum Validity {
     AllNull,
     /// One bit per row, set where the row holds a value.
     Bits(Vec<u64>),
+}
+
+impl Default for Validity {
+    /// A column with no known values reads as holding nothing.
+    fn default() -> Self {
+        Self::AllNull
+    }
 }
 
 impl Validity {
@@ -667,12 +693,25 @@ mod tests {
         let vector = VectorColumn {
             offsets: vec![0, 2, 2, 5],
             values: vec![1.0, 2.0, 3.0, 4.0, 5.0],
-            validity: vec![true, false, true],
+            validity: Validity::Bits(vec![0b101]),
         };
         assert_eq!(vector.slice(0), &[1.0, 2.0]);
         assert_eq!(vector.slice(1), &[] as &[f32]);
         assert_eq!(vector.slice(2), &[3.0, 4.0, 5.0]);
         assert_eq!(vector.first_valid_dimension(), Some(2));
+        assert!(vector.is_usable(0));
+        assert!(!vector.is_usable(1));
+        assert!(!vector.is_usable(3), "out of range reads as unusable");
+
+        let uniform = VectorColumn {
+            offsets: vec![0, 2, 4],
+            values: vec![1.0, 2.0, 3.0, 4.0],
+            validity: Validity::AllValid,
+        };
+        assert_eq!(uniform.first_valid_dimension(), Some(2));
+        let empty = VectorColumn::default();
+        assert_eq!(empty.first_valid_dimension(), None);
+        assert_eq!(empty.row_count(), 0);
     }
 
     #[test]

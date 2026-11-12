@@ -20,12 +20,11 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::{Page, PageReader};
 use parquet::data_type::{ByteArray, DataType};
 use parquet::decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder};
-use parquet::encodings::rle::RleDecoder;
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescPtr;
-use parquet::util::bit_util::{BitReader, num_required_bits};
+use parquet::util::bit_util::num_required_bits;
 use serde_json::Value;
 use tarn_core::schema::{DataType as DomainDataType, Field};
 use tarn_query::batch::{ScalarColumn, StrColumn, TypedColumn, Validity, VectorColumn};
@@ -107,17 +106,17 @@ impl<T: DataType> Default for DecodedChunk<T> {
 pub(super) struct VectorDecodeBuffers {
     decoded: DecodedChunk<parquet::data_type::FloatType>,
     offsets: Vec<usize>,
-    validity: Vec<bool>,
+    words: Vec<u64>,
 }
 
 impl VectorDecodeBuffers {
     pub(super) fn recycle(&mut self, mut vector: VectorColumn) {
         vector.values.clear();
-        vector.offsets.clear();
-        vector.validity.clear();
         self.decoded.values = vector.values;
         self.offsets = vector.offsets;
-        self.validity = vector.validity;
+        if let Validity::Bits(words) = vector.validity {
+            self.words = words;
+        }
     }
 }
 
@@ -136,11 +135,65 @@ fn read_vlq(data: &[u8], cursor: &mut usize) -> Option<u64> {
     None
 }
 
-/// Validate the RLE runs themselves, rather than reading one level beyond the
-/// declaration: the final bit-packed group can contain legal padding.
-fn validate_level_runs(bytes: &[u8], count: usize, width: u8) -> parquet::errors::Result<()> {
+/// A level stream's counts, extracted while decoding so callers never re-walk
+/// the levels: `at_max` is the entries at the maximum level (the page's
+/// physical values) and `zeros` the zero entries (V2's row starts).
+#[derive(Clone, Copy)]
+struct LevelCounts {
+    at_max: usize,
+    zeros: usize,
+}
+
+/// Decode one level stream, validating run structure, per-value bounds and
+/// the page's declared count in the same pass that fills `levels`. The
+/// upstream decoder cannot fuse these: `RleDecoder` walks runs without count
+/// or bound checks, which forced a separate byte-level validation pass and a
+/// post-decode bounds sweep over every level.
+fn decode_levels(
+    encoding: Encoding,
+    bytes: &[u8],
+    count: usize,
+    max_level: i16,
+    levels: &mut Vec<i16>,
+) -> parquet::errors::Result<LevelCounts> {
+    let width = num_required_bits(u64::try_from(max_level)?);
+    let start = levels.len();
+    let end = start
+        .checked_add(count)
+        .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
+    levels.resize(end, 0);
+    let slice = &mut levels[start..end];
+    match encoding {
+        Encoding::RLE => decode_rle_runs(bytes, count, width, max_level, slice),
+        #[allow(deprecated)]
+        Encoding::BIT_PACKED => decode_bit_packed_levels(bytes, count, width, max_level, slice),
+        _ => Err(parquet::errors::ParquetError::General(format!(
+            "invalid level encoding {encoding}"
+        ))),
+    }
+}
+
+/// The hybrid RLE level encoding: a sequence of runs, each either one value
+/// repeated (header even) or eight-value bit-packed groups (header odd). Run
+/// arithmetic keeps the strict rules the standalone validator enforced: RLE
+/// runs may not overshoot the declared count, bit-packed padding may
+/// overshoot by fewer than eight values only as the final run, and the
+/// stream must cover the declaration.
+fn decode_rle_runs(
+    bytes: &[u8],
+    count: usize,
+    width: u8,
+    max_level: i16,
+    out: &mut [i16],
+) -> parquet::errors::Result<LevelCounts> {
     let mut cursor = 0usize;
-    let mut decoded = 0usize;
+    let mut declared = 0usize;
+    let mut counts = LevelCounts {
+        at_max: 0,
+        zeros: 0,
+    };
+    let max = u64::try_from(max_level)?;
+    let value_width = usize::from(width).div_ceil(8);
     while cursor < bytes.len() {
         let Some(header) = read_vlq(bytes, &mut cursor) else {
             return Err(parquet::errors::ParquetError::General(
@@ -150,23 +203,45 @@ fn validate_level_runs(bytes: &[u8], count: usize, width: u8) -> parquet::errors
         if header == 0 {
             break;
         }
-        let run = if header & 1 == 0 {
-            let values = usize::try_from(header >> 1)?;
-            let width = usize::from(width).div_ceil(8);
-            cursor = cursor
-                .checked_add(width)
+        if header & 1 == 0 {
+            let run = usize::try_from(header >> 1)?;
+            let end = cursor
+                .checked_add(value_width)
                 .filter(|end| *end <= bytes.len())
                 .ok_or_else(|| {
                     parquet::errors::ParquetError::General("truncated RLE level run".into())
                 })?;
-            if decoded.saturating_add(values) > count {
+            let mut value = 0_u64;
+            for (index, &byte) in bytes[cursor..end].iter().enumerate() {
+                value |= u64::from(byte) << (8 * index);
+            }
+            cursor = end;
+            if value > max {
+                return Err(parquet::errors::ParquetError::General(format!(
+                    "level {value} exceeds maximum {max_level}"
+                )));
+            }
+            if declared.saturating_add(run) > count {
                 return Err(parquet::errors::ParquetError::General(
                     "RLE level run exceeds the page declaration".into(),
                 ));
             }
-            values
+            let value = i16::try_from(value).expect("level below max fits i16");
+            out[declared..declared + run].fill(value);
+            if value == max_level {
+                counts.at_max += run;
+            }
+            if value == 0 {
+                counts.zeros += run;
+            }
+            declared += run;
         } else {
             let groups = usize::try_from(header >> 1)?;
+            if groups == 0 {
+                return Err(parquet::errors::ParquetError::General(
+                    "empty bit-packed level run".into(),
+                ));
+            }
             let values = groups.checked_mul(8).ok_or_else(|| {
                 parquet::errors::ParquetError::General("level run count overflow".into())
             })?;
@@ -179,95 +254,144 @@ fn validate_level_runs(bytes: &[u8], count: usize, width: u8) -> parquet::errors
                 .ok_or_else(|| {
                     parquet::errors::ParquetError::General("truncated bit-packed level run".into())
                 })?;
-            let total = decoded.saturating_add(values);
+            let total = declared.saturating_add(values);
             if total > count {
                 // A final bit-packed group is padded to eight values. There
-                // can be no later run after such padding.
+                // can be no later run after such padding, and the padding
+                // bits are unspecified — never written, never checked.
                 if total > count.saturating_add(7) || end != bytes.len() {
                     return Err(parquet::errors::ParquetError::General(
                         "bit-packed level run exceeds the page declaration".into(),
                     ));
                 }
-                // Padding bits are unspecified and need not be zero.
             }
+            let writable = values.min(count - declared);
+            decode_bit_packed_values(
+                bytes,
+                cursor,
+                writable,
+                width,
+                max_level,
+                &mut out[declared..],
+                &mut counts,
+            )?;
             cursor = end;
-            values
-        };
-        decoded = decoded
-            .checked_add(run)
-            .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
+            declared += values;
+        }
     }
-    if decoded < count || decoded > count.saturating_add(7) {
+    if declared < count || declared > count.saturating_add(7) {
         return Err(parquet::errors::ParquetError::General(format!(
-            "level runs contain {decoded} values, page declares {count}"
+            "level runs contain {declared} values, page declares {count}"
         )));
+    }
+    Ok(counts)
+}
+
+/// One LSB-first bit-packed value of `width` bits starting at bit `bit` past
+/// `base`. The run's bytes are bounds-checked before this runs, so the
+/// value's bits stay in range; the load zero-pads past the slice end and the
+/// mask drops the padding. The mask bounds the value to `width` ≤ 15 bits,
+/// far inside `i16`. Only the `width > 8` fallback of
+/// [`decode_bit_packed_values`] uses this — common widths decode a whole
+/// group per load.
+#[allow(clippy::cast_possible_truncation)]
+fn unpack_bits(bytes: &[u8], base: usize, bit: usize, width: u8) -> i16 {
+    let mut buf = [0_u8; 8];
+    let at = base + bit / 8;
+    let take = (bytes.len() - at).min(8);
+    buf[..take].copy_from_slice(&bytes[at..at + take]);
+    let mask = (1_u64 << width) - 1;
+    let shift = u32::try_from(bit % 8).expect("bit offset fits u32");
+    ((u64::from_le_bytes(buf) >> shift) & mask) as i16
+}
+
+/// Up to eight bytes as a little-endian word, clamped at the slice end so a
+/// final partial group zero-pads; only masked-off padding bits read there.
+fn load_le(bytes: &[u8], at: usize, take: usize) -> u64 {
+    let mut buf = [0_u8; 8];
+    buf[..take.min(bytes.len() - at)].copy_from_slice(&bytes[at..at + take.min(bytes.len() - at)]);
+    u64::from_le_bytes(buf)
+}
+
+/// Decode `writable` LSB-first bit-packed values starting at byte `at` of
+/// `bytes`, writing to `out` from its front: one load per eight-value group
+/// for the widths a level stream can carry (`width ≤ 8`, where each group
+/// occupies exactly `width` bytes and starts byte-aligned), per-value
+/// unpacking past that. Every value's bound is checked and the at-max and
+/// zero counts accumulate into `counts`.
+#[allow(clippy::cast_possible_truncation)] // masked values fit i16; slot shifts fit u32
+fn decode_bit_packed_values(
+    bytes: &[u8],
+    at: usize,
+    writable: usize,
+    width: u8,
+    max_level: i16,
+    out: &mut [i16],
+    counts: &mut LevelCounts,
+) -> parquet::errors::Result<()> {
+    let group_width = usize::from(width);
+    if width <= 8 {
+        let mask = (1_u64 << width) - 1;
+        let shift = u32::from(width);
+        let mut word = 0_u64;
+        for (index, slot) in out.iter_mut().take(writable).enumerate() {
+            let offset = index % 8;
+            if offset == 0 {
+                word = load_le(bytes, at + (index / 8) * group_width, group_width);
+            }
+            let value = ((word >> (offset as u32 * shift)) & mask) as i16;
+            if value > max_level {
+                return Err(parquet::errors::ParquetError::General(format!(
+                    "level {value} exceeds maximum {max_level}"
+                )));
+            }
+            *slot = value;
+            counts.at_max += usize::from(value == max_level);
+            counts.zeros += usize::from(value == 0);
+        }
+    } else {
+        let mut bit = 0usize;
+        for slot in out.iter_mut().take(writable) {
+            let value = unpack_bits(bytes, at, bit, width);
+            if value > max_level {
+                return Err(parquet::errors::ParquetError::General(format!(
+                    "level {value} exceeds maximum {max_level}"
+                )));
+            }
+            *slot = value;
+            counts.at_max += usize::from(value == max_level);
+            counts.zeros += usize::from(value == 0);
+            bit += usize::from(width);
+        }
     }
     Ok(())
 }
 
-fn decode_levels(
-    encoding: Encoding,
-    bytes: Bytes,
+/// The deprecated whole-stream bit-packed level encoding: raw LSB-first
+/// values back to back, sized exactly by the declared count.
+fn decode_bit_packed_levels(
+    bytes: &[u8],
     count: usize,
+    width: u8,
     max_level: i16,
-    levels: &mut Vec<i16>,
-) -> parquet::errors::Result<()> {
-    let width = num_required_bits(u64::try_from(max_level)?);
-    match encoding {
-        Encoding::RLE => validate_level_runs(&bytes, count, width)?,
-        #[allow(deprecated)]
-        Encoding::BIT_PACKED => {
-            let expected = count
-                .checked_mul(usize::from(width))
-                .ok_or_else(|| {
-                    parquet::errors::ParquetError::General("level byte length overflow".into())
-                })?
-                .div_ceil(8);
-            if bytes.len() != expected {
-                return Err(parquet::errors::ParquetError::General(format!(
-                    "bit-packed levels occupy {} bytes, expected {expected}",
-                    bytes.len()
-                )));
-            }
-        }
-        _ => {
-            return Err(parquet::errors::ParquetError::General(format!(
-                "invalid level encoding {encoding}"
-            )));
-        }
+    out: &mut [i16],
+) -> parquet::errors::Result<LevelCounts> {
+    let expected = count
+        .checked_mul(usize::from(width))
+        .ok_or_else(|| parquet::errors::ParquetError::General("level byte length overflow".into()))?
+        .div_ceil(8);
+    if bytes.len() != expected {
+        return Err(parquet::errors::ParquetError::General(format!(
+            "bit-packed levels occupy {} bytes, expected {expected}",
+            bytes.len()
+        )));
     }
-    let start = levels.len();
-    let end = start
-        .checked_add(count)
-        .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
-    levels.resize(end, 0);
-    let read = match encoding {
-        Encoding::RLE => {
-            let mut decoder = RleDecoder::new(width);
-            decoder.set_data(bytes)?;
-            decoder.get_batch(&mut levels[start..])?
-        }
-        #[allow(deprecated)]
-        Encoding::BIT_PACKED => {
-            let mut reader = BitReader::new(bytes);
-            reader.get_batch(&mut levels[start..], usize::from(width))
-        }
-        _ => unreachable!("level encoding validated above"),
+    let mut counts = LevelCounts {
+        at_max: 0,
+        zeros: 0,
     };
-    if read != count {
-        return Err(parquet::errors::ParquetError::General(format!(
-            "decoded {read} of {count} levels"
-        )));
-    }
-    if let Some(level) = levels[start..]
-        .iter()
-        .find(|level| **level < 0 || **level > max_level)
-    {
-        return Err(parquet::errors::ParquetError::General(format!(
-            "level {level} exceeds maximum {max_level}"
-        )));
-    }
-    Ok(())
+    decode_bit_packed_values(bytes, 0, count, width, max_level, out, &mut counts)?;
+    Ok(counts)
 }
 
 /// Locate the three buffers in a V1 page without interpreting the values.
@@ -412,37 +536,47 @@ fn decode_page_levels<T: DataType>(
     count: usize,
     rep_encoding: Encoding,
     def_encoding: Encoding,
-    rep: Bytes,
-    def: Bytes,
+    rep: &Bytes,
+    def: &Bytes,
     decoded: &mut DecodedChunk<T>,
-) -> parquet::errors::Result<std::ops::Range<usize>> {
+) -> parquet::errors::Result<(std::ops::Range<usize>, LevelCounts, LevelCounts)> {
     let start = decoded.defs.len();
     let end = start
         .checked_add(count)
         .ok_or_else(|| parquet::errors::ParquetError::General("level count overflow".into()))?;
-    if descr.max_def_level() > 0 {
+    let def_counts = if descr.max_def_level() > 0 {
         decode_levels(
             def_encoding,
             def,
             count,
             descr.max_def_level(),
             &mut decoded.defs,
-        )?;
+        )?
     } else {
+        // A required column has no definition stream: every entry holds a
+        // value at the (zero) maximum, and every entry is a row start.
         decoded.defs.resize(end, 0);
-    }
-    if descr.max_rep_level() > 0 {
+        LevelCounts {
+            at_max: count,
+            zeros: count,
+        }
+    };
+    let rep_counts = if descr.max_rep_level() > 0 {
         decode_levels(
             rep_encoding,
             rep,
             count,
             descr.max_rep_level(),
             &mut decoded.reps,
-        )?;
+        )?
     } else {
         decoded.reps.resize(end, 0);
-    }
-    Ok(start..end)
+        LevelCounts {
+            at_max: 0,
+            zeros: count,
+        }
+    };
+    Ok((start..end, def_counts, rep_counts))
 }
 
 struct V1Page {
@@ -478,17 +612,21 @@ fn decode_v1<T: DataType>(
     } = page;
     let count = usize::try_from(num_values)?;
     let (rep, def, data) = v1_buffers(&buf, rep_encoding, def_encoding, descr, count)?;
-    let range = decode_page_levels(descr, count, rep_encoding, def_encoding, rep, def, decoded)?;
-    let expected = decoded.defs[range]
-        .iter()
-        .filter(|level| **level == descr.max_def_level())
-        .count();
+    let (_range, def_counts, _rep_counts) = decode_page_levels(
+        descr,
+        count,
+        rep_encoding,
+        def_encoding,
+        &rep,
+        &def,
+        decoded,
+    )?;
     decode_values::<T>(
         descr,
         dictionary,
         encoding,
         &data,
-        expected,
+        def_counts.at_max,
         &mut decoded.values,
     )
 }
@@ -517,38 +655,33 @@ fn decode_v2<T: DataType>(
         .ok_or_else(|| {
             parquet::errors::ParquetError::General("level lengths exceed its page".into())
         })?;
-    let range = decode_page_levels(
+    let (range, def_counts, rep_counts) = decode_page_levels(
         descr,
         count,
         Encoding::RLE,
         Encoding::RLE,
-        buf.slice(..rep_len),
-        buf.slice(rep_len..value_start),
+        &buf.slice(..rep_len),
+        &buf.slice(rep_len..value_start),
         decoded,
     )?;
     let page_rows = usize::try_from(num_rows)?;
-    let reps = &decoded.reps[range.clone()];
-    let starts = reps.iter().filter(|rep| **rep == 0).count();
     // V2 pages start at record boundaries. A continuation here would shift
     // the row count without declaring a new row.
-    if starts != page_rows || reps.last().is_some_and(|rep| *rep != 0) {
+    if rep_counts.zeros != page_rows || decoded.reps[range].last().is_some_and(|rep| *rep != 0) {
         return Err(parquet::errors::ParquetError::General(format!(
-            "V2 page has {starts} row starts, header declares {page_rows}"
+            "V2 page has {} row starts, header declares {page_rows}",
+            rep_counts.zeros
         )));
     }
-    let expected = decoded.defs[range]
-        .iter()
-        .filter(|level| **level == descr.max_def_level())
-        .count();
     decode_values::<T>(
         descr,
         dictionary,
         encoding,
         &buf.slice(value_start..),
-        expected,
+        def_counts.at_max,
         &mut decoded.values,
     )?;
-    if usize::try_from(num_nulls)? != count.saturating_sub(expected) {
+    if usize::try_from(num_nulls)? != count.saturating_sub(def_counts.at_max) {
         return Err(parquet::errors::ParquetError::General(
             "V2 page null count does not match definition levels".into(),
         ));
@@ -966,12 +1099,10 @@ fn null_vector_column(num_rows: usize, buffers: &mut VectorDecodeBuffers) -> Vec
     buffers.decoded.values.clear();
     buffers.offsets.clear();
     buffers.offsets.resize(num_rows + 1, 0);
-    buffers.validity.clear();
-    buffers.validity.resize(num_rows, false);
     VectorColumn {
         offsets: std::mem::take(&mut buffers.offsets),
         values: std::mem::take(&mut buffers.decoded.values),
-        validity: std::mem::take(&mut buffers.validity),
+        validity: Validity::AllNull,
     }
 }
 
@@ -1258,9 +1389,6 @@ fn reconstruct_vectors(
 ) -> Result<VectorColumn, String> {
     let DecodedChunk { defs, reps, values } = &buffers.decoded;
     let offsets = &mut buffers.offsets;
-    let validity = &mut buffers.validity;
-    offsets.clear();
-    validity.clear();
     if defs.len() != reps.len() {
         return Err(format!(
             "has {} definition levels but {} repetition levels",
@@ -1275,12 +1403,100 @@ fn reconstruct_vectors(
             Err(format!("has no levels for {num_rows} rows"))
         };
     }
+    // Fast path: uniform rows — every element present at max_def and a row
+    // start every `dim` entries. Two counting scans replace the per-element
+    // state machine; counting reductions vectorize where the early-exit
+    // walk cannot, and the walk below is skipped entirely for the common
+    // no-null shape. The checks only run when levels and values line up,
+    // so batches with any null or empty list never pay for them.
+    if num_rows > 0 && values.len() == defs.len() && values.len() % num_rows == 0 {
+        let dim = values.len() / num_rows;
+        let def_mismatches = defs.iter().filter(|&&def| def != max_def).count();
+        let rep_mismatches = reps
+            .chunks_exact(dim)
+            .map(|chunk| {
+                usize::from(chunk[0] != 0) + chunk[1..].iter().filter(|&&rep| rep != 1).count()
+            })
+            .sum::<usize>();
+        if def_mismatches == 0 && rep_mismatches == 0 {
+            offsets.clear();
+            offsets.reserve(num_rows + 1);
+            offsets.extend((0..=num_rows).map(|row| row * dim));
+            buffers.words.clear();
+            return Ok(VectorColumn {
+                offsets: std::mem::take(offsets),
+                values: std::mem::take(&mut buffers.decoded.values),
+                validity: Validity::AllValid,
+            });
+        }
+    }
+    let words = &mut buffers.words;
+    offsets.clear();
     offsets.reserve(num_rows + 1);
-    validity.reserve(num_rows);
+    words.clear();
+    words.resize(num_rows.div_ceil(64), 0);
+    offsets.push(0);
+    let cursor = walk_vector_rows(defs, reps, values.len(), max_def, num_rows, offsets, words)?;
+
+    if offsets.len() != num_rows + 1 {
+        return Err(format!(
+            "has {} rows, expected {num_rows}",
+            offsets.len() - 1
+        ));
+    }
+    if cursor != values.len() {
+        return Err(format!("consumed {cursor} of {} values", values.len()));
+    }
+
+    // Uniform validity collapses to the variant the scoring loop can skip
+    // outright; padding bits stay unset, so the popcount is exact.
+    let set = words
+        .iter()
+        .map(|word| u64::from(word.count_ones()))
+        .sum::<u64>();
+    let validity = if set == num_rows as u64 {
+        words.clear();
+        Validity::AllValid
+    } else if set == 0 {
+        words.clear();
+        Validity::AllNull
+    } else {
+        Validity::Bits(std::mem::take(words))
+    };
+
+    Ok(VectorColumn {
+        offsets: std::mem::take(offsets),
+        values: std::mem::take(&mut buffers.decoded.values),
+        validity,
+    })
+}
+
+/// Record one finished row's validity bit. Rows beyond the declared count
+/// belong to a corrupt chunk the tail check rejects, so their bits are
+/// dropped rather than indexed out of bounds.
+fn mark_row(words: &mut [u64], row: usize, num_rows: usize, valid: bool) {
+    if valid && row < num_rows {
+        words[row / 64] |= 1 << (row % 64);
+    }
+}
+
+/// The per-element walk behind [`reconstruct_vectors`]' slow path: row
+/// boundaries come from `rep == 0` entries, usability from def levels, and
+/// every structural violation is rejected as it is met rather than
+/// synthesized around. Returns the consumed value count, which the caller
+/// checks against the decoded buffer.
+fn walk_vector_rows(
+    defs: &[i16],
+    reps: &[i16],
+    values_len: usize,
+    max_def: i16,
+    num_rows: usize,
+    offsets: &mut Vec<usize>,
+    words: &mut [u64],
+) -> Result<usize, String> {
     let mut cursor = 0usize;
     let mut row_all_values = true;
     let mut row_has_values = false;
-    offsets.push(0);
 
     for (index, (&def, &rep)) in defs.iter().zip(reps).enumerate() {
         if !(0..=1).contains(&rep) {
@@ -1298,13 +1514,14 @@ fn reconstruct_vectors(
             return Err(format!("has definition level {def} at level {index}"));
         }
         if index > 0 && rep == 0 {
+            let row = offsets.len() - 1;
             offsets.push(cursor);
-            validity.push(row_has_values && row_all_values);
+            mark_row(words, row, num_rows, row_has_values && row_all_values);
             row_all_values = true;
             row_has_values = false;
         }
         if def == max_def {
-            if cursor >= values.len() {
+            if cursor >= values_len {
                 return Err(format!("values exhausted at level {index}"));
             }
             cursor += 1;
@@ -1313,21 +1530,10 @@ fn reconstruct_vectors(
             row_all_values = false;
         }
     }
+    let row = offsets.len() - 1;
     offsets.push(cursor);
-    validity.push(row_has_values && row_all_values);
-
-    if validity.len() != num_rows {
-        return Err(format!("has {} rows, expected {num_rows}", validity.len()));
-    }
-    if cursor != values.len() {
-        return Err(format!("consumed {cursor} of {} values", values.len()));
-    }
-
-    Ok(VectorColumn {
-        offsets: std::mem::take(offsets),
-        values: std::mem::take(&mut buffers.decoded.values),
-        validity: std::mem::take(validity),
-    })
+    mark_row(words, row, num_rows, row_has_values && row_all_values);
+    Ok(cursor)
 }
 
 /// Slice a group-local decoded column to the requested file-local row range:
@@ -1404,7 +1610,7 @@ pub(super) fn slice_vector(
     rows: &std::ops::Range<usize>,
 ) -> VectorColumn {
     let len = rows.end - rows.start;
-    if local_start == 0 && vector.validity.len() == len {
+    if local_start == 0 && vector.row_count() == len {
         return vector;
     }
     let base = vector.offsets.get(local_start).copied().unwrap_or(0);
@@ -1417,11 +1623,7 @@ pub(super) fn slice_vector(
     let offsets = (local_start..=local_start + len)
         .map(|index| vector.offsets.get(index).copied().unwrap_or(end) - base)
         .collect();
-    let validity = vector
-        .validity
-        .get(local_start..local_start + len)
-        .unwrap_or(&[])
-        .to_vec();
+    let validity = vector.validity.slice(local_start, len);
     vector.values = values;
     vector.offsets = offsets;
     vector.validity = validity;
@@ -1474,13 +1676,40 @@ mod tests {
         assert_eq!(vector.values.capacity(), capacity);
         assert_eq!(vector.values, [1.0, 2.0, 3.0, 4.0]);
         assert_eq!(vector.offsets, [0, 2, 2, 2, 4]);
-        assert_eq!(vector.validity, [true, false, false, false]);
+        assert_eq!(vector.validity, Validity::Bits(vec![0b0001]));
         assert_eq!(buffers.decoded.values.capacity(), 0);
+    }
+
+    #[test]
+    fn uniform_rows_take_the_fast_path() {
+        let mut buffers = VectorDecodeBuffers::default();
+        // 3 rows of dim 2, every element present: no per-row validity to
+        // store, offsets derived from the row count alone.
+        buffers.decoded.defs = vec![2; 6];
+        buffers.decoded.reps = vec![0, 1, 0, 1, 0, 1];
+        buffers.decoded.values = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let pointer = buffers.decoded.values.as_ptr();
+
+        let vector = reconstruct_vectors(&mut buffers, 2, 3).unwrap();
+        assert_eq!(vector.validity, Validity::AllValid);
+        assert_eq!(vector.offsets, [0, 2, 4, 6]);
+        assert_eq!(vector.values.as_ptr(), pointer);
+
+        // A ragged row shape falls back to the walk, which must reach the
+        // same answer through its per-element checks.
+        buffers.decoded.defs = vec![2, 2, 2, 2];
+        buffers.decoded.reps = vec![0, 1, 1, 0];
+        buffers.decoded.values = vec![1.0, 2.0, 3.0, 4.0];
+
+        let vector = reconstruct_vectors(&mut buffers, 2, 2).unwrap();
+        assert_eq!(vector.validity, Validity::AllValid);
+        assert_eq!(vector.offsets, [0, 3, 4]);
     }
 
     #[test]
     fn row_groups_reuse_buffers_without_retaining_previous_values() {
         let mut rows = vec![Some(vec![Some(1.0), Some(2.0)]); 64];
+        rows[5] = None;
         rows.extend([None, Some(Vec::new())]);
         rows.extend(vec![Some(vec![Some(3.0); 3]); 32]);
         let bytes = Bytes::from(
@@ -1501,13 +1730,13 @@ mod tests {
         buffers.decoded.reps.reserve(128);
         buffers.decoded.values.reserve(128);
         buffers.offsets.reserve(65);
-        buffers.validity.reserve(64);
+        buffers.words.reserve(1);
         let defs_pointer = buffers.decoded.defs.as_ptr();
         let reps_pointer = buffers.decoded.reps.as_ptr();
         let values_pointer = buffers.decoded.values.as_ptr();
         let offsets_pointer = buffers.offsets.as_ptr();
-        let validity_pointer = buffers.validity.as_ptr();
-        for (group, (rows, values)) in [(64, 128), (2, 0), (32, 96)].into_iter().enumerate() {
+        let words_pointer = buffers.words.as_ptr();
+        for (group, (rows, values)) in [(64, 126), (2, 0), (32, 96)].into_iter().enumerate() {
             let column = reader.metadata().row_group(group).column(0);
             let (start, len) = column.byte_range();
             let range = usize::try_from(start).unwrap()..usize::try_from(start + len).unwrap();
@@ -1529,16 +1758,23 @@ mod tests {
                     .unwrap();
             assert_eq!(vector.values.as_ptr(), values_pointer);
             assert_eq!(vector.offsets.as_ptr(), offsets_pointer);
-            assert_eq!(vector.validity.as_ptr(), validity_pointer);
             assert_eq!(vector.offsets.len(), rows + 1);
-            assert_eq!(vector.validity.len(), rows);
             match group {
-                0 => assert_eq!(vector.slice(63), [1.0, 2.0]),
+                0 => {
+                    let Validity::Bits(words) = &vector.validity else {
+                        panic!("mixed-validity rows must stay a bitmap");
+                    };
+                    assert_eq!(words.as_ptr(), words_pointer);
+                    assert_eq!(vector.slice(63), [1.0, 2.0]);
+                }
                 1 => {
                     assert_eq!(vector.offsets, [0, 0, 0]);
-                    assert_eq!(vector.validity, [false, false]);
+                    assert_eq!(vector.validity, Validity::AllNull);
                 }
-                _ => assert_eq!(vector.slice(31), [3.0, 3.0, 3.0]),
+                _ => {
+                    assert_eq!(vector.validity, Validity::AllValid);
+                    assert_eq!(vector.slice(31), [3.0, 3.0, 3.0]);
+                }
             }
             buffers.recycle(vector);
         }
