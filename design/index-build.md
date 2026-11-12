@@ -420,6 +420,15 @@ the immutable plan record is never rewritten — the completion record
 carries the actual routing, and the finalized-plan object Map consumes is
 a later stage's artifact.
 
+Training is observable while it runs and after it is frozen. Each Lloyds
+iteration reports its convergence telemetry — changed rows, the metric's
+objective, empty clusters, splits and the largest centroid movement — at
+`info`; the final summary (converged versus the iteration cap, the last
+objective with its direction, and the cluster-size distribution: min,
+median, p90, max, empty) is frozen into the artifact's diagnostics JSON
+alongside the sampling provenance. The cluster-size distribution is §10's
+build-report fact. Observing the run never changes the frozen parameters.
+
 Persist the training artifact and finalized build plan, including actual `K`, `S`
 and routing version, before Map starts. Workers verify these bindings and use the
 same bytes.
@@ -841,8 +850,8 @@ a new snapshot. Source/Mount revision invalidation is mandatory, not this option
 snapshot policy.
 
 The [Search design](search.md) §5 defines rule-based access planning and §14
-defines ANN execution. Default `exact` requests use `Scan`; explicit `auto`
-requests may select `Ann` when binding and capabilities allow it. There is no
+defines ANN execution. Default `auto` requests may select `Ann` when binding and
+capabilities allow it; explicit `exact` requests use `Scan`. There is no
 cost model or separate `Hybrid` plan: `Ann` owns the `scan_files` supplement for
 coverage within the same snapshot. Queries consume only published meta, never
 `completed-outputs.json` or other build records.

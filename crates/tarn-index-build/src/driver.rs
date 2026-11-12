@@ -344,6 +344,7 @@ struct TrainingWorker<C: StageCheckpoint> {
 
 impl<C: StageCheckpoint> TrainingWorker<C> {
     async fn run(self) -> Result<TrainingAttemptSuccess, StageStop> {
+        let started = std::time::Instant::now();
         // Stage 1a: budgeted sampling over the pinned inputs (§5).
         let sample = sample_vectors(&self.plan, &self.source, &self.budget, &self.checkpoint).await;
 
@@ -372,6 +373,20 @@ impl<C: StageCheckpoint> TrainingWorker<C> {
             }
             Err(err) => return Err(map_sampling_stop(err)),
         };
+        tracing::info!(
+            plan = %self.plan.plan_id,
+            attempt = self.attempt,
+            rows = sample.vectors.len(),
+            rows_total = sample.summary.rows_total,
+            rows_deleted = sample.summary.rows_deleted,
+            rows_null = sample.summary.rows_null,
+            rows_unencodable = sample.summary.rows_unencodable,
+            row_groups = sample.summary.row_groups_selected,
+            row_groups_total = sample.summary.row_groups_total,
+            read_bytes = sample.summary.read_bytes,
+            elapsed_ms = elapsed_ms(started),
+            "training sample collected"
+        );
 
         // Stage 1b: deterministic training and the frozen artifact (§6).
         let trained =
@@ -388,6 +403,16 @@ impl<C: StageCheckpoint> TrainingWorker<C> {
             .create_new(&artifact_key, &trained.artifact)
             .await
             .map_err(|err| StageStop::Failed(format!("artifact persistence failed: {err}")))?;
+        tracing::info!(
+            plan = %self.plan.plan_id,
+            attempt = self.attempt,
+            training_id = %trained.training_id,
+            key = %artifact_key,
+            bytes = trained.artifact.len(),
+            crc32c = %format!("{:#010x}", trained.artifact_crc32c),
+            elapsed_ms = elapsed_ms(started),
+            "training artifact persisted"
+        );
         // The gate between the artifact and its record decides which shape
         // a mid-write invalidation takes: no record means "stage did not
         // complete", never "stage completed with a missing artifact".
@@ -452,7 +477,15 @@ impl<C: StageCheckpoint> TrainingWorker<C> {
         self.state
             .create_new(&key, &bytes)
             .await
-            .map_err(|err| StageStop::Failed(format!("record persistence failed: {err}")))
+            .map_err(|err| StageStop::Failed(format!("record persistence failed: {err}")))?;
+        tracing::info!(
+            plan = %self.plan.plan_id,
+            attempt = self.attempt,
+            key = %key,
+            bytes = bytes.len(),
+            "training completion record persisted"
+        );
+        Ok(())
     }
 }
 
@@ -589,18 +622,56 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
         // The stage's durable state lives in the catalog store; the Source
         // store recovery re-acquired reads only pinned source data.
         let state = self.catalog.store().clone();
+        tracing::info!(
+            index = %plan.index_id,
+            plan = %plan.plan_id,
+            generation = %plan.index_generation,
+            input_files = plan.input_files.len(),
+            rows = plan.n_plan,
+            clusters = plan.routing.num_clusters,
+            segments = plan.routing.num_segments,
+            "index build started"
+        );
+        let training_started = std::time::Instant::now();
         match self.training_stage(&plan, &source, &state).await? {
             TrainingEnd::Terminal(state) => Ok(build_outcome(&plan, state)),
             TrainingEnd::Complete(training) => {
+                let routing = training.actual_routing;
+                let training_id = training.training_id();
+                tracing::info!(
+                    plan = %plan.plan_id,
+                    clusters = routing.map(|(clusters, _)| clusters),
+                    segments = routing.map(|(_, segments)| segments),
+                    training_id = %training_id.as_deref().unwrap_or("scan-only"),
+                    elapsed_ms = elapsed_ms(training_started),
+                    "training stage completed"
+                );
+                let map_started = std::time::Instant::now();
                 match self.map_stage(&plan, &source, &state, &training).await? {
                     MapEnd::Terminal(state) => Ok(build_outcome(&plan, state)),
                     MapEnd::Complete(manifest) => {
+                        tracing::info!(
+                            plan = %plan.plan_id,
+                            manifest_id = %manifest.manifest_id,
+                            tasks = manifest.tasks.len(),
+                            indexed_files = manifest.indexed_files.len(),
+                            scan_files = manifest.scan_files.len(),
+                            spills = manifest.spills.len(),
+                            elapsed_ms = elapsed_ms(map_started),
+                            "map stage completed"
+                        );
+                        let reduce_started = std::time::Instant::now();
                         let reduced = self
                             .reduce_stage(&plan, &state, &manifest, &training)
                             .await?;
                         if !matches!(reduced.state, BuildState::ReduceComplete { .. }) {
                             return Ok(reduced);
                         }
+                        tracing::info!(
+                            plan = %plan.plan_id,
+                            elapsed_ms = elapsed_ms(reduce_started),
+                            "reduce stage completed"
+                        );
                         // Stage 4 (design §3, §10–§11): the generation-wide
                         // validation and the CAS publication of the index meta.
                         self.validate_stage(&plan, &state, &manifest, &training)
@@ -1300,6 +1371,11 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
 
         self.write_status(plan, "validating", "completed", 0, None)
             .await;
+        tracing::info!(
+            plan = %plan.plan_id,
+            segments = details.len(),
+            "validation stage completed"
+        );
         self.publish_stage(plan, state, manifest, training, &outputs, &details)
             .await
     }
@@ -1555,6 +1631,12 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             PublicationOutcome::Published { created } => {
                 self.write_status(plan, "publishing", "published", 0, None)
                     .await;
+                tracing::info!(
+                    plan = %plan.plan_id,
+                    generation = %plan.index_generation,
+                    created,
+                    "index meta published"
+                );
                 let summaries = details
                     .iter()
                     .map(|detail| SegmentSummary {
@@ -1860,6 +1942,33 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                         .await
                     {
                         Ok(_) => {
+                            match &success.record.outcome {
+                                ReduceOutcome::Segment {
+                                    segment_id,
+                                    length,
+                                    total_vectors,
+                                    chunk_count,
+                                    nonempty_clusters,
+                                    ..
+                                } => tracing::info!(
+                                    plan = %plan.plan_id,
+                                    ordinal,
+                                    attempt = success.attempt,
+                                    segment = %segment_id,
+                                    vectors = *total_vectors,
+                                    chunks = *chunk_count,
+                                    nonempty_clusters = *nonempty_clusters,
+                                    bytes = *length,
+                                    "reduce segment accepted"
+                                ),
+                                ReduceOutcome::Empty { reason } => tracing::info!(
+                                    plan = %plan.plan_id,
+                                    ordinal,
+                                    attempt = success.attempt,
+                                    reason = %reason,
+                                    "reduce ordinal accepted as empty"
+                                ),
+                            }
                             accepted[ordinal as usize] = Some(success.record);
                         }
                         Err(AcceptFailure(detail)) => {
@@ -2280,6 +2389,19 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                         .await
                     {
                         Ok(()) => {
+                            let record = &success.record;
+                            tracing::info!(
+                                plan = %plan.plan_id,
+                                task = task_id,
+                                attempt = success.attempt,
+                                files = record.files.len(),
+                                indexed_files =
+                                    record.files.iter().filter(|file| file.indexed).count(),
+                                indexed_rows =
+                                    record.files.iter().map(|file| file.indexed_rows).sum::<u64>(),
+                                spill_parts = record.spills.len(),
+                                "map task accepted"
+                            );
                             accepted[task_id as usize] = Some(success.record);
                         }
                         Err(AcceptFailure(detail)) => {
@@ -2884,6 +3006,12 @@ struct ReduceDispatchContext<'a> {
     routing: Option<MapRouting>,
     accepted: Vec<Option<ReduceTaskRecord>>,
     next_attempt: HashMap<u32, u32>,
+}
+
+/// Milliseconds since `started`, saturating instead of wrapping: a log
+/// field, never a budget.
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// The segment summaries a frozen output list reports: one per nonempty

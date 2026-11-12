@@ -38,6 +38,14 @@
 //! lanes rather than one ascending chain, so the backend may pick any packed
 //! width while the lane fold order stays a source-level constant: the same
 //! sample and seed produce byte-identical artifacts on every target.
+//!
+//! Training is observable while it runs and after it is frozen. Every
+//! Lloyds iteration reports its convergence telemetry through `tracing`
+//! (changed rows, the metric's objective, empty clusters, splits, centroid
+//! movement), and the run's final summary — converged or capped, the last
+//! objective, and the cluster-size distribution — is frozen into the
+//! artifact's diagnostics JSON, so an operator can judge parameter quality
+//! without re-deriving it from the centroids.
 
 use tarn_core::mount::DistanceMetric;
 use tarn_index::config::{
@@ -106,6 +114,7 @@ pub fn floor_power_of_two(n: u64) -> u64 {
 /// under the plan's metric, [`TrainError::Overflow`] for dimension
 /// arithmetic, and [`TrainError::Artifact`] when the frozen artifact
 /// violates the format's own validation (a bug, not an input property).
+#[allow(clippy::too_many_lines)] // one frozen-parameter assembly, spelled out once
 pub fn train(
     plan: &crate::plan::BuildPlanRecord,
     sample: &SampleOutcome,
@@ -130,13 +139,32 @@ pub fn train(
         u32::try_from(actual_clusters).map_err(|_| TrainError::Overflow("K".to_owned()))?;
     let actual_segments = plan.routing.num_segments.min(actual_clusters);
 
+    let started = std::time::Instant::now();
+    tracing::info!(
+        plan = %plan.plan_id,
+        dimension,
+        sample_rows = usable.len(),
+        clusters = actual_clusters,
+        segments = actual_segments,
+        metric = ?plan.metric,
+        seed,
+        iteration_cap = TRAINER_ITERATIONS,
+        "lloyds training started"
+    );
     let rotation = seeded_rotation(seed, dimension);
     let rotated: Vec<Vec<f32>> = usable
         .iter()
         .map(|vector| rotate(&rotation, vector, dimension))
         .collect();
-    let (centroids, iterations, empty_cluster_splits) =
-        lloyds(&rotated, actual_clusters, seed, metric);
+    let LloydsOutcome {
+        centroids,
+        iterations,
+        empty_cluster_splits,
+        converged,
+        objective,
+        changed_rows,
+        cluster_sizes,
+    } = lloyds(&plan.plan_id, &rotated, actual_clusters, seed, metric);
     let clusters_usize =
         usize::try_from(actual_clusters).map_err(|_| TrainError::Overflow("K".to_owned()))?;
     let centroid_count = clusters_usize
@@ -153,6 +181,11 @@ pub fn train(
         "rotation": ROTATION_ALGORITHM,
         "seed": seed,
         "iterations": iterations,
+        "converged": converged,
+        "objective_kind": objective_kind(metric),
+        "final_objective": objective,
+        "final_changed_rows": changed_rows,
+        "cluster_sizes": cluster_size_summary(&cluster_sizes),
         "metric": match plan.metric {
             DistanceMetric::L2 => "squared_l2",
             DistanceMetric::Cosine => "cosine_as_ip_unit_l2",
@@ -197,6 +230,18 @@ pub fn train(
         .write()
         .map_err(|err| TrainError::Artifact(err.to_string()))?;
     let crc32c = tarn_index::crc32c::crc32c(&bytes);
+    tracing::info!(
+        plan = %plan.plan_id,
+        training_id = %artifact.training_id(),
+        artifact_bytes = bytes.len(),
+        iterations,
+        converged,
+        empty_cluster_splits,
+        final_objective = objective,
+        objective_kind = %objective_kind(metric),
+        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "training artifacts frozen"
+    );
     Ok(TrainedParameters {
         training_id: artifact.training_id(),
         artifact: bytes,
@@ -312,20 +357,63 @@ fn gaussian_row(rng: &mut SplitMix64, dimension: usize) -> Vec<f64> {
     row
 }
 
+/// One Lloyds run's frozen centroids plus the convergence telemetry the
+/// diagnostics and the per-iteration log report.
+struct LloydsOutcome {
+    /// Flattened `k × dimension` centroids in cluster order.
+    centroids: Vec<f32>,
+    /// Iterations actually run, `1 ..= TRAINER_ITERATIONS`.
+    iterations: u32,
+    /// Total empty-cluster splits performed across all iterations.
+    empty_cluster_splits: u32,
+    /// Whether an assignment pass found nothing to change (an exact fixpoint).
+    converged: bool,
+    /// Mean objective over the last assignment pass, in the metric's own
+    /// direction: mean squared distance to the assigned centroid for
+    /// `SquaredL2` (lower is better), mean inner product for
+    /// `InnerProduct` (higher is better).
+    objective: f64,
+    /// Rows whose assignment changed in the last pass; zero exactly when
+    /// `converged`.
+    changed_rows: usize,
+    /// Rows assigned to each cluster in the last pass. When the iteration
+    /// cap cut the run short these counts describe the assignment the last
+    /// pass made, before that iteration's mean update moved the centroids.
+    cluster_sizes: Vec<usize>,
+}
+
+/// The diagnostics/log name of the metric's objective direction.
+const fn objective_kind(metric: IndexMetric) -> &'static str {
+    match metric {
+        IndexMetric::SquaredL2 => "mean_squared_distance",
+        IndexMetric::InnerProduct => "mean_inner_product",
+    }
+}
+
 /// Full-batch Lloyds k-means in the rotated space: metric-specific
 /// assignment with the lowest-cluster-id tie-break, `f64` means, and empty
 /// clusters split off the largest cluster after every mean update (see
 /// [`split_empty_clusters`]). Sample counts and stored parameters sit far
-/// below `f64`/`f32`'s exact ranges, so the two casts below carry those
+/// below `f64`/`f32`'s exact ranges, so the casts below carry those
 /// invariants.
 ///
-/// Returns the flattened centroids, the number of iterations run and the
-/// total number of empty-cluster splits performed.
+/// Every iteration reports its convergence telemetry at `info`; the returned
+/// outcome freezes the final summary (see [`LloydsOutcome`]). The reported
+/// objective and centroid movement are observations only — they never feed
+/// the assignment or the means, so the frozen parameters stay byte-identical
+/// to the unobserved run.
 ///
 /// # Panics
-/// Never: `k >= 1` and every vector's dimension matches.
+/// Never: `k >= 1`, `TRAINER_ITERATIONS >= 1` and every vector's dimension
+/// matches.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<f32>, u32, u32) {
+fn lloyds(
+    plan_id: &str,
+    vectors: &[Vec<f32>],
+    k: u32,
+    seed: u64,
+    metric: IndexMetric,
+) -> LloydsOutcome {
     let dimension = vectors[0].len();
     let k = usize::try_from(k).expect("k fits usize");
 
@@ -346,8 +434,12 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
     let mut assignments = vec![usize::MAX; vectors.len()];
     let mut iterations = 0u32;
     let mut empty_cluster_splits = 0u32;
-    for _ in 0..TRAINER_ITERATIONS {
-        iterations += 1;
+    let mut converged = false;
+    let mut objective = 0.0_f64;
+    let mut changed_rows = 0usize;
+    for iteration in 1..=TRAINER_ITERATIONS {
+        let iteration_started = std::time::Instant::now();
+        iterations = iteration;
         // ||c||² moves with the means, so it is rebuilt once per iteration
         // instead of inside the (row, cluster) pair loop that would repeat
         // it `vectors.len()` times. Same ascending `f64` expression, so the
@@ -355,42 +447,54 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
         let norms: Vec<f64> = (0..k)
             .map(|cluster| squared_norm(&centroids[cluster * dimension..(cluster + 1) * dimension]))
             .collect();
-        let mut changed = false;
+        let mut iteration_changed = 0usize;
         for (row, vector) in vectors.iter().enumerate() {
             let best = nearest_centroid(vector, &centroids, dimension, &norms, metric);
             if assignments[row] != best {
                 assignments[row] = best;
-                changed = true;
+                iteration_changed += 1;
             }
         }
-        if !changed {
+        changed_rows = iteration_changed;
+        // The objective of the assignment just made, against the centroids
+        // it chose (before the means move). Report-only, never a training
+        // input.
+        objective = mean_objective(vectors, &centroids, &assignments, dimension, metric);
+        if changed_rows == 0 {
+            converged = true;
+            tracing::info!(
+                plan = %plan_id,
+                iteration,
+                changed_rows,
+                objective,
+                objective_kind = %objective_kind(metric),
+                elapsed_ms = elapsed_ms(iteration_started),
+                "lloyds iteration converged"
+            );
             break;
         }
         // Means in f64; empty clusters are split off the largest cluster
-        // below instead of keeping a centroid no point chose.
-        let mut sums = vec![0.0_f64; k * dimension];
-        let mut counts = vec![0_usize; k];
-        for (vector, &cluster) in vectors.iter().zip(&assignments) {
-            counts[cluster] += 1;
-            let offset = cluster * dimension;
-            for (sum, &value) in sums[offset..offset + dimension].iter_mut().zip(vector) {
-                *sum += f64::from(value);
-            }
-        }
-        for (cluster, &count) in counts.iter().enumerate() {
-            if count == 0 {
-                continue;
-            }
-            let offset = cluster * dimension;
-            let count = count as f64;
-            for (centroid, sum) in centroids[offset..offset + dimension]
-                .iter_mut()
-                .zip(&sums[offset..offset + dimension])
-            {
-                *centroid = sum / count;
-            }
-        }
-        empty_cluster_splits += split_empty_clusters(&mut centroids, dimension, &mut counts);
+        // instead of keeping a centroid no point chose.
+        let (max_centroid_shift, empty_clusters, splits) =
+            update_means(vectors, &assignments, &mut centroids, dimension);
+        empty_cluster_splits += splits;
+        tracing::info!(
+            plan = %plan_id,
+            iteration,
+            changed_rows,
+            changed_fraction = changed_rows as f64 / vectors.len() as f64,
+            objective,
+            objective_kind = %objective_kind(metric),
+            empty_clusters,
+            splits,
+            max_centroid_shift,
+            elapsed_ms = elapsed_ms(iteration_started),
+            "lloyds iteration"
+        );
+    }
+    let mut cluster_sizes = vec![0usize; k];
+    for &cluster in &assignments {
+        cluster_sizes[cluster] += 1;
     }
     let flat = centroids
         .into_iter()
@@ -401,7 +505,114 @@ fn lloyds(vectors: &[Vec<f32>], k: u32, seed: u64, metric: IndexMetric) -> (Vec<
             }
         })
         .collect();
-    (flat, iterations, empty_cluster_splits)
+    LloydsOutcome {
+        centroids: flat,
+        iterations,
+        empty_cluster_splits,
+        converged,
+        objective,
+        changed_rows,
+        cluster_sizes,
+    }
+}
+
+/// One mean-update step: recompute every nonempty centroid from its rows'
+/// `f64` means, then refill the empty ones by splitting the largest (see
+/// [`split_empty_clusters`]). Returns the largest centroid movement, how many
+/// clusters the assignment left empty, and the splits performed — the
+/// iteration's observation, never an input to the means.
+#[allow(clippy::cast_precision_loss)]
+fn update_means(
+    vectors: &[Vec<f32>],
+    assignments: &[usize],
+    centroids: &mut [f64],
+    dimension: usize,
+) -> (f64, usize, u32) {
+    let k = centroids.len() / dimension;
+    let mut sums = vec![0.0_f64; k * dimension];
+    let mut counts = vec![0_usize; k];
+    for (vector, &cluster) in vectors.iter().zip(assignments) {
+        counts[cluster] += 1;
+        let offset = cluster * dimension;
+        for (sum, &value) in sums[offset..offset + dimension].iter_mut().zip(vector) {
+            *sum += f64::from(value);
+        }
+    }
+    let mut max_centroid_shift = 0.0_f64;
+    for (cluster, &count) in counts.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let offset = cluster * dimension;
+        let divisor = count as f64;
+        let mut shift = 0.0_f64;
+        for (centroid, sum) in centroids[offset..offset + dimension]
+            .iter_mut()
+            .zip(&sums[offset..offset + dimension])
+        {
+            let next = sum / divisor;
+            let delta = next - *centroid;
+            shift += delta * delta;
+            *centroid = next;
+        }
+        max_centroid_shift = max_centroid_shift.max(shift.sqrt());
+    }
+    let empty_clusters = counts.iter().filter(|&&count| count == 0).count();
+    let splits = split_empty_clusters(centroids, dimension, &mut counts);
+    (max_centroid_shift, empty_clusters, splits)
+}
+
+/// Mean objective of one assignment pass, in the metric's own direction.
+/// Accumulated in `f64` in ascending row order; a report value, never a
+/// training input.
+#[allow(clippy::cast_precision_loss)]
+fn mean_objective(
+    vectors: &[Vec<f32>],
+    centroids: &[f64],
+    assignments: &[usize],
+    dimension: usize,
+    metric: IndexMetric,
+) -> f64 {
+    let mut total = 0.0_f64;
+    for (vector, &cluster) in vectors.iter().zip(assignments) {
+        let centroid = &centroids[cluster * dimension..(cluster + 1) * dimension];
+        total += match metric {
+            IndexMetric::SquaredL2 => vector
+                .iter()
+                .zip(centroid)
+                .map(|(&value, &center)| {
+                    let delta = f64::from(value) - center;
+                    delta * delta
+                })
+                .sum::<f64>(),
+            IndexMetric::InnerProduct => dot(vector, centroid),
+        };
+    }
+    total / vectors.len() as f64
+}
+
+/// The frozen cluster-size distribution: the rows the last assignment pass
+/// gave each cluster, summarized. `zero` counts clusters no row chose; an
+/// exhausted split budget leaves those on their previous centroid
+/// (design §6 permits empty clusters).
+fn cluster_size_summary(sizes: &[usize]) -> serde_json::Value {
+    let mut sorted = sizes.to_vec();
+    sorted.sort_unstable();
+    let at = |index: usize| sorted.get(index).copied().unwrap_or(0);
+    let last = sorted.len().saturating_sub(1);
+    serde_json::json!({
+        "min": at(0),
+        "median": at(sorted.len() / 2),
+        "p90": at((sorted.len() * 9 / 10).min(last)),
+        "max": at(last),
+        "zero": sorted.iter().filter(|&&size| size == 0).count(),
+    })
+}
+
+/// Milliseconds since `started`, saturating instead of wrapping: a log
+/// field, never a budget.
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Perturbation applied to a split pair, FAISS's own constant: "a bit above
@@ -680,6 +891,51 @@ mod tests {
         assert_eq!(a.num_clusters(), b.num_clusters());
     }
 
+    /// The convergence summary is a measured fact, not a mirror of the loop:
+    /// `K = 1` over two points makes the fixpoint, the iteration count and
+    /// the objective hand-computable. The rotation is orthonormal, so the
+    /// mean squared distance to the mean is preserved; only `f32` rounding
+    /// after the rotation moves it, hence the tolerance.
+    #[test]
+    fn training_freezes_a_hand_derived_convergence_summary() {
+        let plan = plan(2, 1, 1, DistanceMetric::L2);
+        let trained = train(&plan, &sample(vec![vec![0.0, 0.0], vec![3.0, 4.0]])).unwrap();
+        let diagnostics: serde_json::Value = serde_json::from_str(&trained.diagnostics).unwrap();
+        assert_eq!(diagnostics["converged"], true, "{diagnostics}");
+        assert_eq!(diagnostics["iterations"], 2, "{diagnostics}");
+        assert_eq!(diagnostics["objective_kind"], "mean_squared_distance");
+        assert_eq!(diagnostics["final_changed_rows"], 0);
+        // Two points, mean [1.5, 2.0]: each sits 6.25 squared units away.
+        let objective = diagnostics["final_objective"].as_f64().unwrap();
+        assert!(
+            (objective - 6.25).abs() < 1e-3,
+            "mean squared distance to the single centroid: {objective}"
+        );
+        assert_eq!(diagnostics["cluster_sizes"]["min"], 2);
+        assert_eq!(diagnostics["cluster_sizes"]["median"], 2);
+        assert_eq!(diagnostics["cluster_sizes"]["p90"], 2);
+        assert_eq!(diagnostics["cluster_sizes"]["max"], 2);
+        assert_eq!(diagnostics["cluster_sizes"]["zero"], 0);
+    }
+
+    /// The IP objective is the dot product the assignment maximizes, not a
+    /// distance: `[3,4]` against the mean `[1.5,2]` is 12.5, halved by the
+    /// origin.
+    #[test]
+    fn ip_convergence_reports_the_inner_product_objective() {
+        let plan = plan(2, 1, 1, DistanceMetric::Ip);
+        let trained = train(&plan, &sample(vec![vec![3.0, 4.0], vec![0.0, 0.0]])).unwrap();
+        let diagnostics: serde_json::Value = serde_json::from_str(&trained.diagnostics).unwrap();
+        assert_eq!(diagnostics["converged"], true, "{diagnostics}");
+        assert_eq!(diagnostics["iterations"], 2);
+        assert_eq!(diagnostics["objective_kind"], "mean_inner_product");
+        let objective = diagnostics["final_objective"].as_f64().unwrap();
+        assert!(
+            (objective - 6.25).abs() < 1e-3,
+            "mean dot with the single centroid: {objective}"
+        );
+    }
+
     #[test]
     fn cosine_normalizes_and_excludes_zero_vectors() {
         let plan = plan(2, 2, 1, DistanceMetric::Cosine);
@@ -858,15 +1114,30 @@ mod tests {
     /// vectors give two centroids on the same point, so the first assignment
     /// leaves cluster 1 empty and the split must replace its stale centroid
     /// with the perturbed copy of the donor. Without the split the frozen
-    /// slot is the duplicated init point and the pair never differs.
+    /// slot is the duplicated init point and the pair never differs. The
+    /// outcome's telemetry must describe that same run: one split, a fixpoint
+    /// on the second assignment, and every point on the surviving cluster.
     #[test]
     fn lloyds_splits_empty_clusters_inside_the_iteration_loop() {
         let vectors = vec![vec![10.0_f32, 10.0]; 8];
-        let (centroids, iterations, splits) = lloyds(&vectors, 2, 7, IndexMetric::SquaredL2);
-        assert_eq!(iterations, 2, "the second assignment finds no change");
-        assert_eq!(splits, 1, "exactly one empty cluster on the first update");
+        let outcome = lloyds("test-plan", &vectors, 2, 7, IndexMetric::SquaredL2);
         assert_eq!(
-            centroids,
+            outcome.iterations, 2,
+            "the second assignment finds no change"
+        );
+        assert_eq!(
+            outcome.empty_cluster_splits, 1,
+            "exactly one empty cluster on the first update"
+        );
+        assert!(outcome.converged, "the second assignment changed nothing");
+        assert_eq!(outcome.changed_rows, 0);
+        assert_eq!(
+            outcome.cluster_sizes,
+            vec![8, 0],
+            "identical vectors all choose the lowest id"
+        );
+        assert_eq!(
+            outcome.centroids,
             vec![
                 9.990_234_f32, // 10 * (1 - 1/1024), stored as f32
                 10.009_766,    // 10 * (1 + 1/1024), stored as f32
@@ -894,6 +1165,12 @@ mod tests {
             diagnostics["empty_cluster_splits"].as_u64().unwrap_or(0) >= 1,
             "the first update leaves a cluster empty: {diagnostics}"
         );
+        // The three points are bit-identical, so they always choose one
+        // cluster and the other stays empty; the distribution the
+        // diagnostics freeze must say exactly that.
+        assert_eq!(diagnostics["cluster_sizes"]["zero"], 1, "{diagnostics}");
+        assert_eq!(diagnostics["cluster_sizes"]["min"], 0);
+        assert_eq!(diagnostics["cluster_sizes"]["max"], 3);
         let parsed = Training::read(&trained.artifact, &TrainingLimits::default()).unwrap();
         let centroids = parsed.centroids();
         assert_ne!(
