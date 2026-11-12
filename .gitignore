@@ -1,5 +1,6 @@
 # 构建产物
 /target/
+__pycache__/
 
 # rustfmt 等工具产生的备份文件
 **/*.rs.bk
