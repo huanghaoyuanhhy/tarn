@@ -1309,9 +1309,9 @@ Request deduplication does not merge requests for multiple keys.
 ### 9.2 End-to-end search pipeline
 
 The [Search design](search.md) §5 owns the rule-based planner; §14 owns ANN
-execution and request-level fallback. The default `exact` mode uses `Scan` without
-loading index artifacts. Explicit `auto` mode selects `Scan` or `Ann` from binding
-and capability checks, without a cost model. An `Ann` plan owns its `scan_files`
+execution and request-level fallback. The default `auto` mode selects `Scan` or
+`Ann` from binding and capability checks, without a cost model. Explicit `exact`
+mode uses `Scan` without loading index artifacts. An `Ann` plan owns its `scan_files`
 supplement for coverage within the same pinned snapshot; there is no separate
 `Hybrid` plan or request mode. The pure-vector first implementation sends filtered
 queries to `Scan` until complete pre-truncation scalar filtering is available.
