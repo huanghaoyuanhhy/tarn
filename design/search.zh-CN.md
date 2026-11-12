@@ -28,6 +28,8 @@ ANN 通过候选生成接入：全局选簇、读取 TIDX、RaBitQ 候选、Parq
 首版支持无标量过滤的 ANN；索引缺少完整谓词执行能力时使用扫描。规则 planner
 只根据请求、固定源快照和索引能力生成计划（§5），不估算访问路径成本，也没有
 CBO、通用算子树或计划搜索。现有文件/row-group 统计剪枝继续保留。
+默认模式为 `auto`，索引适用时自动使用 ANN；需要全局精确 Top-K 时显式指定
+`exact`（§10）。
 
 数据量说明了管线的优化优先级。一百万条 768 维 f32 向量约 2.9 GB 原始向量数据；
 Parquet 对浮点负载压缩率很差（约 1.2–1.5×），所以对象存储上一次全量无过滤扫描是
@@ -228,9 +230,21 @@ pub struct Selection(pub Vec<usize>);      // 由行掩码压缩而来
 类型；只有对象存储的偏移与字节大小保持 `u64`。Parquet 的 `i64` 元数据计数在扫描器
 边界一次性转换，负数表示元数据损坏。
 
-过滤求值产出每批的行掩码（bitset）；AND/OR/NOT 对 SQL TRUE/UNKNOWN 状态做位运算，
-最终掩码只保留 TRUE 行，再压缩成 `Selection`，驱动 kernel 收集选中行的向量切片。
-缺失值必须显式使用 `is_null` / `is_not_null` 谓词。
+每个标量列是一个 typed values buffer 加独立的 validity
+（`enum Validity { AllValid, AllNull, Bits(Vec<u64>) }`）：过滤热路径直接比较原始值，
+没有逐行的 `Option` 解包；null 槽保存元素默认值（可读、无意义）；全有效或全空的列
+完全跳过 bitmap。字符串集中存放于一个 UTF-8 arena，用 `u32` offsets 寻址，null 行
+是零长度 span —— 区分 null 与 `""` 的是 validity 而非 arena。解码器直接产出该布局
+（required 与无 null 的数值 chunk 整体接管已解码 buffer；字符串边解码边追加进 arena），
+row group 切片在原 buffer 上就地裁剪。
+
+过滤求值保持编译树的形状，逐批遍历；叶子是 typed 内核，对（列类型、literal 类型、
+操作符）一次性分派，每个 64 值 chunk 一遍原始值比较，把命中位打包成与行掩码相同的
+`u64` word 布局。validity（浮点列再加 NaN 掩码）随后按 word 组合，null 从不进入
+比较循环。AND/OR/NOT 原地组合一对 (TRUE, FALSE) 掩码 —— AND 为 TRUE 求交 / FALSE
+求并，OR 相反，NOT 是交换；UNKNOWN 即两者并集的补集 —— 最终掩码只保留 TRUE 行，
+再压缩成 `Selection`，驱动 kernel 收集选中行的向量切片。缺失值必须显式使用
+`is_null` / `is_not_null` 谓词，它们直接读 validity。
 
 ## 5. 规则规划
 
@@ -303,6 +317,8 @@ Planner 输入是组合层给出的 absent/unusable/validated 索引状态，无
 `Hybrid` 分支，也不是“旧快照索引加新文件”。扫描、精排后的 Top-K 和投影共用实现。
 
 ### 5.3 决策顺序与首版边界
+
+省略 `mode` 按 `auto` 处理，再应用以下规则。
 
 | 顺序 | 条件 | 结果 |
 | --- | --- | --- |
@@ -421,12 +437,13 @@ metric，不属于引擎。
 
 | 字段 | 契约 |
 | --- | --- |
-| `mode` | `exact`（省略时默认）或 `auto`；保留现有调用的精确语义 |
+| `mode` | `auto`（省略时默认）或 `exact`；需要全局精确 Top-K 时显式指定 `exact` |
 | `ann.nprobe` | 可选正整数；全局探测簇预算，使用有效非空索引时取 `min(请求值或服务默认值, K)` |
 | `ann.candidate_limit` | 可选正整数；每个参与 segment 的候选上限 `R >= top_k` |
 
-`ann` 对象只允许用于 `auto`；`exact` 携带该对象、零值、`R < top_k` 或超出
-服务参数上限都返回 400，即使本次没有可用索引。省略的参数由有界服务策略补齐，
+`ann` 对象允许用于显式或默认的 `auto`，省略 `mode` 时也可提供；显式 `exact`
+携带该对象返回 400。ANN 参数为零、`R < top_k` 或超出服务参数上限也返回 400，
+即使本次没有可用索引。省略的参数由有界服务策略补齐，
 默认候选预算必须至少为 `top_k`；无法满足资源上限时返回明确错误，不能偷偷缩小 R。
 默认数值与资源配置位置仍待评测，格式不固定候选倍数。
 
@@ -490,8 +507,9 @@ ANN 接入新增如下观测项；具体 DTO 分组随实现落地，含义在�
 
 ANN 验收把正确性与召回质量分开：
 
-- **Planner 表驱动测试：**覆盖 §5.3 的分支；无索引、零行索引和不支持谓词也必须
-  拒绝非法查询；exact 不读取索引；绑定失效不能信任旧覆盖；有效零行代只扫描
+- **Planner 表驱动测试：**覆盖 §5.3 的分支；省略 mode 与显式 auto 行为相同，
+  均可携带 ann 参数并在条件满足时使用索引；无索引、零行索引和不支持谓词也必须
+  拒绝非法查询；显式 exact 不读取索引；绑定失效不能信任旧覆盖；有效零行代只扫描
   声明的补扫文件。改变统计或缓存状态不会引入未声明的成本决策。
 - **身份和评分：**三个 metric 共用预处理规则；跨 segment 的相同源文件、局部
   file ID 冲突、跨 row-group locator、并列分数和 position deletes 正确；与扫描

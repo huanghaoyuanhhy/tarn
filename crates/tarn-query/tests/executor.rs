@@ -14,7 +14,9 @@ use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, Vect
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
 use tarn_core::schema::{DataType, Field, FieldId, Schema};
 use tarn_core::source::SourceName;
-use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
+use tarn_query::batch::{
+    ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, StrColumn, TypedColumn, VectorColumn,
+};
 use tarn_query::error::{ScanError, SearchError};
 use tarn_query::scan::{FileLayout, FileScanner, FileScannerFactory, RowGroupLayout, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor};
@@ -31,8 +33,12 @@ enum FakeValues {
 impl FakeValues {
     fn column(&self, start: usize, len: usize) -> ScalarColumn {
         match self {
-            Self::Int64(values) => ScalarColumn::Int64(values[start..start + len].to_vec()),
-            Self::Str(values) => ScalarColumn::String(values[start..start + len].to_vec()),
+            Self::Int64(values) => ScalarColumn::Int64(TypedColumn::from_options(
+                values[start..start + len].to_vec(),
+            )),
+            Self::Str(values) => {
+                ScalarColumn::String(StrColumn::from_options(values[start..start + len].to_vec()))
+            }
         }
     }
 

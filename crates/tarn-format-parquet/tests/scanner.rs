@@ -136,14 +136,16 @@ async fn scan_all_batch(
 
 fn int_values(column: &ScalarColumn) -> Vec<Option<i64>> {
     match column {
-        ScalarColumn::Int64(values) => values.clone(),
+        ScalarColumn::Int64(values) => (0..values.len()).map(|row| values.value(row)).collect(),
         other => panic!("expected int column, got {other:?}"),
     }
 }
 
 fn str_values(column: &ScalarColumn) -> Vec<Option<String>> {
     match column {
-        ScalarColumn::String(values) => values.clone(),
+        ScalarColumn::String(values) => (0..values.len())
+            .map(|row| values.str_at(row).map(str::to_owned))
+            .collect(),
         other => panic!("expected string column, got {other:?}"),
     }
 }

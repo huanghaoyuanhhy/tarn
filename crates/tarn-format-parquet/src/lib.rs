@@ -131,13 +131,13 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
                     )));
                 }
             };
-            for (target, pos) in paths.iter().zip(positions) {
-                let target_uri = target.as_deref().ok_or_else(|| {
+            for row in 0..paths.len() {
+                let target_uri = paths.str_at(row).ok_or_else(|| {
                     corrupt(format!(
                         "position delete row has a null `{POSITION_DELETE_FILE_PATH}`"
                     ))
                 })?;
-                let pos = pos.ok_or_else(|| {
+                let pos = positions.value(row).ok_or_else(|| {
                     corrupt(format!(
                         "position delete row has a null `{POSITION_DELETE_POS}`"
                     ))

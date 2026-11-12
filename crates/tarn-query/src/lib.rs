@@ -23,7 +23,8 @@ pub mod source;
 pub mod topk;
 
 pub use batch::{
-    ProjectionBatch, RowBatch, RowMask, ScalarColumn, ScanColumns, Selection, VectorColumn,
+    ProjectionBatch, RowBatch, RowMask, ScalarColumn, ScanColumns, Selection, StrColumn,
+    TypedColumn, Validity, VectorColumn,
 };
 pub use error::{ScanError, SearchError};
 pub use filter::{CompiledFilter, LiteralValue};

@@ -37,7 +37,8 @@ view and available index capabilities (§5). There is no cost-based optimizer
 `scan_files`: these are the same snapshot's files deliberately left unindexed by
 the build. The first version serves unfiltered ANN, requires the same source
 snapshot as the index, and falls back to the complete pinned snapshot when an
-index cannot be used. Exact queries remain the default (§10).
+index cannot be used. The default mode is `auto`; callers explicitly request
+`exact` when they require global exact Top-K (§10).
 
 The workload explains the pipeline's priorities. One million 768-dim
 f32 vectors are ~2.9 GB of raw vector data; Parquet compresses float payloads
@@ -280,10 +281,28 @@ object-store offsets and byte sizes stay `u64`. Parquet's `i64` metadata
 counts convert once at the scanner boundary, where a negative count is
 corrupt metadata.
 
-Filter evaluation produces a row mask (bitset) per batch; AND/OR/NOT are bit
-operations over SQL TRUE/UNKNOWN state, and the final mask retains only TRUE
-rows. It compacts to a `Selection` that drives gathering rows' vector slices
-for the kernel. Nulls require explicit `is_null` / `is_not_null` predicates.
+Each scalar column is a typed values buffer plus separate validity
+(`enum Validity { AllValid, AllNull, Bits(Vec<u64>) }`): the filter hot path
+compares raw values with no per-row `Option` unwrapping, null slots hold the
+element default (readable, never meaningful), and a fully valid or fully null
+column skips the bitmap entirely. Strings live in one UTF-8 arena addressed by
+`u32` offsets, where a null row is a zero-length span — validity, not the
+arena, separates null from `""`. The decoder produces this layout directly
+(required and null-free numeric chunks move the decoded buffer wholesale;
+strings append into the arena as they decode), and row-group slicing trims the
+decoded buffers in place.
+
+Filter evaluation keeps the compiled tree's shape and walks it per batch;
+the leaves are typed kernels that dispatch once on (column type, literal
+type, operator) and compare raw values one pass per 64-value chunk, packing
+hits into the same `u64` word layout as the row mask. Validity (and, for
+floats, a NaN mask) composes word-wise afterwards, so nulls never enter the
+comparison loop. AND/OR/NOT compose a (TRUE, FALSE) mask pair in place —
+TRUE-intersect/FALSE-union, the mirror image, and a swap; UNKNOWN is the
+complement of their union — and the final mask retains only TRUE rows. It
+compacts to a `Selection` that drives gathering rows' vector slices for the
+kernel. Nulls require explicit `is_null` / `is_not_null` predicates, which
+read validity directly.
 
 ## 5. Rule-based planning
 
@@ -382,8 +401,9 @@ Top-K and final projection.
 
 ### 5.3 Access-path rules
 
-Apply these rules in order after binding; a full scan means the request's fixed
-source snapshot, subject to the same safe predicate pruning as today:
+An omitted `mode` means `auto`. Apply these rules in order after binding;
+a full scan means the request's fixed source snapshot, subject to the same safe
+predicate pruning as today:
 
 | Condition | Plan or result |
 | --- | --- |
@@ -550,11 +570,12 @@ The vector and control values illustrate syntax, not production defaults.
 
 | Mode | Contract |
 | --- | --- |
-| `exact` (default) | Global exact Top-K through the scan path; preserves existing requests |
-| `auto` | Permit ANN when eligible, otherwise scan the pinned source snapshot |
+| `auto` (default) | Use ANN when eligible, otherwise scan the pinned source snapshot |
+| `exact` | Explicitly require global exact Top-K through the scan path |
 
 There is no separate `ann` or `hybrid` mode in the first release. `ann` controls
-are permitted only with `auto`; `exact` plus an `ann` object is a request error.
+are permitted with explicit or default `auto`, including when `mode` is omitted;
+explicit `exact` plus an `ann` object is a request error.
 Both controls must be positive and within configured server limits, and
 `candidate_limit >= top_k`. Omitted controls use bounded server policy defaults;
 the default candidate budget must also be at least `top_k`. If resource caps
@@ -624,8 +645,9 @@ to select first-version plans. Cache state is never authoritative.
 Keep the existing scan kernel and pipeline oracles, Parquet fixtures, and live
 object-store range-read checks. Add ANN acceptance at distinct levels:
 
-- **Planner matrix:** default/explicit exact bypass index reads; valid auto
-  selects ANN; unavailable or incompatible meta, unsupported predicates and
+- **Planner matrix:** omitted mode and explicit auto behave identically, accept
+  ANN controls, and select ANN when eligible; explicit exact bypasses index reads.
+  Unavailable or incompatible meta, unsupported predicates and
   unencodable queries select scan with the right reason. Invalid requests remain
   errors. Verify positive controls, caps, `R >= k`, `nprobe` clamping and the
   validated zero-indexed-row shortcut.

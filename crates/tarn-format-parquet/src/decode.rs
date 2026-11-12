@@ -18,7 +18,7 @@ use std::sync::Arc;
 use bytes::{Buf, Bytes};
 use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::{Page, PageReader};
-use parquet::data_type::DataType;
+use parquet::data_type::{ByteArray, DataType};
 use parquet::decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder};
 use parquet::encodings::rle::RleDecoder;
 use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
@@ -28,7 +28,7 @@ use parquet::schema::types::ColumnDescPtr;
 use parquet::util::bit_util::{BitReader, num_required_bits};
 use serde_json::Value;
 use tarn_core::schema::{DataType as DomainDataType, Field};
-use tarn_query::batch::{ScalarColumn, VectorColumn};
+use tarn_query::batch::{ScalarColumn, StrColumn, TypedColumn, Validity, VectorColumn};
 use tarn_query::error::ScanError;
 
 use crate::{ColumnIndex, ParquetFileScanner, row_count};
@@ -681,66 +681,198 @@ fn read_records<T: DataType>(
 }
 
 /// Align a decoded values buffer with rows: rows at the max definition level
-/// consume values in order; null rows consume nothing. Required columns (no
-/// def levels) hold one value per row.
-fn align_rows<T: Clone>(
+/// consume values in order; null rows consume nothing and take the element
+/// default (safe to read, never meaningful — validity is the null signal).
+/// Required columns (no def levels) move the decoded buffer wholesale; a
+/// nullable column without nulls does too; with nulls the buffer is reused in
+/// place by walking rows from the end, where each row's value sits at or
+/// before its final position, so later rows have already moved out of the way.
+fn align_typed<T: Copy + Default>(
     key: &str,
     name: &str,
     defs: Option<&[i16]>,
     max_def: i16,
-    values: &[T],
+    mut values: Vec<T>,
     num_rows: usize,
-) -> Result<Vec<Option<T>>, ScanError> {
+) -> Result<TypedColumn<T>, ScanError> {
     let corrupt = |detail: String| ScanError::Corrupt {
         key: key.to_owned(),
         detail,
     };
-    let mut rows = Vec::with_capacity(num_rows);
-    let mut cursor = 0usize;
-    match defs {
-        None => {
-            if values.len() != num_rows {
-                return Err(corrupt(format!(
-                    "column `{name}` has {} values, expected {num_rows}",
-                    values.len()
-                )));
-            }
-            rows.extend(values.iter().cloned().map(Some));
+    let Some(defs) = defs else {
+        if values.len() != num_rows {
+            return Err(corrupt(format!(
+                "column `{name}` has {} values, expected {num_rows}",
+                values.len()
+            )));
         }
-        Some(defs) => {
-            if defs.len() != num_rows {
+        return Ok(TypedColumn {
+            values,
+            validity: Validity::AllValid,
+        });
+    };
+    if defs.len() != num_rows {
+        return Err(corrupt(format!(
+            "column `{name}` has {} definition levels, expected {num_rows}",
+            defs.len()
+        )));
+    }
+    // Validate every level up front and count the values the rows must
+    // consume, so a level or value count mismatch fails before any buffer
+    // surgery.
+    let mut non_null = 0usize;
+    for def in defs {
+        match *def {
+            def if def == max_def => non_null += 1,
+            def if (0..max_def).contains(&def) => {}
+            def => {
                 return Err(corrupt(format!(
-                    "column `{name}` has {} definition levels, expected {num_rows}",
-                    defs.len()
-                )));
-            }
-            for def in defs {
-                match *def {
-                    def if def == max_def => {
-                        let value = values
-                            .get(cursor)
-                            .cloned()
-                            .ok_or_else(|| corrupt(format!("column `{name}` values exhausted")))?;
-                        rows.push(Some(value));
-                        cursor += 1;
-                    }
-                    def if (0..max_def).contains(&def) => rows.push(None),
-                    def => {
-                        return Err(corrupt(format!(
-                            "column `{name}` has definition level {def}, expected 0..={max_def}"
-                        )));
-                    }
-                }
-            }
-            if cursor != values.len() {
-                return Err(corrupt(format!(
-                    "column `{name}` consumed {cursor} of {} values",
-                    values.len()
+                    "column `{name}` has definition level {def}, expected 0..={max_def}"
                 )));
             }
         }
     }
-    Ok(rows)
+    if non_null != values.len() {
+        return Err(corrupt(format!(
+            "column `{name}` consumed {non_null} of {} values",
+            values.len()
+        )));
+    }
+    if non_null == 0 {
+        return Ok(TypedColumn {
+            values: vec![T::default(); num_rows],
+            validity: Validity::AllNull,
+        });
+    }
+    if non_null == num_rows {
+        return Ok(TypedColumn {
+            values,
+            validity: Validity::AllValid,
+        });
+    }
+    values.resize(num_rows, T::default());
+    let mut words = vec![0_u64; num_rows.div_ceil(64)];
+    let mut cursor = non_null;
+    for (row, def) in defs.iter().enumerate().rev() {
+        if *def == max_def {
+            cursor -= 1;
+            values[row] = values[cursor];
+            words[row / 64] |= 1 << (row % 64);
+        } else {
+            values[row] = T::default();
+        }
+    }
+    debug_assert_eq!(cursor, 0);
+    Ok(TypedColumn {
+        values,
+        validity: Validity::Bits(words),
+    })
+}
+
+/// Append one decoded string value to the arena after validating its UTF-8.
+fn append_string(
+    data: &mut Vec<u8>,
+    value: &ByteArray,
+    key: &str,
+    name: &str,
+) -> Result<(), ScanError> {
+    let text = std::str::from_utf8(value.data()).map_err(|err| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail: format!("column `{name}` is not UTF-8: {err}"),
+    })?;
+    data.extend_from_slice(text.as_bytes());
+    Ok(())
+}
+
+/// The arena's running length as an offsets entry; a column chunk whose
+/// strings exceed the `u32` offset range cannot be addressed.
+fn string_offset(data: &[u8], key: &str, name: &str) -> Result<u32, ScanError> {
+    u32::try_from(data.len()).map_err(|_| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail: format!("column `{name}` string data exceeds the u32 offset range"),
+    })
+}
+
+/// Align a decoded `BYTE_ARRAY` chunk into the string arena layout: one
+/// forward walk validates UTF-8 per value (the file fails on the first bad
+/// one), appends the bytes to the arena, and records each row's span; null
+/// rows record an empty span and stay unset in the validity.
+fn align_string(
+    key: &str,
+    name: &str,
+    defs: Option<&[i16]>,
+    max_def: i16,
+    values: &[ByteArray],
+    num_rows: usize,
+) -> Result<StrColumn, ScanError> {
+    let corrupt = |detail: String| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail,
+    };
+    let mut data = Vec::new();
+    let mut offsets = Vec::with_capacity(num_rows + 1);
+    offsets.push(0_u32);
+    let Some(defs) = defs else {
+        if values.len() != num_rows {
+            return Err(corrupt(format!(
+                "column `{name}` has {} values, expected {num_rows}",
+                values.len()
+            )));
+        }
+        for value in values {
+            append_string(&mut data, value, key, name)?;
+            offsets.push(string_offset(&data, key, name)?);
+        }
+        return Ok(StrColumn {
+            offsets,
+            data,
+            validity: Validity::AllValid,
+        });
+    };
+    if defs.len() != num_rows {
+        return Err(corrupt(format!(
+            "column `{name}` has {} definition levels, expected {num_rows}",
+            defs.len()
+        )));
+    }
+    let mut words = vec![0_u64; num_rows.div_ceil(64)];
+    let mut nulls = 0usize;
+    let mut cursor = 0usize;
+    for (row, def) in defs.iter().enumerate() {
+        match *def {
+            def if def == max_def => {
+                let value = values
+                    .get(cursor)
+                    .ok_or_else(|| corrupt(format!("column `{name}` values exhausted")))?;
+                cursor += 1;
+                append_string(&mut data, value, key, name)?;
+                words[row / 64] |= 1 << (row % 64);
+            }
+            def if (0..max_def).contains(&def) => nulls += 1,
+            def => {
+                return Err(corrupt(format!(
+                    "column `{name}` has definition level {def}, expected 0..={max_def}"
+                )));
+            }
+        }
+        offsets.push(string_offset(&data, key, name)?);
+    }
+    if cursor != values.len() {
+        return Err(corrupt(format!(
+            "column `{name}` consumed {cursor} of {} values",
+            values.len()
+        )));
+    }
+    let validity = match nulls {
+        0 => Validity::AllValid,
+        n if n == num_rows => Validity::AllNull,
+        _ => Validity::Bits(words),
+    };
+    Ok(StrColumn {
+        offsets,
+        data,
+        validity,
+    })
 }
 
 fn find_named_scalar_column<'a>(
@@ -781,21 +913,40 @@ fn require_field_ids(key: &str, index: &ColumnIndex) -> Result<(), ScanError> {
 }
 
 /// All-null rows for a field a file predates; the variant follows the
-/// field's declared type. All-`None` columns evaluate identically under the
+/// field's declared type. All-null columns evaluate identically under the
 /// filter's three-valued logic, but the declared type keeps the vocabulary
-/// typed.
+/// typed. Null slots hold the element default — readable, never meaningful.
 fn null_scalar_column(
     key: &str,
     field: &Field,
     num_rows: usize,
 ) -> Result<ScalarColumn, ScanError> {
     Ok(match &field.data_type {
-        DomainDataType::Boolean => ScalarColumn::Bool(vec![None; num_rows]),
-        DomainDataType::Int32 => ScalarColumn::Int32(vec![None; num_rows]),
-        DomainDataType::Int64 => ScalarColumn::Int64(vec![None; num_rows]),
-        DomainDataType::Float32 => ScalarColumn::Float32(vec![None; num_rows]),
-        DomainDataType::Float64 => ScalarColumn::Float64(vec![None; num_rows]),
-        DomainDataType::String => ScalarColumn::String(vec![None; num_rows]),
+        DomainDataType::Boolean => ScalarColumn::Bool(TypedColumn {
+            values: vec![false; num_rows],
+            validity: Validity::AllNull,
+        }),
+        DomainDataType::Int32 => ScalarColumn::Int32(TypedColumn {
+            values: vec![0; num_rows],
+            validity: Validity::AllNull,
+        }),
+        DomainDataType::Int64 => ScalarColumn::Int64(TypedColumn {
+            values: vec![0; num_rows],
+            validity: Validity::AllNull,
+        }),
+        DomainDataType::Float32 => ScalarColumn::Float32(TypedColumn {
+            values: vec![0.0; num_rows],
+            validity: Validity::AllNull,
+        }),
+        DomainDataType::Float64 => ScalarColumn::Float64(TypedColumn {
+            values: vec![0.0; num_rows],
+            validity: Validity::AllNull,
+        }),
+        DomainDataType::String => ScalarColumn::String(StrColumn {
+            offsets: vec![0; num_rows + 1],
+            data: Vec::new(),
+            validity: Validity::AllNull,
+        }),
         // The plan never sends a list field to the scalar path.
         DomainDataType::List { .. } | DomainDataType::FixedSizeList { .. } => {
             return Err(ScanError::Unsupported {
@@ -824,7 +975,9 @@ fn null_vector_column(num_rows: usize, buffers: &mut VectorDecodeBuffers) -> Vec
     }
 }
 
-/// Decode one fetched chunk into row-aligned values, nulls preserved.
+/// Decode one fetched chunk into a row-aligned typed column, nulls preserved.
+/// Only the fixed-width physical types take this path (`Copy` values); the
+/// `BYTE_ARRAY` variant builds its arena through [`align_string`].
 fn decode_typed<T: parquet::data_type::DataType>(
     key: &str,
     name: &str,
@@ -832,7 +985,10 @@ fn decode_typed<T: parquet::data_type::DataType>(
     chunk_offset: u64,
     column: &ColumnChunkMetaData,
     num_rows: usize,
-) -> Result<Vec<Option<T::T>>, ScanError> {
+) -> Result<TypedColumn<T::T>, ScanError>
+where
+    T::T: Copy,
+{
     let mut decoded = DecodedChunk::<T>::default();
     read_records(
         key,
@@ -843,12 +999,18 @@ fn decode_typed<T: parquet::data_type::DataType>(
         num_rows,
         &mut decoded,
     )?;
-    align_rows(
+    let max_def = column.column_descr().max_def_level();
+    let DecodedChunk {
+        defs,
+        reps: _,
+        values,
+    } = decoded;
+    align_typed(
         key,
         name,
-        (column.column_descr().max_def_level() > 0).then_some(decoded.defs.as_slice()),
-        column.column_descr().max_def_level(),
-        &decoded.values,
+        (max_def > 0).then_some(defs.as_slice()),
+        max_def,
+        values,
         num_rows,
     )
 }
@@ -900,7 +1062,7 @@ pub(super) async fn decode_named_scalar_column(
 
 /// Dispatch on the physical type the footer declares. String fields
 /// (`BYTE_ARRAY` under the Iceberg string mapping) reject non-UTF-8 bytes as
-/// corrupt.
+/// corrupt and decode straight into the string arena — no per-row `String`.
 async fn decode_typed_column(
     scanner: &ParquetFileScanner,
     row_group: &RowGroupMetaData,
@@ -963,29 +1125,31 @@ async fn decode_typed_column(
             num_rows,
         )?)),
         PhysicalType::BYTE_ARRAY => {
-            let aligned = decode_typed::<parquet::data_type::ByteArrayType>(
+            let mut decoded = DecodedChunk::<parquet::data_type::ByteArrayType>::default();
+            read_records(
                 key,
                 name,
                 chunk,
                 chunk_offset,
                 column,
                 num_rows,
+                &mut decoded,
             )?;
-            let mut rows = Vec::with_capacity(num_rows);
-            for cell in aligned {
-                rows.push(match cell {
-                    Some(bytes) => Some(
-                        std::str::from_utf8(bytes.data())
-                            .map_err(|err| ScanError::Corrupt {
-                                key: key.clone(),
-                                detail: format!("column `{name}` is not UTF-8: {err}"),
-                            })?
-                            .to_owned(),
-                    ),
-                    None => None,
-                });
-            }
-            Ok(ScalarColumn::String(rows))
+            let max_def = column.column_descr().max_def_level();
+            let DecodedChunk {
+                defs,
+                reps: _,
+                values,
+            } = decoded;
+            let aligned = align_string(
+                key,
+                name,
+                (max_def > 0).then_some(defs.as_slice()),
+                max_def,
+                &values,
+                num_rows,
+            )?;
+            Ok(ScalarColumn::String(aligned))
         }
         PhysicalType::INT96 | PhysicalType::FIXED_LEN_BYTE_ARRAY => Err(ScanError::Unsupported {
             key: key.clone(),
@@ -1167,25 +1331,69 @@ fn reconstruct_vectors(
 }
 
 /// Slice a group-local decoded column to the requested file-local row range:
-/// drop the rows before `local_start` and keep `rows.len()` rows.
+/// drop the rows before `local_start` and keep `rows.len()` rows. A slice
+/// covering the whole column moves it through untouched (whole-group filter
+/// passes and position-delete reads pay no copy).
 pub(super) fn slice_scalar(
     column: ScalarColumn,
     local_start: usize,
     rows: &std::ops::Range<usize>,
 ) -> ScalarColumn {
-    let len = rows.end - rows.start;
+    let len = (rows.end - rows.start).min(column.len().saturating_sub(local_start));
+    if local_start == 0 && len == column.len() {
+        return column;
+    }
     match column {
-        ScalarColumn::Bool(values) => ScalarColumn::Bool(slice_vec(values, local_start, len)),
-        ScalarColumn::Int32(values) => ScalarColumn::Int32(slice_vec(values, local_start, len)),
-        ScalarColumn::Int64(values) => ScalarColumn::Int64(slice_vec(values, local_start, len)),
-        ScalarColumn::Float32(values) => ScalarColumn::Float32(slice_vec(values, local_start, len)),
-        ScalarColumn::Float64(values) => ScalarColumn::Float64(slice_vec(values, local_start, len)),
-        ScalarColumn::String(values) => ScalarColumn::String(slice_vec(values, local_start, len)),
+        ScalarColumn::Bool(values) => ScalarColumn::Bool(slice_typed(values, local_start, len)),
+        ScalarColumn::Int32(values) => ScalarColumn::Int32(slice_typed(values, local_start, len)),
+        ScalarColumn::Int64(values) => ScalarColumn::Int64(slice_typed(values, local_start, len)),
+        ScalarColumn::Float32(values) => {
+            ScalarColumn::Float32(slice_typed(values, local_start, len))
+        }
+        ScalarColumn::Float64(values) => {
+            ScalarColumn::Float64(slice_typed(values, local_start, len))
+        }
+        ScalarColumn::String(values) => ScalarColumn::String(slice_str(values, local_start, len)),
     }
 }
 
-fn slice_vec<T>(values: Vec<T>, start: usize, len: usize) -> Vec<T> {
-    values.into_iter().skip(start).take(len).collect()
+/// Slice one typed column in place: the decoded values buffer is consumed and
+/// trimmed with `drain`/`truncate`, so a partial slice reuses its allocation
+/// instead of copying into a fresh `Vec`.
+fn slice_typed<T: Copy + Default>(
+    mut column: TypedColumn<T>,
+    start: usize,
+    len: usize,
+) -> TypedColumn<T> {
+    let validity = column.validity.slice(start, len);
+    column.values.drain(..start);
+    column.values.truncate(len);
+    TypedColumn {
+        values: column.values,
+        validity,
+    }
+}
+
+/// Re-anchor a string column's rows in place: the arena shifts down so the
+/// first sliced row starts at byte 0, offsets re-anchor with it, and the
+/// validity re-anchors bit by bit (non-64-aligned starts included).
+fn slice_str(mut column: StrColumn, start: usize, len: usize) -> StrColumn {
+    let base = usize::try_from(column.offsets[start]).unwrap_or(0);
+    let end = usize::try_from(column.offsets[start + len]).unwrap_or(0);
+    let validity = column.validity.slice(start, len);
+    column.data.drain(..base);
+    column.data.truncate(end - base);
+    let anchor = column.offsets[start];
+    column.offsets.drain(..start);
+    column.offsets.truncate(len + 1);
+    for offset in &mut column.offsets {
+        *offset -= anchor;
+    }
+    StrColumn {
+        offsets: column.offsets,
+        data: column.data,
+        validity,
+    }
 }
 
 /// Re-anchor a group-local vector column to the requested file-local range:
@@ -1221,33 +1429,24 @@ pub(super) fn slice_vector(
 }
 
 /// One decoded scalar cell as a JSON value (late projection); `Value::Null`
-/// for null cells and out-of-range rows.
+/// for null cells and out-of-range rows. Floats that JSON cannot represent
+/// (NaN, infinity) render as `Value::Null`, as before.
 pub(super) fn scalar_json_at(column: &ScalarColumn, index: usize) -> serde_json::Value {
     let value = match column {
-        ScalarColumn::Bool(cells) => cells.get(index).copied().flatten().map(Value::Bool),
-        ScalarColumn::Int32(cells) => cells
-            .get(index)
-            .copied()
-            .flatten()
-            .map(|v| serde_json::json!(v)),
-        ScalarColumn::Int64(cells) => cells
-            .get(index)
-            .copied()
-            .flatten()
-            .map(|v| serde_json::json!(v)),
+        ScalarColumn::Bool(cells) => cells.value(index).map(Value::Bool),
+        ScalarColumn::Int32(cells) => cells.value(index).map(|v| serde_json::json!(v)),
+        ScalarColumn::Int64(cells) => cells.value(index).map(|v| serde_json::json!(v)),
         ScalarColumn::Float32(cells) => cells
-            .get(index)
-            .copied()
-            .flatten()
+            .value(index)
             .and_then(|v| serde_json::Number::from_f64(f64::from(v)))
             .map(Value::Number),
         ScalarColumn::Float64(cells) => cells
-            .get(index)
-            .copied()
-            .flatten()
+            .value(index)
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number),
-        ScalarColumn::String(cells) => cells.get(index).cloned().flatten().map(Value::String),
+        ScalarColumn::String(cells) => cells
+            .str_at(index)
+            .map(|value| Value::String(value.to_owned())),
     };
     value.unwrap_or(Value::Null)
 }
