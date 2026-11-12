@@ -253,10 +253,14 @@ Implementation notes that matter:
   def/rep levels: row boundaries are `rep == 0` marks, definition levels mark
   null vectors (row excluded from scoring) and null elements. Legacy 2-level
   lists are rejected as `Unsupported`.
-- **Page index (offset index), as a follow-up, gives sub-chunk granularity:**
-  fetch only the pages covering the requested row range (§6), and skip
-  all-empty vector pages after filtering. Absent index → chunk granularity;
-  correctness never depends on it.
+- **Page index (offset index) gives sub-chunk granularity for late
+  projection:** the footer's offset index (read once per file on the first
+  projection, one ranged GET) maps the requested rows onto the pages covering
+  them, and only that byte window is fetched and decoded; a dictionary page
+  forces the window to start at the chunk start. Absent index → chunk
+  granularity; correctness never depends on it. Still a follow-up: skipping
+  all-empty vector pages after filtering (§6), and page-level min/max
+  pruning via the column index.
 
 ### 4.4 `RowBatch` — the Vector analog
 

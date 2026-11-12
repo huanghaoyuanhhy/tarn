@@ -5,6 +5,9 @@
 //! projection rules the read contract fixes (null-fill for absent nullable
 //! fields, refusal of id-less files).
 
+use std::sync::Arc;
+
+use parquet::file::properties::EnabledStatistics;
 use tarn_core::query::CompareOp;
 use tarn_core::schema::{DataType, Field, FieldId};
 use tarn_core::source::SourceSpec;
@@ -15,7 +18,7 @@ use tarn_query::error::ScanError;
 use tarn_query::filter::{CompiledFilter, LiteralValue, evaluate};
 use tarn_query::prune::{PruneDecision, evaluate_bounds};
 use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory};
-use tarn_storage::opendal::ObjectStore;
+use tarn_storage::opendal::{ObjectStore, ReadMeter};
 
 fn ram_store() -> ObjectStore {
     ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap()
@@ -785,4 +788,173 @@ async fn vector_fields_added_later_serve_unusable_rows() {
     // unusable and none can score.
     assert_eq!(batch.vector.validity, Validity::AllNull);
     assert_eq!(batch.vector.slice(0), &[] as &[f32]);
+}
+
+/// Scrambled row values for the large-fixture projection test: distinct per
+/// row, so a wrong page-to-row mapping cannot collide into a passing assert.
+fn scrambled(row: usize) -> serde_json::Value {
+    let value =
+        (u64::try_from(row).expect("row fits u64")).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 1;
+    serde_json::json!(i64::try_from(value).expect("value fits i64"))
+}
+
+#[tokio::test]
+async fn page_fetched_projection_matches_the_whole_chunk() {
+    // The same data written with and without the writer's offset index: the
+    // index only narrows what is fetched, never what the rows contain, so
+    // both paths must serve the same hand-derived values (dictionary-encoded
+    // strings, nulls, and row-group boundary rows included).
+    for with_index in [true, false] {
+        let store = ram_store();
+        let fixture = ParquetFixture {
+            columns: vec![id_column(), label_column()],
+            row_groups: vec![3, 2],
+            offset_index_disabled: !with_index,
+            statistics: (!with_index).then_some(EnabledStatistics::Chunk),
+            ..ParquetFixture::default()
+        };
+        let key = if with_index {
+            "indexed.parquet"
+        } else {
+            "plain.parquet"
+        };
+        let size = seed_fixture(&store, key, &fixture).await;
+        let factory =
+            ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+        let mut scanner = factory.open(&file_info(key, size, 5)).unwrap();
+        for (group, requested) in [(0usize, vec![2usize, 0, 1]), (1usize, vec![4usize, 3])] {
+            let batch = scanner
+                .fetch_rows(group, &requested, &[label_field(), id_field()])
+                .await
+                .unwrap();
+            let label = batch.columns.get(&FieldId(2)).expect("label column");
+            let id = batch.columns.get(&FieldId(1)).expect("id column");
+            if group == 0 {
+                assert_eq!(batch.rows, vec![0, 1, 2], "key {key}");
+                assert_eq!(
+                    label,
+                    &[
+                        serde_json::json!("apple"),
+                        serde_json::json!("zebra"),
+                        serde_json::Value::Null,
+                    ],
+                    "key {key}"
+                );
+                assert_eq!(
+                    id,
+                    &[
+                        serde_json::json!(5),
+                        serde_json::json!(6),
+                        serde_json::json!(7),
+                    ],
+                    "key {key}"
+                );
+            } else {
+                assert_eq!(batch.rows, vec![3, 4], "key {key}");
+                assert_eq!(
+                    label,
+                    &[serde_json::json!("mango"), serde_json::Value::Null],
+                    "key {key}"
+                );
+                assert_eq!(
+                    id,
+                    &[serde_json::Value::Null, serde_json::json!(9)],
+                    "key {key}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn page_fetch_limits_the_read_to_the_covered_pages() {
+    // 200k incompressible i64 rows: the chunk spans ~1.6 MB across two 1 MiB
+    // pages, so a clustered three-row projection must pay for one page plus
+    // the footer probe and the offset index — not the whole chunk.
+    let count = 200_000usize;
+    let values: Vec<Option<i64>> = (0..count)
+        .map(|row| {
+            let value = (u64::try_from(row).expect("row fits u64"))
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                >> 1;
+            Some(i64::try_from(value).expect("value fits i64"))
+        })
+        .collect();
+    let fixture = ParquetFixture {
+        columns: vec![FixtureColumn {
+            id: 1,
+            name: "id".into(),
+            values: ScalarValues::Int64(values),
+            nullable: false,
+        }],
+        row_groups: vec![count],
+        ..ParquetFixture::default()
+    };
+    let bytes = fixture.write();
+    let size = u64::try_from(bytes.len()).expect("fixture size");
+    let store = ram_store();
+    store.create_new("big.parquet", &bytes).await.unwrap();
+
+    let meter = Arc::new(ReadMeter::default());
+    let factory = ParquetScannerFactory::new(
+        store.with_meter(meter.clone()),
+        ByteLimiter::new(64 * 1024 * 1024),
+        embedding_field(),
+    );
+    let mut scanner = factory
+        .open(&file_info(
+            "big.parquet",
+            size,
+            u64::try_from(count).expect("rows fit u64"),
+        ))
+        .unwrap();
+    let batch = scanner
+        .fetch_rows(0, &[60_007, 60_000, 60_003], &[id_field()])
+        .await
+        .unwrap();
+    assert_eq!(batch.rows, vec![60_000, 60_003, 60_007]);
+    let id = batch.columns.get(&FieldId(1)).expect("id column");
+    assert_eq!(
+        id,
+        &[scrambled(60_000), scrambled(60_003), scrambled(60_007)]
+    );
+    let reads = meter.snapshot();
+    assert_eq!(reads.object_gets, 0);
+    assert_eq!(
+        reads.range_gets, 3,
+        "footer probe + offset index + one page window"
+    );
+    assert!(
+        reads.bytes_read < 1_200_000,
+        "clustered projection read {} bytes, expected one page window",
+        reads.bytes_read
+    );
+}
+
+#[tokio::test]
+async fn projection_without_an_offset_index_falls_back_to_the_chunk() {
+    let store = ram_store();
+    let fixture = ParquetFixture {
+        columns: vec![id_column(), label_column()],
+        row_groups: vec![5],
+        offset_index_disabled: true,
+        statistics: Some(EnabledStatistics::Chunk),
+        ..ParquetFixture::default()
+    };
+    let size = seed_fixture(&store, "plain.parquet", &fixture).await;
+    let meter = Arc::new(ReadMeter::default());
+    let factory = ParquetScannerFactory::new(
+        store.with_meter(meter.clone()),
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+    );
+    let mut scanner = factory.open(&file_info("plain.parquet", size, 5)).unwrap();
+    let batch = scanner.fetch_rows(0, &[4, 0], &[id_field()]).await.unwrap();
+    assert_eq!(batch.rows, vec![0, 4]);
+    assert_eq!(
+        batch.columns.get(&FieldId(1)).expect("id column"),
+        &[serde_json::json!(5), serde_json::json!(9)]
+    );
+    let reads = meter.snapshot();
+    assert_eq!(reads.range_gets, 2, "footer probe + one whole-column chunk");
 }

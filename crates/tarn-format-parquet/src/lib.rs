@@ -23,6 +23,7 @@
 
 mod decode;
 mod footer;
+mod page_index;
 
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
@@ -31,7 +32,7 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use parquet::file::metadata::ParquetMetaData;
+use parquet::file::metadata::{ParquetMetaData, ParquetOffsetIndex};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, PositionDelete};
 use tarn_core::schema::{Field, FieldId};
 use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
@@ -50,6 +51,26 @@ fn row_count(key: &str, num_rows: i64) -> Result<usize, ScanError> {
         key: key.to_owned(),
         detail: format!("row group declares {num_rows} rows"),
     })
+}
+
+/// One byte span as in-memory bytes, bounded by the byte limiter and metered
+/// as a range GET. Column chunks and offset-index spans both arrive here.
+pub(crate) async fn read_span(
+    store: &ObjectStore,
+    limiter: &ByteLimiter,
+    key: &str,
+    start: u64,
+    len: u64,
+) -> Result<bytes::Bytes, ScanError> {
+    let _permit = limiter.acquire(len).await?;
+    let bytes = store
+        .read_range(key, start, start + len)
+        .await
+        .map_err(|err| ScanError::Store {
+            key: key.to_owned(),
+            detail: err.to_string(),
+        })?;
+    Ok(bytes::Bytes::from(bytes))
 }
 
 /// Builds [`ParquetFileScanner`]s for one resolved view: the view's object
@@ -77,6 +98,7 @@ impl ParquetScannerFactory {
             vector: self.vector.clone(),
             key: key.to_owned(),
             resolved: None,
+            page_index: PageIndex::Unread,
             vector_buffers: decode::VectorDecodeBuffers::default(),
         }
     }
@@ -159,15 +181,30 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
 
 /// One opened Parquet data file. The footer and the field-id index are read
 /// at most once per file's task; column chunks are fetched per pass as byte
-/// ranges. Consumed vector batches return their buffers for the next row
-/// group; scan completion releases these buffers before late projection.
+/// ranges, and the footer's offset index (read on the first projection)
+/// narrows late-projection fetches to the pages covering the requested rows.
+/// Consumed vector batches return their buffers for the next row group; scan
+/// completion releases these buffers before late projection.
 pub struct ParquetFileScanner {
     store: ObjectStore,
     limiter: ByteLimiter,
     vector: Field,
     key: String,
     resolved: Option<(Arc<ParquetMetaData>, Arc<ColumnIndex>)>,
+    page_index: PageIndex,
     vector_buffers: decode::VectorDecodeBuffers,
+}
+
+/// The file's offset index, read once on the first projection and kept for
+/// the scanner's lifetime, so a retained scanner serves every projection of
+/// the query from one index read.
+enum PageIndex {
+    /// Not attempted yet.
+    Unread,
+    /// The file carries no complete offset index; projections fall back to
+    /// whole chunks.
+    Absent,
+    Present(Arc<ParquetOffsetIndex>),
 }
 
 /// A file's columns resolved by stable field id — the physical column mapping
@@ -211,16 +248,27 @@ impl ParquetFileScanner {
 
     /// One column chunk as in-memory bytes, bounded by the byte limiter.
     async fn read_chunk(&self, start: u64, len: u64) -> Result<bytes::Bytes, ScanError> {
-        let _permit = self.limiter.acquire(len).await?;
-        let bytes = self
-            .store
-            .read_range(&self.key, start, start + len)
-            .await
-            .map_err(|err| ScanError::Store {
-                key: self.key.clone(),
-                detail: err.to_string(),
-            })?;
-        Ok(bytes::Bytes::from(bytes))
+        read_span(&self.store, &self.limiter, &self.key, start, len).await
+    }
+
+    /// The file's offset index, read once on first use: `None` for files
+    /// written without one, which fall back to whole-chunk fetches.
+    async fn page_index(&mut self) -> Result<Option<Arc<ParquetOffsetIndex>>, ScanError> {
+        match &self.page_index {
+            PageIndex::Present(index) => return Ok(Some(Arc::clone(index))),
+            PageIndex::Absent => return Ok(None),
+            PageIndex::Unread => {}
+        }
+        let (metadata, _) = self.prepare().await?;
+        let Some(index) =
+            page_index::read_offset_index(&self.store, &self.limiter, &self.key, &metadata).await?
+        else {
+            self.page_index = PageIndex::Absent;
+            return Ok(None);
+        };
+        let index = Arc::new(index);
+        self.page_index = PageIndex::Present(Arc::clone(&index));
+        Ok(Some(index))
     }
 
     /// The file-local row range of one row group: row ids are file-local, so
@@ -370,23 +418,55 @@ impl FileScanner for ParquetFileScanner {
             rows: sorted,
             columns: BTreeMap::new(),
         };
+        if batch.rows.is_empty() {
+            for field in fields {
+                batch.columns.insert(field.id, Vec::new());
+            }
+            return Ok(batch);
+        }
+        // The decoder works in group-local rows; the batch keeps the
+        // file-local ids the executor's candidates carry.
+        let mut local_rows = Vec::with_capacity(batch.rows.len());
+        for row in &batch.rows {
+            let local = row
+                .checked_sub(group.start)
+                .filter(|local| *local < group_rows)
+                .ok_or_else(|| ScanError::Corrupt {
+                    key: self.key.clone(),
+                    detail: format!(
+                        "row id {row} outside row group {row_group} starting at {} with {group_rows} rows",
+                        group.start
+                    ),
+                })?;
+            local_rows.push(local);
+        }
+        let offsets = self.page_index().await?;
         for field in fields {
-            let column = decode::decode_scalar_column(self, rg, &index, field).await?;
+            let (column, first_row, span_rows) = decode::decode_scalar_column_rows(
+                self,
+                row_group,
+                rg,
+                &index,
+                field,
+                offsets.as_deref(),
+                &local_rows,
+            )
+            .await?;
             let values = batch
                 .rows
                 .iter()
-                .map(|row| -> Result<serde_json::Value, ScanError> {
-                    let index = row
-                        .checked_sub(group.start)
-                        .filter(|local| *local < group_rows)
+                .zip(&local_rows)
+                .map(|(row, local)| -> Result<serde_json::Value, ScanError> {
+                    let span_index = local
+                        .checked_sub(first_row)
+                        .filter(|index| *index < span_rows)
                         .ok_or_else(|| ScanError::Corrupt {
                             key: self.key.clone(),
                             detail: format!(
-                                "row id {row} outside row group {row_group} starting at {} with {group_rows} rows",
-                                group.start
+                                "row id {row} outside the decoded page span starting at {first_row} with {span_rows} rows"
                             ),
                         })?;
-                    Ok(decode::scalar_json_at(&column, index))
+                    Ok(decode::scalar_json_at(&column, span_index))
                 })
                 .collect::<Result<Vec<_>, ScanError>>()?;
             batch.columns.insert(field.id, values);

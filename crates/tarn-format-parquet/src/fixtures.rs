@@ -107,6 +107,10 @@ pub struct ParquetFixture {
     pub statistics: Option<EnabledStatistics>,
     /// Maximum byte length of footer min/max values.
     pub statistics_truncate_length: Option<usize>,
+    /// Write no offset index. The writer only honors this when page
+    /// statistics are off (its own override rules), so pair it with
+    /// `statistics: Some(EnabledStatistics::Chunk)`.
+    pub offset_index_disabled: bool,
 }
 
 impl ParquetFixture {
@@ -136,6 +140,9 @@ impl ParquetFixture {
         }
         if let Some(length) = self.statistics_truncate_length {
             properties = properties.set_statistics_truncate_length(Some(length));
+        }
+        if self.offset_index_disabled {
+            properties = properties.set_offset_index_disabled(true);
         }
         let properties = std::sync::Arc::new(properties.build());
 

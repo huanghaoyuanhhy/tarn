@@ -20,7 +20,8 @@ use parquet::basic::{Encoding, Type as PhysicalType};
 use parquet::column::page::{Page, PageReader};
 use parquet::data_type::{ByteArray, DataType};
 use parquet::decoding::{Decoder, DictDecoder, PlainDecoder, get_decoder};
-use parquet::file::metadata::{ColumnChunkMetaData, RowGroupMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, ParquetOffsetIndex, RowGroupMetaData};
+use parquet::file::page_index::offset_index::{OffsetIndexMetaData, PageLocation};
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::serialized_reader::SerializedPageReader;
 use parquet::schema::types::ColumnDescPtr;
@@ -714,9 +715,63 @@ fn decode_dictionary<T: DataType>(
     Ok(())
 }
 
-/// Decode all pages before aligning rows. `read_records` may stop at a footer
-/// row boundary and leave the rest of a malformed page unread; walking pages
-/// directly ensures every declared level and physical value is checked.
+/// Which pages of a chunk `read_records` decodes: every page (the whole-chunk
+/// contract) or the span the offset index selected for a row subset.
+pub(super) enum Pages {
+    All,
+    Span {
+        /// Page locations handed to the page reader: the full list when the
+        /// chunk carries a dictionary page (the reader synthesizes it from
+        /// the gap between the chunk start and the first data page), else
+        /// exactly the selected pages.
+        locations: Vec<PageLocation>,
+        /// Whether the reader will yield a dictionary page first.
+        dictionary: bool,
+        /// Data pages ahead of the first selected one, dropped without
+        /// reading their bytes (they may still sit inside the fetched
+        /// window).
+        skip: usize,
+        /// Data pages to decode.
+        take: usize,
+    },
+}
+
+/// Consume the pages a dictionary-carrying chunk places ahead of the
+/// selected span: decode the synthesized dictionary page, then drop the data
+/// pages before the first selected one without reading their bytes.
+fn consume_span_prefix<T: DataType>(
+    pages: &mut SerializedPageReader<ChunkBytes>,
+    dictionary: &mut Option<(Bytes, usize)>,
+    descr: &ColumnDescPtr,
+    name: &str,
+    skip: usize,
+) -> parquet::errors::Result<()> {
+    match pages.get_next_page()? {
+        Some(Page::DictionaryPage {
+            buf, num_values, ..
+        }) => decode_dictionary::<T>(descr, dictionary, buf, num_values)?,
+        _ => {
+            return Err(parquet::errors::ParquetError::General(format!(
+                "column `{name}` offset index window expects a dictionary page"
+            )));
+        }
+    }
+    for _ in 0..skip {
+        pages.skip_next_page()?;
+    }
+    Ok(())
+}
+
+/// Decode the selected pages before aligning rows. `read_records` may stop at
+/// a footer row boundary and leave the rest of a malformed page unread;
+/// walking pages directly ensures every declared level and physical value is
+/// checked — for a page span, that contract holds over the span's declared
+/// count.
+#[allow(
+    clippy::too_many_arguments,
+    // Every parameter carries one decode concern; grouping them would only
+    // relocate the count.
+)]
 fn read_records<T: DataType>(
     key: &str,
     name: &str,
@@ -724,6 +779,7 @@ fn read_records<T: DataType>(
     chunk_offset: u64,
     meta: &ColumnChunkMetaData,
     num_rows: usize,
+    selection: Pages,
     decoded: &mut DecodedChunk<T>,
 ) -> Result<(), ScanError> {
     // Retain capacities while making every decode independent of the previous
@@ -735,18 +791,42 @@ fn read_records<T: DataType>(
         key: key.to_owned(),
         detail,
     };
+    let (locations, span) = match selection {
+        Pages::All => (None, None),
+        Pages::Span {
+            locations,
+            dictionary,
+            skip,
+            take,
+        } => (Some(locations), Some((dictionary, skip, take))),
+    };
     let reader = Arc::new(ChunkBytes {
         data: chunk,
         file_offset: chunk_offset,
     });
     let descr = meta.column_descr_ptr();
-    let mut pages = SerializedPageReader::new(reader, meta, num_rows, None)
+    let mut pages = SerializedPageReader::new(reader, meta, num_rows, locations)
         .map_err(|err| corrupt(format!("page reader: {err}")))?;
     let mut dictionary = None;
-    while let Some(page) = pages
-        .get_next_page()
-        .map_err(|err| corrupt(format!("column `{name}` page decode: {err}")))?
-    {
+    if let Some((true, skip, _)) = span {
+        // The window starts at the chunk start, so the reader synthesizes
+        // the real dictionary page ahead of the selected data pages: decode
+        // it, then drop the data pages ahead of the first selected one
+        // without reading their bytes.
+        consume_span_prefix::<T>(&mut pages, &mut dictionary, &descr, name, skip)
+            .map_err(|err| corrupt(format!("column `{name}` page span: {err}")))?;
+    }
+    let mut remaining = span.map(|(_, _, take)| take);
+    while remaining.is_none_or(|left| left > 0) {
+        let Some(page) = pages
+            .get_next_page()
+            .map_err(|err| corrupt(format!("column `{name}` page decode: {err}")))?
+        else {
+            break;
+        };
+        if let Some(left) = remaining.as_mut() {
+            *left -= 1;
+        }
         match page {
             Page::DictionaryPage {
                 buf, num_values, ..
@@ -796,19 +876,45 @@ fn read_records<T: DataType>(
         }
         .map_err(|err| corrupt(format!("column `{name}` decode: {err}")))?;
     }
-    let expected = usize::try_from(meta.num_values())
-        .map_err(|_| corrupt(format!("column `{name}` has a negative level count")))?;
-    if decoded.reps.len() != expected {
-        return Err(corrupt(format!(
-            "column `{name}` has {} levels, footer declares {expected}",
-            decoded.reps.len()
-        )));
+    validate_level_count(
+        key,
+        name,
+        &descr,
+        decoded.reps.len(),
+        meta.num_values(),
+        num_rows,
+    )
+}
+
+/// The decoded levels must match the declared count exactly: the whole
+/// chunk's footer value count, or — for an offset-index span — the page
+/// span's rows. Required columns (no repetition levels) carry exactly one
+/// level per row.
+fn validate_level_count(
+    key: &str,
+    name: &str,
+    descr: &ColumnDescPtr,
+    decoded_levels: usize,
+    declared_values: i64,
+    num_rows: usize,
+) -> Result<(), ScanError> {
+    let declared = usize::try_from(declared_values).map_err(|_| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail: format!("column `{name}` has a negative level count"),
+    })?;
+    if decoded_levels != declared {
+        return Err(ScanError::Corrupt {
+            key: key.to_owned(),
+            detail: format!(
+                "column `{name}` has {decoded_levels} levels, footer declares {declared}"
+            ),
+        });
     }
-    if descr.max_rep_level() == 0 && decoded.reps.len() != num_rows {
-        return Err(corrupt(format!(
-            "column `{name}` has {} rows, expected {num_rows}",
-            decoded.reps.len()
-        )));
+    if descr.max_rep_level() == 0 && decoded_levels != num_rows {
+        return Err(ScanError::Corrupt {
+            key: key.to_owned(),
+            detail: format!("column `{name}` has {decoded_levels} rows, expected {num_rows}"),
+        });
     }
     Ok(())
 }
@@ -1116,6 +1222,7 @@ fn decode_typed<T: parquet::data_type::DataType>(
     chunk_offset: u64,
     column: &ColumnChunkMetaData,
     num_rows: usize,
+    selection: Pages,
 ) -> Result<TypedColumn<T::T>, ScanError>
 where
     T::T: Copy,
@@ -1128,6 +1235,7 @@ where
         chunk_offset,
         column,
         num_rows,
+        selection,
         &mut decoded,
     )?;
     let max_def = column.column_descr().max_def_level();
@@ -1158,12 +1266,9 @@ pub(super) async fn decode_scalar_column(
     field: &Field,
 ) -> Result<ScalarColumn, ScanError> {
     let key = &scanner.key;
-    require_field_ids(key, index)?;
     let num_rows = row_count(key, row_group.num_rows())?;
-    let column = index
-        .scalars
-        .get(&field.id)
-        .and_then(|ordinal| row_group.columns().get(*ordinal));
+    let ordinal = resolve_scalar_column(key, index, field)?;
+    let column = ordinal.and_then(|ordinal| row_group.columns().get(ordinal));
     let Some(column) = column else {
         if field.nullable {
             return null_scalar_column(key, field, num_rows);
@@ -1177,6 +1282,148 @@ pub(super) async fn decode_scalar_column(
         });
     };
     decode_typed_column(scanner, row_group, column, field.name.as_str()).await
+}
+
+/// The field's column ordinal in the file's column list, or `None` when the
+/// file predates the field (the caller decides between the null fill and the
+/// required-field refusal).
+fn resolve_scalar_column(
+    key: &str,
+    index: &ColumnIndex,
+    field: &Field,
+) -> Result<Option<usize>, ScanError> {
+    require_field_ids(key, index)?;
+    Ok(index.scalars.get(&field.id).copied())
+}
+
+/// Late-projection decode of one field's scalar column over a row subset:
+/// the offset index narrows the fetch to the pages covering the rows when
+/// the file carries one; absent indexes fall back to the whole chunk.
+/// Returns the decoded column with its group-local span (first row, length)
+/// so the caller anchors the requested rows inside it.
+pub(super) async fn decode_scalar_column_rows(
+    scanner: &ParquetFileScanner,
+    row_group_index: usize,
+    row_group: &RowGroupMetaData,
+    index: &ColumnIndex,
+    field: &Field,
+    offsets: Option<&ParquetOffsetIndex>,
+    rows: &[usize],
+) -> Result<(ScalarColumn, usize, usize), ScanError> {
+    let key = &scanner.key;
+    let num_rows = row_count(key, row_group.num_rows())?;
+    let resolved = resolve_scalar_column(key, index, field)?.and_then(|ordinal| {
+        row_group
+            .columns()
+            .get(ordinal)
+            .map(|column| (ordinal, column))
+    });
+    let Some((ordinal, column)) = resolved else {
+        if field.nullable {
+            return Ok((null_scalar_column(key, field, num_rows)?, 0, num_rows));
+        }
+        return Err(ScanError::Unsupported {
+            key: key.clone(),
+            detail: format!(
+                "required field `{}` ({}) is absent from this file; rows written before the field was added cannot serve it",
+                field.name, field.id
+            ),
+        });
+    };
+    let Some(offset_index) = offsets else {
+        let column = decode_typed_column(scanner, row_group, column, field.name.as_str()).await?;
+        return Ok((column, 0, num_rows));
+    };
+    let offset = offset_index
+        .get(row_group_index)
+        .and_then(|columns| columns.get(ordinal))
+        .ok_or_else(|| ScanError::Corrupt {
+            key: key.clone(),
+            detail: format!("offset index lacks column {ordinal} of row group {row_group_index}"),
+        })?;
+    decode_scalar_span(
+        scanner,
+        row_group,
+        column,
+        offset,
+        field.name.as_str(),
+        rows,
+    )
+    .await
+}
+
+/// Decode one scalar column over the rows the offset index selected: fetch
+/// only the byte window covering those pages, decode only them, and return
+/// the column over its group-local span plus the span's first row. The
+/// window starts at the chunk start when a dictionary page exists — its
+/// bytes precede every data page — otherwise at the first selected page.
+async fn decode_scalar_span(
+    scanner: &ParquetFileScanner,
+    row_group: &RowGroupMetaData,
+    column: &ColumnChunkMetaData,
+    offset: &OffsetIndexMetaData,
+    name: &str,
+    rows: &[usize],
+) -> Result<(ScalarColumn, usize, usize), ScanError> {
+    let key = &scanner.key;
+    let corrupt = |detail: String| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail,
+    };
+    let num_rows = row_count(key, row_group.num_rows())?;
+    let locations = offset.page_locations();
+    let pages = crate::page_index::pages_covering(key, locations, rows)?;
+    let (window, has_dictionary) =
+        crate::page_index::fetch_window(key, column, locations, pages.clone())?;
+    let (first_row, span_rows) =
+        crate::page_index::span_rows(key, locations, pages.clone(), num_rows)?;
+    let chunk = scanner
+        .read_chunk(window.start, window.end - window.start)
+        .await?;
+    // The page reader resolves pages by their file-absolute offsets and
+    // synthesizes the dictionary page from the gap before the first data
+    // page. The synthetic chunk meta re-anchors `byte_range()` onto the
+    // fetched window so both behaviors see exactly the bytes fetched above,
+    // and the value count becomes the span's rows, keeping `read_records`'s
+    // level validation over the subset (top-level scalars carry one level
+    // per row).
+    let count =
+        |value: u64| i64::try_from(value).map_err(|_| corrupt("page window overflows i64".into()));
+    let span_count =
+        |rows: usize| i64::try_from(rows).map_err(|_| corrupt("page span overflows i64".into()));
+    let synthetic = column
+        .clone()
+        .into_builder()
+        .set_data_page_offset(count(window.start)?)
+        .set_dictionary_page_offset(column.dictionary_page_offset())
+        .set_total_compressed_size(count(window.end - window.start)?)
+        .set_num_values(span_count(span_rows)?)
+        .build()
+        .map_err(|err| corrupt(format!("page window meta: {err}")))?;
+    let selection = Pages::Span {
+        // With a dictionary the reader must see the full location list — the
+        // synthesis keys off the first data page — and drops the pages ahead
+        // of the span itself. Without one the window starts at the first
+        // selected page, so the reader hands exactly those.
+        locations: if has_dictionary {
+            locations.clone()
+        } else {
+            locations[pages.clone()].to_vec()
+        },
+        dictionary: has_dictionary,
+        skip: if has_dictionary { pages.start } else { 0 },
+        take: pages.end - pages.start,
+    };
+    let decoded = decode_chunk(
+        key,
+        name,
+        chunk,
+        window.start,
+        &synthetic,
+        span_rows,
+        selection,
+    )?;
+    Ok((decoded, first_row, span_rows))
 }
 
 /// Decode a named scalar column; only position-delete files take this path,
@@ -1203,7 +1450,22 @@ async fn decode_typed_column(
     let key = &scanner.key;
     let (chunk, chunk_offset) = fetch_chunk(scanner, column).await?;
     let num_rows = row_count(key, row_group.num_rows())?;
+    decode_chunk(key, name, chunk, chunk_offset, column, num_rows, Pages::All)
+}
 
+/// Decode already-fetched chunk bytes into a row-aligned column: the
+/// physical-type dispatch shared by whole-chunk scans and offset-index page
+/// spans. The declared row count is the caller's span, and the selection
+/// says which pages of the chunk the bytes hold.
+fn decode_chunk(
+    key: &str,
+    name: &str,
+    chunk: Bytes,
+    chunk_offset: u64,
+    column: &ColumnChunkMetaData,
+    num_rows: usize,
+    selection: Pages,
+) -> Result<ScalarColumn, ScanError> {
     match column.column_type() {
         PhysicalType::BOOLEAN => Ok(ScalarColumn::Bool(decode_typed::<
             parquet::data_type::BoolType,
@@ -1214,6 +1476,7 @@ async fn decode_typed_column(
             chunk_offset,
             column,
             num_rows,
+            selection,
         )?)),
         PhysicalType::INT32 => Ok(ScalarColumn::Int32(decode_typed::<
             parquet::data_type::Int32Type,
@@ -1224,6 +1487,7 @@ async fn decode_typed_column(
             chunk_offset,
             column,
             num_rows,
+            selection,
         )?)),
         PhysicalType::INT64 => Ok(ScalarColumn::Int64(decode_typed::<
             parquet::data_type::Int64Type,
@@ -1234,6 +1498,7 @@ async fn decode_typed_column(
             chunk_offset,
             column,
             num_rows,
+            selection,
         )?)),
         PhysicalType::FLOAT => Ok(ScalarColumn::Float32(decode_typed::<
             parquet::data_type::FloatType,
@@ -1244,6 +1509,7 @@ async fn decode_typed_column(
             chunk_offset,
             column,
             num_rows,
+            selection,
         )?)),
         PhysicalType::DOUBLE => Ok(ScalarColumn::Float64(decode_typed::<
             parquet::data_type::DoubleType,
@@ -1254,6 +1520,7 @@ async fn decode_typed_column(
             chunk_offset,
             column,
             num_rows,
+            selection,
         )?)),
         PhysicalType::BYTE_ARRAY => {
             let mut decoded = DecodedChunk::<parquet::data_type::ByteArrayType>::default();
@@ -1264,6 +1531,7 @@ async fn decode_typed_column(
                 chunk_offset,
                 column,
                 num_rows,
+                selection,
                 &mut decoded,
             )?;
             let max_def = column.column_descr().max_def_level();
@@ -1283,7 +1551,7 @@ async fn decode_typed_column(
             Ok(ScalarColumn::String(aligned))
         }
         PhysicalType::INT96 | PhysicalType::FIXED_LEN_BYTE_ARRAY => Err(ScanError::Unsupported {
-            key: key.clone(),
+            key: key.to_owned(),
             detail: format!(
                 "column `{name}` physical type {:?} has no scalar mapping",
                 column.column_type()
@@ -1371,6 +1639,7 @@ pub(super) async fn decode_vector_column(
         chunk_offset,
         column,
         num_rows,
+        Pages::All,
         &mut buffers.decoded,
     )?;
     let max_def = descr.max_def_level();
@@ -1747,6 +2016,7 @@ mod tests {
                 start,
                 column,
                 rows,
+                Pages::All,
                 &mut buffers.decoded,
             )
             .unwrap();
