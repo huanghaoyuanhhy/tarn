@@ -21,9 +21,9 @@ use crate::transport::http::mounts::valid_path;
 ///
 /// # Errors
 /// `NotFound` for missing mounts and tables, `InvalidInput` for bad queries
-/// (unknown fields, non-coercible literals, dimension mismatch), `Unavailable`
-/// for a deleted Source or failing object store, `Internal` for invalid mounts
-/// and corrupt metadata.
+/// (unknown fields, non-coercible literals, non-finite vector coordinates,
+/// dimension mismatch), `Unavailable` for a deleted Source or failing object
+/// store, `Internal` for invalid mounts and corrupt metadata.
 pub async fn post_search(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
@@ -51,6 +51,9 @@ pub async fn post_search(
 /// Map search failures onto the stable categories of search design §10.
 fn search_error(err: SearchServiceError) -> ApiError {
     match err {
+        // The query, not the mount, is at fault: a non-finite vector is
+        // rejected before even the catalog record is read.
+        SearchServiceError::NonFiniteVector { .. } => ApiError::InvalidInput(err.to_string()),
         SearchServiceError::Resolve(mount_err) => match mount_err {
             crate::service::MountError::NotFound | crate::service::MountError::TableNotFound(_) => {
                 ApiError::NotFound(mount_err.to_string())

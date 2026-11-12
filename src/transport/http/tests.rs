@@ -889,6 +889,17 @@ async fn search_errors_follow_the_design_categories() {
     let (status, body) = send(&app, "POST", "/v1/search/pending", Some(query.clone())).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 
+    // A non-finite coordinate → 400. JSON cannot carry NaN/inf literals,
+    // but 1e40 is finite in the f64 JSON parse and overflows the f32
+    // coordinate into inf; the rejection happens before any catalog read
+    // (the mount is unknown, so a 404 here would mean the check ran too
+    // late).
+    let overflowing = json!({ "vector": [1.0, 1e40, 0.0], "top_k": 1 });
+    let (status, body) = send(&app, "POST", "/v1/search/nowhere", Some(overflowing)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+    assert!(body["message"].as_str().unwrap().contains("vector[1]"));
+
     // Raw parquet: search cannot serve the format yet → 500.
     let (status, body) = send(&app, "POST", "/v1/search/raw", Some(query.clone())).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");

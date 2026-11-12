@@ -440,10 +440,12 @@ impl ResolvedMount {
     }
 }
 
-/// Search failure categories: mount resolution (mapped per search design §10)
-/// and query execution failures.
+/// Search failure categories: request-level query faults, mount resolution
+/// (mapped per search design §10) and query execution failures.
 #[derive(Debug, thiserror::Error)]
 pub enum SearchServiceError {
+    #[error("query vector[{index}] is not finite")]
+    NonFiniteVector { index: usize },
     #[error(transparent)]
     Resolve(#[from] MountError),
     #[error(transparent)]
@@ -473,13 +475,23 @@ impl SearchService {
     /// from "no matches" and would corrupt recall metrics.
     ///
     /// # Errors
-    /// Resolution failures per the design's table; planning failures
-    /// (`InvalidInput`) for bad queries; scan failures for storage faults.
+    /// A query vector with a non-finite coordinate, rejected before any
+    /// catalog read; resolution failures per the design's table; planning
+    /// failures (`InvalidInput`) for bad queries; scan failures for storage
+    /// faults.
     pub async fn search(
         &self,
         path: &MountPath,
         query: &SearchQuery,
     ) -> Result<EngineResponse, SearchServiceError> {
+        // inf/NaN coordinates poison the cosine normalization and defeat the
+        // kernel's NaN guard (a +inf query turns cosine into an empty 200),
+        // so the vector is rejected before resolution: a bad query costs
+        // zero object reads and maps to `InvalidInput` like a dimension
+        // mismatch.
+        if let Some(index) = tarn_core::query::validate_finite(&query.vector) {
+            return Err(SearchServiceError::NonFiniteVector { index });
+        }
         // One meter per request: the table-metadata reads during resolution
         // and the data reads during execution both count into it, and the
         // response publishes the totals (search design §11).
@@ -601,6 +613,30 @@ mod tests {
             filter: None,
             columns: Vec::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn non_finite_query_vectors_fail_before_resolution() {
+        let service = SearchService::new(ram_service());
+        let path = MountPath::new("/absent").unwrap();
+        // No mount exists under this path, so the error can only be the
+        // vector check: a move of the check below the catalog read would
+        // turn this into `NotFound` and fail the assertion.
+        let Err(error) = service.search(&path, &query(&[0.1, f32::NAN])).await else {
+            panic!("a NaN query coordinate must fail the request");
+        };
+        assert!(
+            matches!(error, SearchServiceError::NonFiniteVector { index: 1 }),
+            "{error}"
+        );
+
+        let Err(error) = service.search(&path, &query(&[f32::INFINITY, 0.0])).await else {
+            panic!("an inf query coordinate must fail the request");
+        };
+        assert!(
+            matches!(error, SearchServiceError::NonFiniteVector { index: 0 }),
+            "{error}"
+        );
     }
 
     #[tokio::test]

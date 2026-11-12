@@ -86,7 +86,9 @@ impl RaBitQ {
         if centroid.is_empty() {
             return Err(Error::EmptyDimension);
         }
-        validate_finite(&centroid)?;
+        if let Some(index) = tarn_core::query::validate_finite(&centroid) {
+            return Err(Error::NonFiniteInput { index });
+        }
         let sqrt_dimension = (centroid.len() as f64).sqrt();
         let centroid_norm_squared = centroid.iter().map(|&x| f64::from(x).powi(2)).sum();
         let min_normal_squared = f64::from(f32::MIN_POSITIVE) * centroid.len() as f64;
@@ -431,7 +433,10 @@ impl RaBitQ {
                 actual: vector.len(),
             });
         }
-        validate_finite(vector)
+        match tarn_core::query::validate_finite(vector) {
+            Some(index) => Err(Error::NonFiniteInput { index }),
+            None => Ok(()),
+        }
     }
 
     fn use_narrow_norm(&self, squared: f64) -> bool {
@@ -602,32 +607,6 @@ fn signed_dot_wide(values: &[f64], signs: &[u8]) -> f64 {
         }
     }
     sums.iter().sum::<f64>()
-}
-
-fn validate_finite(vector: &[f32]) -> Result<(), Error> {
-    let (blocks, tail) = vector.as_chunks::<8>();
-    for (block_index, values) in blocks.iter().enumerate() {
-        let mut finite = true;
-        for value in values {
-            // Bitwise AND evaluates every lane; short-circuiting on each
-            // coordinate would inhibit vectorization of the common valid case.
-            finite &= value.is_finite();
-        }
-        if !finite {
-            // Preserve the first invalid coordinate, not merely its block.
-            if let Some(lane) = values.iter().position(|value| !value.is_finite()) {
-                return Err(Error::NonFiniteInput {
-                    index: block_index * 8 + lane,
-                });
-            }
-        }
-    }
-    if let Some(lane) = tail.iter().position(|value| !value.is_finite()) {
-        return Err(Error::NonFiniteInput {
-            index: blocks.len() * 8 + lane,
-        });
-    }
-    Ok(())
 }
 
 #[allow(clippy::cast_possible_truncation)] // The narrowing is explicitly checked.
