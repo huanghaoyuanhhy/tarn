@@ -623,17 +623,18 @@ impl<R: BuildResolver> IndexBuildService<R> {
                     plan.binding.mount_path
                 ),
             })?;
-        let mount = match self.catalog.mounts().get(&path).await {
-            Ok(mount) => mount,
-            Err(RepoError::NotFound) => {
-                return Ok(BindingCheck::Invalidated(
-                    InvalidationReason::MountMissing {
-                        mount_path: plan.binding.mount_path.clone(),
-                    },
-                ));
-            }
-            Err(err) => return Err(err.into()),
+        // One snapshot for both records: the gate compares the plan's
+        // binding against a single committed catalog version, so the mount
+        // and Source can never disagree with each other mid-check.
+        let catalog = self.catalog.snapshot().await.map_err(PlanError::from)?;
+        let Some((_, mount_entry)) = catalog.mounts.get_key_value(path.as_str()) else {
+            return Ok(BindingCheck::Invalidated(
+                InvalidationReason::MountMissing {
+                    mount_path: plan.binding.mount_path.clone(),
+                },
+            ));
         };
+        let mount = tarn_catalog::repository::mount_from_snapshot(&path, mount_entry);
         if mount.revision != plan.binding.mount_revision {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::MountRevisionChanged {
@@ -659,17 +660,14 @@ impl<R: BuildResolver> IndexBuildService<R> {
                 detail: format!("`{}` is not a valid source name", plan.binding.source_name),
             }
         })?;
-        let source = match self.catalog.sources().get(&name).await {
-            Ok(source) => source,
-            Err(RepoError::NotFound) => {
-                return Ok(BindingCheck::Invalidated(
-                    InvalidationReason::SourceMissing {
-                        name: plan.binding.source_name.clone(),
-                    },
-                ));
-            }
-            Err(err) => return Err(err.into()),
+        let Some((_, source_entry)) = catalog.sources.get_key_value(name.as_str()) else {
+            return Ok(BindingCheck::Invalidated(
+                InvalidationReason::SourceMissing {
+                    name: plan.binding.source_name.clone(),
+                },
+            ));
         };
+        let source = tarn_catalog::repository::source_from_snapshot(&name, source_entry);
         if source.revision != plan.binding.source_revision {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::SourceRevisionChanged {

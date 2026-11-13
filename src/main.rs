@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use config::{Config, VaultConfig};
@@ -114,7 +114,19 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             cred = pc.cred.kind(),
             "storage configured"
         ),
-        tarn_core::source::SourceSpec::Fs(fs) => info!(root = %fs.root, "storage configured"),
+        tarn_core::source::SourceSpec::Fs(fs) => {
+            // The fs backend's conditional writes are only serialized within
+            // this process: concurrent writers against one root can
+            // silently fork commits, so it is a testing and experience
+            // backend, never a production one.
+            warn!(
+                root = %fs.root,
+                "fs storage is for local testing and experience only; \
+                 production requires an S3-compatible store with atomic and \
+                 conditional writes"
+            );
+            info!(root = %fs.root, "storage configured");
+        }
         tarn_core::source::SourceSpec::Ram => info!("storage configured"),
     }
 

@@ -566,6 +566,20 @@ fn mount_entity(path: &MountPath, entry: &EntityEntry<MountSpec>) -> MountEntity
     }
 }
 
+/// Rebuild a Source view from an entry of a resolved snapshot — the
+/// request path reads mount and Source from one snapshot instead of paying
+/// one freshness probe per repository read.
+#[must_use]
+pub fn source_from_snapshot(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEntity {
+    source_entity(name, entry)
+}
+
+/// Rebuild a Mount view from an entry of a resolved snapshot.
+#[must_use]
+pub fn mount_from_snapshot(path: &MountPath, entry: &EntityEntry<MountSpec>) -> MountEntity {
+    mount_entity(path, entry)
+}
+
 /// Mint the next entity revision. The value is opaque — compared for
 /// equality and never parsed — but it uses the canonical hyphenated UUID form
 /// so catalog records, build plans and index identities share one spelling.
@@ -618,6 +632,20 @@ impl Catalog {
     #[must_use]
     pub fn store(&self) -> &ObjectStore {
         &self.state.store
+    }
+
+    /// Resolve the current snapshot once for a whole request: every entity a
+    /// resolution needs is read from this one snapshot, so a request costs
+    /// one freshness probe (two 1-byte GETs at steady state) no matter how
+    /// many entities it touches. [`Self::sources`] and [`Self::mounts`]
+    /// remain for single-entity CRUD; combine them only when the entities
+    /// do not need to agree.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotInitialized`] before `init`, and store or
+    /// decode failures otherwise.
+    pub async fn snapshot(&self) -> Result<Arc<CatalogSnapshot>, RepoError> {
+        self.state.current(&request_tenant()).await
     }
 
     /// Initialize the default tenant's chain: reject a retired per-entity

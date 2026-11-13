@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
+use tarn_catalog::snapshot::CatalogSnapshot;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
 use tarn_core::query::SearchQuery;
@@ -153,27 +154,27 @@ impl MountService {
         path: &MountPath,
         meter: Arc<ReadMeter>,
     ) -> Result<MountView, MountError> {
-        let entity = self
-            .catalog
-            .mounts()
-            .get(path)
-            .await
-            .map_err(|err| match err {
-                RepoError::NotFound => MountError::NotFound,
-                other => MountError::Repo(other),
-            })?;
+        // One snapshot per request: the mount and its Source are read from
+        // the same committed catalog version, so they can never disagree.
+        let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
+        let entity = catalog_mount(&catalog, path).ok_or(MountError::NotFound)?;
 
         let observation = match entity.spec.format {
             TableFormat::Iceberg => self
-                .observe_metered(&entity, Arc::clone(&meter))
+                .observe_metered(&catalog, &entity, Arc::clone(&meter))
                 .await
                 .map(Some),
-            TableFormat::Auto => match self.observe_metered(&entity, Arc::clone(&meter)).await {
-                // `auto` means "detect": a subpath without Iceberg metadata is
-                // simply not an Iceberg table, not a broken mount.
-                Err(MountError::TableNotFound(_)) => Ok(None),
-                other => other.map(Some),
-            },
+            TableFormat::Auto => {
+                match self
+                    .observe_metered(&catalog, &entity, Arc::clone(&meter))
+                    .await
+                {
+                    // `auto` means "detect": a subpath without Iceberg metadata is
+                    // simply not an Iceberg table, not a broken mount.
+                    Err(MountError::TableNotFound(_)) => Ok(None),
+                    other => other.map(Some),
+                }
+            }
             // No reader for the format: nothing to observe.
             TableFormat::Parquet | TableFormat::MilvusBackup => Ok(None),
         };
@@ -199,33 +200,22 @@ impl MountService {
     }
 
     /// Observe the mount through one request-scoped resolution: the Source
-    /// record is read once, its operator built once and metered, and the
-    /// snapshot read through that handle. `view`'s observation rides on this;
+    /// record comes from the request's resolved catalog snapshot, its
+    /// operator is built once and metered, and the snapshot is read through
+    /// that handle. `view`'s observation rides on this;
     /// [`Self::resolve_search`] threads the same pieces itself so nothing is
     /// resolved twice.
     async fn observe_metered(
         &self,
+        catalog: &CatalogSnapshot,
         entity: &MountEntity,
         meter: Arc<ReadMeter>,
     ) -> Result<TableSnapshot, MountError> {
-        let source = self.resolve_source(entity).await?;
+        let source = resolve_source_from(catalog, entity)?;
         let store = self.data_plane.store(&source.spec)?.with_meter(meter);
         self.observe(entity, &source, store)
             .await
             .map_err(MountError::from)
-    }
-
-    /// The Source record a mount names, or `SourceMissing` when it was
-    /// deleted out from under the mount.
-    async fn resolve_source(&self, entity: &MountEntity) -> Result<SourceEntity, ResolveFault> {
-        self.catalog
-            .sources()
-            .get(&entity.spec.source)
-            .await
-            .map_err(|err| match err {
-                RepoError::NotFound => ResolveFault::SourceMissing(entity.spec.source.clone()),
-                other => ResolveFault::Repo(other),
-            })
     }
 
     /// Observe the mount's table: read the current snapshot through `store`
@@ -281,15 +271,8 @@ impl MountService {
         query: &SearchQuery,
         meter: Arc<ReadMeter>,
     ) -> Result<ResolvedMount, MountError> {
-        let entity = self
-            .catalog
-            .mounts()
-            .get(path)
-            .await
-            .map_err(|err| match err {
-                RepoError::NotFound => MountError::NotFound,
-                other => MountError::Repo(other),
-            })?;
+        let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
+        let entity = catalog_mount(&catalog, path).ok_or(MountError::NotFound)?;
         let declared = entity.spec.vector_schema.dimension;
         if declared as usize != query.vector.len() {
             return Err(MountError::DimensionMismatch {
@@ -308,7 +291,7 @@ impl MountService {
                 entity.spec.format
             )));
         }
-        let source = self.resolve_source(&entity).await?;
+        let source = resolve_source_from(&catalog, &entity)?;
         let store = self.data_plane.store(&source.spec)?.with_meter(meter);
         // `auto` mounts whose subpath holds no Iceberg metadata surface the
         // reader's `TableNotFound` here like plain `iceberg` ones: there is
@@ -351,15 +334,13 @@ impl MountService {
         &self,
         path: &MountPath,
     ) -> Result<ResolvedBuild, tarn_index_build::BuildResolveError> {
-        let entity = self
+        let catalog = self
             .catalog
-            .mounts()
-            .get(path)
+            .snapshot()
             .await
-            .map_err(|err| match err {
-                RepoError::NotFound => tarn_index_build::BuildResolveError::MountMissing,
-                other => tarn_index_build::BuildResolveError::Repo(other),
-            })?;
+            .map_err(tarn_index_build::BuildResolveError::Repo)?;
+        let entity = catalog_mount(&catalog, path)
+            .ok_or(tarn_index_build::BuildResolveError::MountMissing)?;
         if matches!(
             entity.spec.format,
             TableFormat::Parquet | TableFormat::MilvusBackup
@@ -369,7 +350,7 @@ impl MountService {
                 entity.spec.format
             )));
         }
-        let source = self.resolve_source(&entity).await?;
+        let source = resolve_source_from(&catalog, &entity)?;
         let store = self.data_plane.store(&source.spec)?;
         let snapshot = self.observe(&entity, &source, store).await?;
         Ok(ResolvedBuild {
@@ -390,6 +371,30 @@ fn map_reader_error(err: ReaderError) -> ResolveFault {
         ReaderError::Unsupported(detail) => ResolveFault::Unsupported(detail),
         ReaderError::Store(store_err) => ResolveFault::Store(store_err),
     }
+}
+
+/// The Mount entity a resolved snapshot carries under `path`. The snapshot's
+/// keys are validated at decode, so the entry is rebuilt against the stored
+/// canonical key, not the request's spelling.
+fn catalog_mount(snapshot: &CatalogSnapshot, path: &MountPath) -> Option<MountEntity> {
+    let (_, entry) = snapshot.mounts.get_key_value(path.as_str())?;
+    Some(tarn_catalog::repository::mount_from_snapshot(path, entry))
+}
+
+/// The Source record a mount names, read from the request's resolved
+/// snapshot — or `SourceMissing` when the snapshot does not carry it,
+/// i.e. it was deleted in a version this request did not resolve.
+fn resolve_source_from(
+    catalog: &CatalogSnapshot,
+    entity: &MountEntity,
+) -> Result<SourceEntity, ResolveFault> {
+    let Some((_, entry)) = catalog.sources.get_key_value(entity.spec.source.as_str()) else {
+        return Err(ResolveFault::SourceMissing(entity.spec.source.clone()));
+    };
+    Ok(tarn_catalog::repository::source_from_snapshot(
+        &entity.spec.source,
+        entry,
+    ))
 }
 
 /// The request-scoped view of a mounted table for search (search design
