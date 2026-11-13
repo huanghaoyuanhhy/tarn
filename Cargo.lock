@@ -3743,7 +3743,6 @@ name = "tarn-storage"
 version = "0.1.0"
 dependencies = [
  "opendal",
- "sha2 0.10.9",
  "tarn-core",
  "thiserror",
  "tokio",

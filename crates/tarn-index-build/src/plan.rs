@@ -50,9 +50,7 @@ pub const PLAN_SCHEMA_VERSION: u32 = 2;
 /// catalog's `_tarn/v1/catalog/` subtree, and the published-meta key the
 /// plan's CAS condition targets (TIDX design §9.4). Both live in
 /// `tarn-index::meta` so the query side derives the same key.
-pub use tarn_index::meta::{
-    INDEXES_PREFIX, index_meta_head_from_keys, index_meta_versions_prefix,
-};
+pub use tarn_index::meta::{INDEXES_PREFIX, index_meta_head_from_keys, index_meta_versions_prefix};
 
 /// Object key of one build's immutable plan.
 #[must_use]

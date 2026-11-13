@@ -104,46 +104,6 @@ async fn create_new_is_mutually_exclusive_over_s3() {
 
 #[tokio::test]
 #[ignore = "requires a live S3-compatible endpoint"]
-async fn compare_and_swap_has_one_winner_over_s3() {
-    let Some(spec) = spec_or_skip() else {
-        return;
-    };
-    let store = Arc::new(ObjectStore::from_source_spec(&spec).unwrap());
-    let key = format!("_tarn/v1/live/cas-{}.json", uuid::Uuid::new_v4().simple());
-    store.create_new(&key, b"version-0").await.unwrap();
-    let token = store.read(&key).await.unwrap().unwrap().token;
-
-    let mut tasks = tokio::task::JoinSet::new();
-    for payload in ["writer-a", "writer-b"] {
-        let store = Arc::clone(&store);
-        let token = token.clone();
-        let key = key.clone();
-        tasks.spawn(async move {
-            store
-                .compare_and_swap(&key, &token, payload.as_bytes())
-                .await
-        });
-    }
-    let mut wins = 0;
-    while let Some(joined) = tasks.join_next().await {
-        match joined.unwrap() {
-            Ok(()) => wins += 1,
-            Err(StoreError::ConditionNotMatch) => {}
-            Err(err) => panic!("unexpected store error: {err}"),
-        }
-    }
-    assert_eq!(wins, 1, "If-Match must admit exactly one writer");
-
-    assert!(matches!(
-        store.compare_and_swap(&key, &token, b"stale").await,
-        Err(StoreError::ConditionNotMatch)
-    ));
-    let current = store.read(&key).await.unwrap().unwrap();
-    assert!(current.bytes == b"writer-a" || current.bytes == b"writer-b");
-}
-
-#[tokio::test]
-#[ignore = "requires a live S3-compatible endpoint"]
 async fn repository_lifecycle_over_s3() {
     let Some(spec) = spec_or_skip() else {
         return;

@@ -84,8 +84,12 @@ mod tests {
         // one is visible to the other. `ram` operators are per-instance, so
         // visibility proves reuse rather than two empty stores.
         first.create_new("probe", b"1").await.unwrap();
-        let read = second.read("probe").await.unwrap().expect("same store");
-        assert_eq!(read.bytes, b"1");
+        let read = second
+            .read_plain("probe")
+            .await
+            .unwrap()
+            .expect("same store");
+        assert_eq!(read, b"1");
     }
 
     #[tokio::test]
@@ -103,11 +107,15 @@ mod tests {
             }))
             .unwrap();
         assert!(
-            fs.read("probe").await.unwrap().is_none(),
+            fs.read_plain("probe").await.unwrap().is_none(),
             "a different spec must not see the ram store's objects"
         );
         // The old handle stays valid; the cache keeps both configurations.
-        let read = ram.read("probe").await.unwrap().expect("ram handle intact");
-        assert_eq!(read.bytes, b"1");
+        let read = ram
+            .read_plain("probe")
+            .await
+            .unwrap()
+            .expect("ram handle intact");
+        assert_eq!(read, b"1");
     }
 }

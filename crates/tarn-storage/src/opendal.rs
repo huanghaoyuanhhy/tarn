@@ -1,18 +1,24 @@
-//! `OpenDAL` adapter carrying the conditional-write semantics the catalog
-//! record protocol requires ([Catalog design](../../design/catalog.md)).
+//! `OpenDAL` adapter carrying the write semantics the version-chain
+//! protocol requires ([Catalog design](../../design/catalog.md)).
+//!
+//! Every catalog and index-plane commit is an atomic create
+//! ([`ObjectStore::create_new`]); the seam is deliberately narrow: reads
+//! ([`Self::read_plain`], ranged, suffix), `create_new`, an unconditional
+//! `put` for advisory bookkeeping, `delete` for compaction, and `list`.
+//! There is no overwrite CAS anywhere.
 //!
 //! Two kinds of backends exist:
 //!
-//! - `Native` (S3 and compatible stores): create and replace objects with
-//!   server-side conditions (`if_not_exists` / `if_match` on the `ETag`).
-//!   Whether a concrete S3-compatible vendor honors these conditions must be
-//!   verified per backend; see design/catalog.md §8.
-//! - `Guarded` (`ram`, `fs`): `OpenDAL` offers atomic create but no `ETag` CAS,
-//!   so conditional writes are serialized by one in-process [`Mutex`] and the
-//!   token is a content hash. The contract is one writer process per store:
-//!   two tarn processes against one `fs` root silently lose commits, which is
-//!   why `fs` is a local testing and experience backend — production requires
-//!   an S3-compatible store with atomic and conditional writes.
+//! - `Native` (S3 and compatible stores): the create condition runs
+//!   server-side (`If-None-Match: *`). Whether a concrete S3-compatible
+//!   vendor honors it must be verified per backend; see design/catalog.md
+//!   §7.
+//! - `Guarded` (`ram`, `fs`): the create condition is honored natively on
+//!   `ram` and in-process on `fs` under one in-process [`Mutex`]. The
+//!   contract is one writer process per store: two tarn processes against
+//!   one `fs` root silently lose commits, which is why `fs` is a local
+//!   testing and experience backend — production requires an
+//!   S3-compatible store with atomic and conditional writes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -21,56 +27,9 @@ use opendal::BytesRange;
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
 use opendal::{Error, ErrorKind, Operator, Writer};
-use sha2::{Digest, Sha256};
 use tarn_core::io::ObjectReads;
 use tarn_core::source::{Credentials, SourceSpec};
 use tokio::sync::Mutex;
-
-const READ_RACE_ATTEMPTS: usize = 4;
-
-/// Opaque commit token captured when an object is read and replayed when the
-/// object is conditionally replaced. Either a real `ETag` (native backends) or a
-/// content hash (guarded backends).
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct StoreToken(String);
-
-impl StoreToken {
-    fn from_content(bytes: &[u8]) -> Self {
-        let digest = Sha256::digest(bytes);
-        let hex = digest
-            .iter()
-            .fold(String::with_capacity(64), |mut hex, byte| {
-                use std::fmt::Write as _;
-                let _ = write!(hex, "{byte:02x}");
-                hex
-            });
-        Self(hex)
-    }
-
-    fn from_etag(etag: String) -> Self {
-        Self(etag)
-    }
-
-    /// Rebuild a token that was captured earlier as an opaque string — the
-    /// plan's publication precondition (TIDX design §9.4): the CAS replay
-    /// of a condition taken before any build work started.
-    #[must_use]
-    pub fn from_captured(token: String) -> Self {
-        Self(token)
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// An object read from the store together with the token needed to replace it.
-#[derive(Clone, Debug)]
-pub struct StoredObject {
-    pub bytes: Vec<u8>,
-    pub token: StoreToken,
-}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -261,83 +220,6 @@ impl ObjectStore {
         self.meter.as_deref()
     }
 
-    /// Read an object with a token that is guaranteed to match `bytes` — the
-    /// read-modify-write primitive, whose token replays in
-    /// [`Self::compare_and_swap`]. Pure-read paths use [`Self::read_plain`]
-    /// instead: nothing follows them with a conditional write, so pinning an
-    /// `ETag` would only add a round trip.
-    ///
-    /// # Errors
-    /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
-    pub async fn read(&self, key: &str) -> Result<Option<StoredObject>, StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) => {
-                // The token must belong to the exact bytes we return, or a
-                // later `If-Match` could publish a version built from stale
-                // state. Pin the read to the stat'ed ETag and retry when a
-                // concurrent commit slips in between the two calls.
-                for _ in 0..READ_RACE_ATTEMPTS {
-                    let metadata = match operator.stat(key).await {
-                        Ok(metadata) => metadata,
-                        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                        Err(err) => return Err(err.into()),
-                    };
-                    let Some(etag) = metadata.etag().map(str::to_owned) else {
-                        return Err(StoreError::Backend(Error::new(
-                            ErrorKind::Unexpected,
-                            "backend returned no ETag; conditional writes are unsafe",
-                        )));
-                    };
-                    let options = ReadOptions {
-                        if_match: Some(etag.clone()),
-                        ..ReadOptions::default()
-                    };
-                    if let Some(meter) = self.meter() {
-                        meter.bump_get();
-                    }
-                    match operator.read_options(key, options).await {
-                        Ok(buffer) => {
-                            if let Some(meter) = self.meter() {
-                                meter.add_bytes(buffer.len());
-                            }
-                            return Ok(Some(StoredObject {
-                                bytes: buffer.to_vec(),
-                                token: StoreToken::from_etag(etag),
-                            }));
-                        }
-                        Err(err) if err.kind() == ErrorKind::ConditionNotMatch => {}
-                        // The object was deleted between `stat` and `read`.
-                        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                        Err(err) => return Err(err.into()),
-                    }
-                }
-                Err(StoreError::Backend(Error::new(
-                    ErrorKind::Unexpected,
-                    "object kept changing while reading; giving up after retries",
-                )))
-            }
-            StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                if let Some(meter) = self.meter() {
-                    meter.bump_get();
-                }
-                let bytes = match operator.read(key).await {
-                    Ok(buffer) => {
-                        if let Some(meter) = self.meter() {
-                            meter.add_bytes(buffer.len());
-                        }
-                        buffer.to_vec()
-                    }
-                    Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
-                    Err(err) => return Err(err.into()),
-                };
-                Ok(Some(StoredObject {
-                    token: StoreToken::from_content(&bytes),
-                    bytes,
-                }))
-            }
-        }
-    }
-
     /// Read an object's bytes when nothing follows with a conditional write:
     /// entity GETs, listings and table-format metadata chains. A plain GET is
     /// atomic — the backend serves exactly one committed version — so the
@@ -471,6 +353,23 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Overwrite `key` unconditionally (last writer wins). The advisory
+    /// bookkeeping primitive — a status document whose lost race only means
+    /// a newer status arrived first. Anything that needs a condition must
+    /// use [`Self::create_new`] instead: there is deliberately no
+    /// conditional overwrite on this seam.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures.
+    pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        match &*self.inner {
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator.write(key, bytes.to_vec()).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Create `key` atomically only if it does not exist yet
     /// (`If-None-Match: *`).
     ///
@@ -483,10 +382,7 @@ impl ObjectStore {
                     if_not_exists: true,
                     ..WriteOptions::default()
                 };
-                map_write_result(
-                    operator.write_options(key, bytes.to_vec(), options).await,
-                    false,
-                )?;
+                map_write_result(operator.write_options(key, bytes.to_vec(), options).await)?;
             }
             StoreInner::Guarded(GuardedStore { operator, lock }) => {
                 // The in-process lock serializes the condition with every
@@ -498,53 +394,7 @@ impl ObjectStore {
                     if_not_exists: true,
                     ..WriteOptions::default()
                 };
-                map_write_result(
-                    operator.write_options(key, bytes.to_vec(), options).await,
-                    false,
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Replace `key` atomically only if its current token still equals
-    /// `token` (`If-Match`).
-    ///
-    /// # Errors
-    /// Returns `StoreError::ConditionNotMatch` when another writer won the
-    /// race; the caller must re-read and revalidate.
-    pub async fn compare_and_swap(
-        &self,
-        key: &str,
-        token: &StoreToken,
-        bytes: &[u8],
-    ) -> Result<(), StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) => {
-                let options = WriteOptions {
-                    if_match: Some(token.as_str().to_owned()),
-                    ..WriteOptions::default()
-                };
-                map_write_result(
-                    operator.write_options(key, bytes.to_vec(), options).await,
-                    true,
-                )?;
-            }
-            StoreInner::Guarded(GuardedStore { operator, lock }) => {
-                let _guard = lock.lock().await;
-                let current = match operator.read(key).await {
-                    Ok(buffer) => buffer.to_vec(),
-                    // Concurrent delete removes the object we based our write
-                    // on; that is exactly a lost condition race.
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        return Err(StoreError::ConditionNotMatch);
-                    }
-                    Err(err) => return Err(err.into()),
-                };
-                if StoreToken::from_content(&current) != *token {
-                    return Err(StoreError::ConditionNotMatch);
-                }
-                operator.write(key, bytes.to_vec()).await?;
+                map_write_result(operator.write_options(key, bytes.to_vec(), options).await)?;
             }
         }
         Ok(())
@@ -618,15 +468,10 @@ impl ObjectStore {
 
 /// Map an `OpenDAL` write failure onto the catalog's conflict category.
 ///
-/// S3 reports a failed `If-Match` / `If-None-Match` as 412 (`ConditionNotMatch`
-/// in `OpenDAL`), a conflicting concurrent operation as 409 (`Conflict`), and a
-/// conditional overwrite whose object was deleted as 404. All three mean the
-/// read-modify-write lost its race. `missing_is_conflict` controls whether 404
-/// is a lost race (conditional replace) or a real error (create).
-fn map_write_result<T>(
-    result: Result<T, Error>,
-    missing_is_conflict: bool,
-) -> Result<(), StoreError> {
+/// S3 reports a failed `If-None-Match: *` as 412 (`ConditionNotMatch` in
+/// `OpenDAL`) or a conflicting concurrent operation as 409 (`Conflict`).
+/// Both mean the create lost its race.
+fn map_write_result<T>(result: Result<T, Error>) -> Result<(), StoreError> {
     match result {
         Ok(_) => Ok(()),
         Err(err)
@@ -635,9 +480,6 @@ fn map_write_result<T>(
                 ErrorKind::ConditionNotMatch | ErrorKind::Conflict
             ) =>
         {
-            Err(StoreError::ConditionNotMatch)
-        }
-        Err(err) if missing_is_conflict && err.kind() == ErrorKind::NotFound => {
             Err(StoreError::ConditionNotMatch)
         }
         Err(err) => Err(err.into()),
@@ -683,7 +525,7 @@ impl ObjectStreamWriter<'_> {
     /// non-multipart native puts. After a failed write the stream is
     /// unusable; call [`abort`](Self::abort) to discard it.
     pub async fn write(&mut self, chunk: Vec<u8>) -> Result<(), StoreError> {
-        map_write_result(self.writer.write(chunk).await, false)
+        map_write_result(self.writer.write(chunk).await)
     }
 
     /// Finish and commit: the object becomes visible atomically.
@@ -693,7 +535,7 @@ impl ObjectStreamWriter<'_> {
     /// condition lost its race (the object already existed).
     pub async fn close(mut self) -> Result<(), StoreError> {
         self.finished = true;
-        map_write_result(self.writer.close().await.map(|_| ()), false)
+        map_write_result(self.writer.close().await.map(|_| ()))
     }
 
     /// Discard the upload: no object becomes visible.
@@ -702,7 +544,7 @@ impl ObjectStreamWriter<'_> {
     /// Backend failures; the object stays invisible either way.
     pub async fn abort(mut self) -> Result<(), StoreError> {
         self.finished = true;
-        map_write_result(self.writer.abort().await, false)
+        map_write_result(self.writer.abort().await)
     }
 }
 
@@ -732,10 +574,10 @@ mod tests {
     use tarn_core::source::FsProviderConfig;
 
     #[test]
-    fn conditional_write_failures_map_to_the_retryable_conflict_category() {
+    fn create_condition_failures_map_to_the_retryable_conflict_category() {
         let precondition = Error::new(ErrorKind::ConditionNotMatch, "412");
         assert!(matches!(
-            map_write_result::<()>(Err(precondition), false),
+            map_write_result::<()>(Err(precondition)),
             Err(StoreError::ConditionNotMatch)
         ));
 
@@ -743,14 +585,7 @@ mod tests {
         // conditional write; OpenDAL reports it as ErrorKind::Conflict.
         let conflicting = Error::new(ErrorKind::Conflict, "409");
         assert!(matches!(
-            map_write_result::<()>(Err(conflicting), false),
-            Err(StoreError::ConditionNotMatch)
-        ));
-
-        // A conditional replace loses its race if the object was deleted.
-        let deleted = Error::new(ErrorKind::NotFound, "404");
-        assert!(matches!(
-            map_write_result::<()>(Err(deleted), true),
+            map_write_result::<()>(Err(conflicting)),
             Err(StoreError::ConditionNotMatch)
         ));
     }
@@ -759,13 +594,13 @@ mod tests {
     fn unrelated_write_failures_remain_backend_errors() {
         let missing = Error::new(ErrorKind::NotFound, "404");
         assert!(matches!(
-            map_write_result::<()>(Err(missing), false),
+            map_write_result::<()>(Err(missing)),
             Err(StoreError::Backend(_))
         ));
 
         let denied = Error::new(ErrorKind::PermissionDenied, "403");
         assert!(matches!(
-            map_write_result::<()>(Err(denied), false),
+            map_write_result::<()>(Err(denied)),
             Err(StoreError::Backend(_))
         ));
     }
@@ -952,12 +787,12 @@ mod tests {
         let metered = store.with_meter(Arc::clone(&meter));
         metered.create_new("data/blob", &[0u8; 128]).await.unwrap();
 
-        metered.read("data/blob").await.unwrap().unwrap();
+        metered.read_plain("data/blob").await.unwrap().unwrap();
         metered.read_plain("data/blob").await.unwrap().unwrap();
         metered.read_range("data/blob", 0, 16).await.unwrap();
         metered.read_suffix("data/blob", 16).await.unwrap();
         // A read of a missing object still issues its request.
-        metered.read("nope").await.unwrap();
+        metered.read_plain("nope").await.unwrap();
         assert!(metered.read_plain("nope").await.unwrap().is_none());
 
         let reads = meter.snapshot();
@@ -974,13 +809,13 @@ mod tests {
         let metered = store.with_meter(Arc::clone(&first));
         let other = store.with_meter(Arc::clone(&second));
 
-        metered.read("nothing").await.unwrap();
-        other.read("nothing").await.unwrap();
+        metered.read_plain("nothing").await.unwrap();
+        other.read_plain("nothing").await.unwrap();
 
         assert_eq!(first.snapshot().object_gets, 1);
         assert_eq!(second.snapshot().object_gets, 1);
         // The plain handle shares the backend but counts nowhere.
-        store.read("nothing").await.unwrap();
+        store.read_plain("nothing").await.unwrap();
         assert_eq!(first.snapshot().object_gets, 1);
         assert_eq!(second.snapshot().object_gets, 1);
     }

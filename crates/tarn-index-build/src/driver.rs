@@ -2941,30 +2941,13 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             return;
         };
         let key = status_key(&plan.index_id, &plan.plan_id);
-        // Overwrite through the store's conditional vocabulary: read the
-        // current token, replace through it; create when absent. A lost
-        // race only means a newer status arrived first.
-        let existing = match self.catalog.store().read(&key).await {
-            Ok(stored) => stored,
-            Err(err) => {
-                tracing::warn!(key = %key, error = %err, "status read failed; status not refreshed");
-                return;
-            }
-        };
-        let result = match existing {
-            Some(stored) => {
-                self.catalog
-                    .store()
-                    .compare_and_swap(&key, &stored.token, &bytes)
-                    .await
-            }
-            None => self.catalog.store().create_new(&key, &bytes).await,
-        };
-        if let Err(err) = result {
+        // Unconditional last-writer-wins put: status is advisory, and a
+        // lost race only means a newer status arrived first.
+        if let Err(err) = self.catalog.store().put(&key, &bytes).await {
             tracing::warn!(
                 key = %key,
                 error = %err,
-                "status write lost its race or failed; status not refreshed"
+                "status write failed; status not refreshed"
             );
         }
     }
@@ -3118,9 +3101,6 @@ mod tests {
     use crate::meta::{
         IndexMeta, PublishIntent, PublishResult, publish_intent_key, publish_result_key,
     };
-    use tarn_index::meta::{
-        index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
-    };
     use crate::plan::{
         INDEXES_PREFIX, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanInputFile,
         PlanRouting, PublishCondition, plan_key,
@@ -3143,6 +3123,9 @@ mod tests {
     use tarn_index::identity::{
         ChunkId, GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId,
         SegmentId, SegmentOrdinal, TrainingId,
+    };
+    use tarn_index::meta::{
+        index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
     };
     use tarn_index::plan::BITS_PER_DIM;
     use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};
@@ -3597,13 +3580,7 @@ mod tests {
     }
 
     async fn overwrite(store: &ObjectStore, key: &str, bytes: &[u8]) {
-        match store.read(key).await.unwrap() {
-            Some(stored) => store
-                .compare_and_swap(key, &stored.token, bytes)
-                .await
-                .unwrap(),
-            None => store.create_new(key, bytes).await.unwrap(),
-        }
+        store.put(key, bytes).await.unwrap();
     }
 
     /// The head of an index's meta chain, if anything was published. The
@@ -4376,15 +4353,9 @@ mod tests {
         // Destroy every source data file. Training and Map recover from
         // their durable records; Reduce reads only accepted spills.
         for file in &plan.input_files {
-            let stored = fixture
-                .source_store()
-                .read(&file.path)
-                .await
-                .unwrap()
-                .expect("source file exists");
             fixture
                 .source_store()
-                .compare_and_swap(&file.path, &stored.token, b"garbage")
+                .put(&file.path, b"garbage")
                 .await
                 .unwrap();
         }
@@ -6003,16 +5974,10 @@ mod tests {
             .unwrap()
             .expect("published meta");
         let victim = segments.first().expect("at least one segment");
-        let stored = fixture
-            .state_store()
-            .read(&victim.key)
-            .await
-            .unwrap()
-            .expect("segment object");
         let garbage = vec![0u8; usize::try_from(victim.length).expect("length fits usize")];
         fixture
             .state_store()
-            .compare_and_swap(&victim.key, &stored.token, &garbage)
+            .put(&victim.key, &garbage)
             .await
             .unwrap();
 
@@ -6052,24 +6017,24 @@ mod tests {
         assert!(segments.len() >= 2, "the fixture produces two segments");
         let first = fixture
             .state_store()
-            .read(&segments[0].key)
+            .read_plain(&segments[0].key)
             .await
             .unwrap()
             .expect("segment 0");
         let second = fixture
             .state_store()
-            .read(&segments[1].key)
+            .read_plain(&segments[1].key)
             .await
             .unwrap()
             .expect("segment 1");
         fixture
             .state_store()
-            .compare_and_swap(&segments[0].key, &first.token, &second.bytes)
+            .put(&segments[0].key, &second)
             .await
             .unwrap();
         fixture
             .state_store()
-            .compare_and_swap(&segments[1].key, &second.token, &first.bytes)
+            .put(&segments[1].key, &first)
             .await
             .unwrap();
 

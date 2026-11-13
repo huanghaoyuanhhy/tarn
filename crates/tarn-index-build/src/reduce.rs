@@ -2620,11 +2620,7 @@ mod tests {
         // behind the records and would only report a reserved-field error.
         let record_area = bytes.len() - tarn_index::spill::TRAILER_LEN - 1;
         bytes[record_area] ^= 0x01;
-        let token = store.read(&spill.key).await.unwrap().unwrap().token;
-        store
-            .compare_and_swap(&spill.key, &token, &bytes)
-            .await
-            .unwrap();
+        store.put(&spill.key, &bytes).await.unwrap();
         let manifest = freeze_manifest(&plan, &training_id, routing, &record(vec![spill], 1));
         let err = run_worker(
             &plan,
