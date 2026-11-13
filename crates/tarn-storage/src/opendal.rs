@@ -3,17 +3,17 @@
 //!
 //! Two kinds of backends exist:
 //!
-//! - `Native` (S3 and compatible stores): create and replace entity records
-//!   with server-side conditions (`if_not_exists` / `if_match` on the `ETag`).
+//! - `Native` (S3 and compatible stores): create and replace objects with
+//!   server-side conditions (`if_not_exists` / `if_match` on the `ETag`).
 //!   Whether a concrete S3-compatible vendor honors these conditions must be
 //!   verified per backend; see design/catalog.md §8.
-//! - `Guarded` (`ram`, `fs`): `OpenDAL` offers atomic create but no `ETag` CAS, so
-//!   conditional writes are serialized by a lock and the token is a content
-//!   hash. For `ram` the lock is process-wide (a memory store is inherently
-//!   single-process); for `fs` it is a `flock` on a lock file, valid for all
-//!   cooperating processes on one host but not across hosts or NFS.
+//! - `Guarded` (`ram`, `fs`): `OpenDAL` offers atomic create but no `ETag` CAS,
+//!   so conditional writes are serialized by one in-process [`Mutex`] and the
+//!   token is a content hash. The contract is one writer process per store:
+//!   two tarn processes against one `fs` root silently lose commits, which is
+//!   why `fs` is a local testing and experience backend — production requires
+//!   an S3-compatible store with atomic and conditional writes.
 
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -25,11 +25,6 @@ use sha2::{Digest, Sha256};
 use tarn_core::io::ObjectReads;
 use tarn_core::source::{Credentials, SourceSpec};
 use tokio::sync::Mutex;
-
-/// Lock file guarding conditional writes on `fs` backends. It lives inside the
-/// catalog namespace and must never be treated as data: it is not a `.json`
-/// version key, and cleanup must not delete it while writers are running.
-pub const WRITER_LOCK_KEY: &str = "_tarn/v1/catalog/.writer.lock";
 
 const READ_RACE_ATTEMPTS: usize = 4;
 
@@ -225,45 +220,11 @@ enum StoreInner {
     Guarded(GuardedStore),
 }
 
-/// A backend whose conditional writes are serialized by a lock instead of
-/// server-side conditions.
+/// A backend whose conditional writes are serialized by one in-process lock
+/// instead of server-side conditions.
 pub struct GuardedStore {
     operator: Operator,
-    guard: WriteGuard,
-}
-
-/// The lock serializing conditional writes on guarded backends.
-enum WriteGuard {
-    Ram(Mutex<()>),
-    Fs(PathBuf),
-}
-
-/// A held lock for one guarded operation. Nesting guarded operations would
-/// deadlock; the repository must keep them sequential. The payloads carry no
-/// data — they exist for their `Drop` side effects (unlock, close descriptor).
-#[allow(dead_code)]
-enum GuardLease<'a> {
-    Ram(tokio::sync::MutexGuard<'a, ()>),
-    /// A locked file; the `flock` is released when the descriptor is dropped.
-    Fs(std::fs::File),
-}
-
-impl WriteGuard {
-    async fn exclusive(&self) -> Result<GuardLease<'_>, StoreError> {
-        match self {
-            Self::Ram(mutex) => Ok(GuardLease::Ram(mutex.lock().await)),
-            Self::Fs(lock_path) => Ok(GuardLease::Fs(lock_file(lock_path, false).await?)),
-        }
-    }
-
-    /// Readers only need the shared lock on `fs` (to never see torn writes);
-    /// the memory backend is internally consistent, so no lock is required.
-    async fn shared(&self) -> Result<Option<GuardLease<'_>>, StoreError> {
-        match self {
-            Self::Ram(_) => Ok(None),
-            Self::Fs(lock_path) => Ok(Some(GuardLease::Fs(lock_file(lock_path, true).await?))),
-        }
-    }
+    lock: Mutex<()>,
 }
 
 impl ObjectStore {
@@ -274,21 +235,10 @@ impl ObjectStore {
     pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, Error> {
         let inner = match spec {
             SourceSpec::S3(_) => StoreInner::Native(build_operator(spec)?),
-            SourceSpec::Fs(config) => {
-                let operator = build_operator(spec)?;
-                let lock_path = PathBuf::from(&config.root).join(WRITER_LOCK_KEY);
-                StoreInner::Guarded(GuardedStore {
-                    operator,
-                    guard: WriteGuard::Fs(lock_path),
-                })
-            }
-            SourceSpec::Ram => {
-                let operator = build_operator(spec)?;
-                StoreInner::Guarded(GuardedStore {
-                    operator,
-                    guard: WriteGuard::Ram(Mutex::new(())),
-                })
-            }
+            SourceSpec::Fs(_) | SourceSpec::Ram => StoreInner::Guarded(GuardedStore {
+                operator: build_operator(spec)?,
+                lock: Mutex::new(()),
+            }),
         };
         Ok(Self {
             inner: Arc::new(inner),
@@ -366,8 +316,7 @@ impl ObjectStore {
                     "object kept changing while reading; giving up after retries",
                 )))
             }
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.shared().await?;
+            StoreInner::Guarded(GuardedStore { operator, .. }) => {
                 if let Some(meter) = self.meter() {
                     meter.bump_get();
                 }
@@ -401,10 +350,6 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
     pub async fn read_plain(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
-        let _lease = match &*self.inner {
-            StoreInner::Guarded(GuardedStore { guard, .. }) => Some(guard.shared().await?),
-            StoreInner::Native(_) => None,
-        };
         if let Some(meter) = self.meter() {
             meter.bump_get();
         }
@@ -446,8 +391,7 @@ impl ObjectStore {
         }
         let bytes = match &*self.inner {
             StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.shared().await?;
+            StoreInner::Guarded(GuardedStore { operator, .. }) => {
                 operator.read_options(key, options).await?.to_vec()
             }
         };
@@ -477,8 +421,7 @@ impl ObjectStore {
         }
         let bytes = match &*self.inner {
             StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.shared().await?;
+            StoreInner::Guarded(GuardedStore { operator, .. }) => {
                 operator.read_options(key, options).await?.to_vec()
             }
         };
@@ -500,8 +443,7 @@ impl ObjectStore {
         };
         let entries = match &*self.inner {
             StoreInner::Native(operator) => operator.list_options(prefix, options).await?,
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.shared().await?;
+            StoreInner::Guarded(GuardedStore { operator, .. }) => {
                 operator.list_options(prefix, options).await?
             }
         };
@@ -528,12 +470,20 @@ impl ObjectStore {
                     false,
                 )?;
             }
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.exclusive().await?;
-                if operator.stat(key).await.is_ok() {
-                    return Err(StoreError::ConditionNotMatch);
-                }
-                operator.write(key, bytes.to_vec()).await?;
+            StoreInner::Guarded(GuardedStore { operator, lock }) => {
+                // The in-process lock serializes the condition with every
+                // other guarded write; the condition itself stays with the
+                // backend, which honors it atomically on `ram` and on `fs`
+                // within the one-writer-process contract (module docs).
+                let _guard = lock.lock().await;
+                let options = WriteOptions {
+                    if_not_exists: true,
+                    ..WriteOptions::default()
+                };
+                map_write_result(
+                    operator.write_options(key, bytes.to_vec(), options).await,
+                    false,
+                )?;
             }
         }
         Ok(())
@@ -562,8 +512,8 @@ impl ObjectStore {
                     true,
                 )?;
             }
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let _lease = guard.exclusive().await?;
+            StoreInner::Guarded(GuardedStore { operator, lock }) => {
+                let _guard = lock.lock().await;
                 let current = match operator.read(key).await {
                     Ok(buffer) => buffer.to_vec(),
                     // Concurrent delete removes the object we based our write
@@ -591,11 +541,12 @@ impl ObjectStore {
     /// incrementally. On native backends `OpenDAL` buffers `chunk_bytes`
     /// per part and uploads up to `concurrent` parts in parallel, with the
     /// `if_not_exists` condition applying to the final put or multipart
-    /// complete. On guarded backends the exclusive write lock is held for
-    /// the upload's duration and existence is pre-checked, since their
-    /// conditional semantics are lock-serialized; the memory backend never
-    /// exposes partial bytes and the `fs` backend is shielded from every
-    /// cooperating process by the same lock.
+    /// complete. On guarded backends the in-process lock is held for the
+    /// upload's duration so the create condition cannot interleave with
+    /// another guarded write; the memory backend never exposes partial
+    /// bytes and the `fs` backend never shows a torn object (staged writes
+    /// rename into place), with the one-writer-process contract from the
+    /// module docs.
     ///
     /// # Errors
     /// Backend failures; [`StoreError::ConditionNotMatch`] when the object
@@ -618,19 +569,29 @@ impl ObjectStore {
                 Ok(ObjectStreamWriter {
                     writer,
                     finished: false,
-                    _lease: None,
+                    _guard: None,
                 })
             }
-            StoreInner::Guarded(GuardedStore { operator, guard }) => {
-                let lease = guard.exclusive().await?;
-                if operator.stat(key).await.is_ok() {
-                    return Err(StoreError::ConditionNotMatch);
+            StoreInner::Guarded(GuardedStore { operator, lock }) => {
+                let guard = lock.lock().await;
+                // The memory backend defers the create condition to `close`,
+                // so pre-check existence to fail the call eagerly. Only an
+                // explicit NotFound authorizes the write; every other stat
+                // error is a backend failure, not a vacuous "absent".
+                match operator.stat(key).await {
+                    Err(err) if err.kind() == ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                    Ok(_) => return Err(StoreError::ConditionNotMatch),
                 }
-                let writer = operator.writer(key).await.map_err(map_write_error)?;
+                let writer = operator
+                    .writer_with(key)
+                    .if_not_exists(true)
+                    .await
+                    .map_err(map_write_error)?;
                 Ok(ObjectStreamWriter {
                     writer,
                     finished: false,
-                    _lease: Some(lease),
+                    _guard: Some(guard),
                 })
             }
         }
@@ -690,9 +651,9 @@ fn map_write_error(err: Error) -> StoreError {
 pub struct ObjectStreamWriter<'a> {
     writer: Writer,
     finished: bool,
-    /// The exclusive lease held for the upload's duration on guarded
+    /// The in-process lock held for the upload's duration on guarded
     /// backends.
-    _lease: Option<GuardLease<'a>>,
+    _guard: Option<tokio::sync::MutexGuard<'a, ()>>,
 }
 
 impl ObjectStreamWriter<'_> {
@@ -745,33 +706,6 @@ impl Drop for ObjectStreamWriter<'_> {
             );
         }
     }
-}
-
-async fn lock_file(lock_path: &Path, shared: bool) -> Result<std::fs::File, StoreError> {
-    let path = lock_path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                StoreError::Task(format!("create lock dir {}: {err}", parent.display()))
-            })?;
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .map_err(|err| StoreError::Task(format!("open lock file {}: {err}", path.display())))?;
-        let locked = if shared {
-            file.lock_shared()
-        } else {
-            file.lock()
-        };
-        locked.map_err(|err| StoreError::Task(format!("lock {}: {err}", path.display())))?;
-        Ok(file)
-    })
-    .await
-    .map_err(|err| StoreError::Task(err.to_string()))?
 }
 
 #[cfg(test)]
@@ -864,8 +798,8 @@ mod tests {
 
     #[tokio::test]
     async fn read_range_works_on_fs_backends() {
-        // A unique directory per run: the guarded writer's lock and objects
-        // must not collide with a previous run's leftovers.
+        // A unique directory per run: objects must not collide with a
+        // previous run's leftovers.
         let root = std::env::temp_dir().join(format!(
             "tarn-read-range-{}-{}",
             std::process::id(),
@@ -936,6 +870,8 @@ mod tests {
     }
 
     fn fs_spec(name: &str) -> SourceSpec {
+        // A unique directory per run so parallel test runs never share a
+        // store: guarded writes assume one writer per root.
         let root = std::env::temp_dir().join(format!(
             "{name}-{}-{}",
             std::process::id(),
@@ -947,6 +883,41 @@ mod tests {
         SourceSpec::Fs(FsProviderConfig {
             root: root.to_string_lossy().into_owned(),
         })
+    }
+
+    #[tokio::test]
+    async fn concurrent_guarded_writers_admit_exactly_one_winner() {
+        // The guarded conditional writes are serialized by one in-process
+        // lock, so of N racing creates exactly one commits and the rest
+        // lose with `ConditionNotMatch`. Cloned handles share the lock —
+        // two independently built stores would not (each `Operator` owns
+        // its own backend state).
+        for spec in [SourceSpec::Ram, fs_spec("tarn-guard-race")] {
+            let store = ObjectStore::from_source_spec(&spec).unwrap();
+            let mut tasks = tokio::task::JoinSet::new();
+            for writer in 0..8u8 {
+                let store = store.clone();
+                tasks.spawn(async move { store.create_new("data/contested", &[writer; 32]).await });
+            }
+            let mut winners = 0;
+            let mut conflicts = 0;
+            while let Some(joined) = tasks.join_next().await {
+                match joined.unwrap() {
+                    Ok(()) => winners += 1,
+                    Err(StoreError::ConditionNotMatch) => conflicts += 1,
+                    Err(err) => panic!("unexpected error: {err}"),
+                }
+            }
+            assert_eq!(winners, 1, "exactly one create_new may win");
+            assert_eq!(conflicts, 7);
+
+            let stored = store
+                .read_plain("data/contested")
+                .await
+                .unwrap()
+                .expect("the winner's object");
+            assert!(stored[0] < 8, "content comes from one of the writers");
+        }
     }
 
     #[tokio::test]
