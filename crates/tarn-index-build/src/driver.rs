@@ -3827,8 +3827,8 @@ mod tests {
     ) -> std::collections::BTreeSet<(u32, u32)> {
         let mut rows = std::collections::BTreeSet::new();
         for (file_id, file, deleted) in files {
-            for row in 0..file.rows.len() {
-                if deleted.contains(&row) || file.rows[row].is_none() {
+            for (row, value) in file.rows.iter().enumerate() {
+                if deleted.contains(&row) || value.is_none() {
                     continue;
                 }
                 rows.insert((*file_id, u32::try_from(row).expect("row ids fit u32")));

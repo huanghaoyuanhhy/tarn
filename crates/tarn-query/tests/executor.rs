@@ -289,8 +289,8 @@ fn vector_column(group: &FakeGroup, start: usize, len: usize) -> VectorColumn {
     let mut offsets = vec![0usize];
     let mut values = Vec::new();
     let mut flags = Vec::new();
-    for row in start..start + len {
-        match &group.vectors[row] {
+    for vector in group.vectors.iter().skip(start).take(len) {
+        match vector {
             Some(vector) => {
                 values.extend_from_slice(vector);
                 flags.push(true);
