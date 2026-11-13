@@ -59,6 +59,11 @@ impl From<RepoError> for ApiError {
     fn from(err: RepoError) -> Self {
         match err {
             RepoError::NotFound => Self::NotFound("source not found".into()),
+            // Startup initialization creates the genesis commit, so a
+            // request-time uninitialized catalog is a deployment bug.
+            RepoError::NotInitialized => Self::Internal(
+                "catalog has not been initialized; restart to run catalog init".into(),
+            ),
             RepoError::Conflict { attempts } => Self::Conflict(format!(
                 "catalog state kept changing; gave up after {attempts} attempts, retry with a new request"
             )),

@@ -453,6 +453,24 @@ impl ObjectStore {
             .collect())
     }
 
+    /// Delete an object. Unconditional — the caller owns the decision: chain
+    /// compaction removes immutable version objects that retention no longer
+    /// covers, and nothing else deletes.
+    ///
+    /// Deleting an absent object succeeds; backends treat delete as
+    /// idempotent.
+    ///
+    /// # Errors
+    /// Returns `StoreError` on backend failures.
+    pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        match &*self.inner {
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator.delete(key).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Create `key` atomically only if it does not exist yet
     /// (`If-None-Match: *`).
     ///
