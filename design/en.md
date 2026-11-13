@@ -37,11 +37,11 @@ All endpoints use prefix routing (`/v1/{action}/{*path}`) to eliminate path ambi
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source |
 | `GET` | `/v1/sources/{source_name}` | Inspect storage Source connectivity |
 | `GET` | `/v1/sources` | List registered Sources |
-| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (publish a tombstone; data is untouched) |
+| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (removes it from the catalog; data is untouched) |
 | `PUT` | `/v1/mounts/{*path}` | Mount a Source subpath to a logical namespace |
 | `GET` | `/v1/mounts/{*path}` | Get Mount metadata, snapshot, and schema |
 | `GET` | `/v1/mounts` | List all mounts |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (publish a tombstone) |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (removes it from the catalog) |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering |
 
 ## 3. Detailed API contracts
@@ -120,7 +120,7 @@ Returns `200 OK` with a JSON array of every registered Source, ordered by name:
 ]
 ```
 
-Listing is metadata-only: unlike the single-Source GET, it does not probe backends for connectivity, so `status` stays at `published`. Deleted (tombstoned) Sources do not appear.
+Listing is metadata-only: unlike the single-Source GET, it does not probe backends for connectivity, so `status` stays at `published`. Deleted Sources do not appear.
 
 #### Delete a Source
 
@@ -128,7 +128,7 @@ Listing is metadata-only: unlike the single-Source GET, it does not probe backen
 DELETE /v1/sources/{source_name}
 ```
 
-Delete the Source by replacing its record with a tombstone; the underlying data is untouched, and a Mount that still references the name fails when it is next resolved.
+Delete the Source by removing it from the catalog; the underlying data is untouched, and a Mount that still references the name fails when it is next resolved.
 
 ### 3.2 Logical mount management (Mount)
 
@@ -261,7 +261,7 @@ Returns `200 OK` with a JSON array of every active mount, ordered by logical pat
 ]
 ```
 
-Unmounted (tombstoned) paths do not appear.
+Unmounted paths do not appear.
 
 #### Delete a Mount
 
@@ -269,7 +269,7 @@ Unmounted (tombstoned) paths do not appear.
 DELETE /v1/mounts/{*path}
 ```
 
-Unmounts the path by publishing a tombstone. A query that already resolved the mount may finish with its in-memory mapping; a new resolution returns `404 Not Found`. Returns `204 No Content`.
+Unmounts the path by removing it from the catalog. A query that already resolved the mount may finish with its in-memory mapping; a new resolution returns `404 Not Found`. Returns `204 No Content`.
 
 ### 3.3 Vector and scalar search (Search)
 

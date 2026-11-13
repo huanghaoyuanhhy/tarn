@@ -119,7 +119,7 @@ provider = "ram"
 
 For `s3`, credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
 
-The catalog stores **one object per Source/Mount**. The object holds the complete current record plus a random `revision`; a delete replaces it with a tombstone whose spec is null. Every mutation is a single conditional PUT, so there is no pointer/record window. See the [Catalog design](design/catalog.md) for the record schema, tombstone lifecycle and backend behavior. On S3 the conditions run server-side (`If-None-Match: *` / `If-Match` on the ETag); `ram` and `fs` serialize writers with a lock, so they are scoped to a single process and a single host respectively. The S3 path is exercised against RustFS by `crates/tarn-catalog/tests/s3_live.rs` (ignored by default).
+The catalog is a **per-tenant version chain**: every commit is a complete JSON snapshot of the tenant's entities, published by atomically creating the next version object (`If-None-Match: *`). There are no tombstones — a delete is absence from the next snapshot — and no overwrite CAS anywhere in the write path. See the [Catalog design](design/catalog.md) for the snapshot schema, the freshness probe and the submit loop. `fs` and `ram` serialize conditional writes in-process, so they are scoped to one writer process: `fs` is a local testing and experience backend, and production requires an S3-compatible store with atomic and conditional writes. The S3 path is exercised against RustFS by `crates/tarn-catalog/tests/s3_live.rs` (ignored by default).
 
 ## API
 
@@ -130,11 +130,11 @@ All endpoints use `/v1/{action}/{*path}` prefix routing. The Source and Mount en
 | `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source | Implemented |
 | `GET` | `/v1/sources/{source_name}` | Check Source connectivity | Implemented |
 | `GET` | `/v1/sources` | List registered Sources | Implemented |
-| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (publish a tombstone; data is untouched) | Implemented |
+| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (removes it from the catalog; data is untouched) | Implemented |
 | `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Implemented |
 | `GET` | `/v1/mounts/{*path}` | Get Mount metadata | Implemented |
 | `GET` | `/v1/mounts` | List all mounts | Implemented |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (publish a tombstone) | Implemented |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (removes it from the catalog) | Implemented |
 | `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering | Planned |
 
 ### 1. Register a Source
@@ -168,7 +168,7 @@ The first registration answers `201 Created`, updates answer `200 OK`, and respo
 }
 ```
 
-`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. As with Mounts, the server-observed state lives under the `status` object (`phase` only for Sources today). `DELETE` answers `204 No Content` and replaces the record with a tombstone whose spec (and credentials) are cleared; re-registering the same name later replaces the tombstone with a new revision, so stale writers of the old incarnation cannot revive it. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
+`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. As with Mounts, the server-observed state lives under the `status` object (`phase` only for Sources today). `DELETE` answers `204 No Content` and removes the record from the catalog; re-registering the same name later is an ordinary create with a fresh revision. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
 
 ### 2. Mount a Source subpath
 
@@ -209,7 +209,7 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
 
 `subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. `vector_schema.dimension` declares the vector length the column carries; it is required, and a query whose vector has a different length is rejected with `400 Bad Request` at resolution time, before any table metadata is read. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
 
-`GET /v1/mounts/{*path}` keeps the published mapping at the top level and puts the observed table state under `status` (the Kubernetes status analogue), computed on read from object storage and never persisted: `status.phase` is always present, while `status.snapshot_id`, `status.schema` (rendered field types such as `list[float32]`), and `status.stats` (`total_data_files`, `total_records`) appear for formats with a reader. An `iceberg` mount whose subpath holds no table answers `404 Not Found`, and a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`. `DELETE` answers `204 No Content` and replaces the record with a tombstone. Re-mounting a deleted path replaces the tombstone with a new revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
+`GET /v1/mounts/{*path}` keeps the published mapping at the top level and puts the observed table state under `status` (the Kubernetes status analogue), computed on read from object storage and never persisted: `status.phase` is always present, while `status.snapshot_id`, `status.schema` (rendered field types such as `list[float32]`), and `status.stats` (`total_data_files`, `total_records`) appear for formats with a reader. An `iceberg` mount whose subpath holds no table answers `404 Not Found`, and a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`. `DELETE` answers `204 No Content` and removes the record from the catalog. Re-mounting a deleted path is an ordinary create with a fresh revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
 
 ### 3. Execute a Search (planned)
 
@@ -264,7 +264,7 @@ For crate boundaries, module responsibilities, and the implementation roadmap, s
 - [English Code Architecture](design/arch.md)
 - [中文代码架构](design/arch.zh-CN.md)
 
-For the single-object record model, conditional writes, tombstones, and the history/audit boundary, see:
+For the version-chain snapshot model, the freshness probe, the backend contract, and the history/audit boundary, see:
 
 - [English Catalog Design](design/catalog.md)
 - [中文 Catalog 设计](design/catalog.zh-CN.md)

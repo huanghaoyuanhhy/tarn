@@ -12,11 +12,11 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 
 - 根 `tarn` package 同时作为可执行程序和 workspace 根。
 - `tarn-core` 持有与传输协议无关的领域类型。
-- `tarn-catalog` 定义单对象的控制面记录布局、记录结构（revision、tombstone）和原子条件发布。
+- `tarn-catalog` 定义每租户版本链布局、快照结构（校验和信封、逐实体 revision）与原子创建的提交循环。
 - `tarn-storage` 校验并解析 bucket 内的对象位置，并负责物理对象访问。
 - 保留现有启动行为，包括 Clap、Tokio、tracing、配置测试和 `tarn.toml` 配置契约。
 
-**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上实现单对象与 tombstone 的 Source/Mount 仓库（`tarn-catalog/repository.rs` 与 `tarn-catalog/repository/mount.rs`）、暴露 Source 与 Mount API 的 axum HTTP 服务（`src/transport/http/`）、针对 `If-Match` / `If-None-Match` 的真实 S3 兼容测试（RustFS），以及 Iceberg 元数据读取器（`tarn-format-iceberg`）：基于 `ram`/S3 对象存储读取表元数据、当前快照、manifest 和归一化的文件级统计信息。
+**后续落地：** 带条件写语义的 OpenDAL 对象存储（`tarn-storage/opendal.rs`）、在其之上实现版本链 Source/Mount 仓库（`tarn-catalog/repository.rs`，含 `head.rs` 与 `snapshot.rs`）、暴露 Source 与 Mount API 的 axum HTTP 服务（`src/transport/http/`）、针对 `If-Match` / `If-None-Match` 的真实 S3 兼容测试（RustFS），以及 Iceberg 元数据读取器（`tarn-format-iceberg`）：基于 `ram`/S3 对象存储读取表元数据、当前快照、manifest 和归一化的文件级统计信息。
 
 **尚未实现：** 命名空间路由、检索执行和 Parquet 读取器。Iceberg 读取器只读元数据——不应用 delete 文件，只列出数据文件但不打开。下文的位置是扩展点，不代表现有能力。
 
@@ -37,9 +37,10 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 │   ├── tarn-catalog/
 │   │   └── src/
 │   │       ├── lib.rs
-│   │       ├── layout.rs      # 单对象实体 key 与 listing 解析
-│   │       ├── model.rs       # Catalog 描述符与记录结构（revision、tombstone）
-│   │       └── repository.rs  # 条件写协议、Source 与 Mount 仓库
+│   │       ├── layout.rs      # 租户/版本链 key 数学与严格 TenantId
+│   │       ├── snapshot.rs    # 快照 schema、校验和信封、凭据封存
+│   │       ├── head.rs        # head 发现与新鲜度 probe
+│   │       └── repository.rs  # 提交循环、Source 与 Mount 仓库、init
 │   ├── tarn-storage/
 │   │   └── src/
 │   │       ├── lib.rs
@@ -84,21 +85,30 @@ Tarn 使用少量粗粒度 crate 组成 Cargo workspace。crate 负责强制执�
 
 负责 Source 和 Mount 元数据持久化。对象存储是唯一权威数据源；内存路由与元数据缓存只是可丢弃的投影。
 
-每个 Source 或 Mount 是一个对象：
+catalog 的状态是每租户一条版本链：
 
 ```text
-_tarn/v1/catalog/catalog.json
-_tarn/v1/catalog/sources/<encoded-name>.json
-_tarn/v1/catalog/mounts/<encoded-path>.json
+_tarn/v1/catalog/tenants/<tenant>/versions/<u64::MAX - version:020>.json
 ```
 
-Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/reports` 转为 `%2Ffinance%2Freports`。旧的嵌套指针/版本布局不再读取。
+每个版本对象都是该租户实体的完整 JSON 快照，外面包着 SHA-256 校验和信封。倒序命名
+（Lance V2 风格）让升序 listing 的第一个 key 就是最新的版本。没有 tombstone：删除
+= 从下一个快照中去掉实体。
 
-`layout.rs` 负责 key 的构造与解析。`model.rs` 定义 Catalog 描述符和记录结构：完整当前 spec、每次写入的随机 `revision`、`created_at`/`updated_at`，以及 `spec` 为 null 的 tombstone。`repository.rs` 实现读取/条件写协议、`Catalog` facade 和 Source 仓库；`repository/mount.rs` 在同一存储上增加 Mount 仓库；crate 自身不携带存储 SDK 依赖。
+`layout.rs` 负责 key 数学与严格的 `TenantId` 路径段。`snapshot.rs` 定义快照 schema
+及其编解码（校验和、schema fail-closed、body 与 key 的版本绑定、把租户绑进关联
+数据的凭据封存）。`head.rs` 负责 head 发现与两个 1 字节 GET 的新鲜度 probe。
+`repository.rs` 实现提交循环——把可重放的意图施加到 head 上、原子创建下一个版本、
+落地后断言 head、压缩链——以及 `Catalog` facade 与 Source/Mount 仓库；crate 自身
+不携带存储 SDK 依赖。
 
-每次变更都是一次条件 PUT：新名字用 `create_new`，更新、tombstone 和重建用 `compare_and_swap`。随机 revision 让每次写入的字节都不同，因此删除/重建之前捕获的 token 永远无法匹配新记录（ABA）。tombstone 保留；删除会清空 spec 和凭证。记录中没有版本历史、generation、提交指针或 operation ID：历史和审计属于独立的 append-only 系统，不属于实体对象。MVP 只保证单实体提交，不承诺跨 Source/Mount 事务。
+每次变更都是施加一个意图后原子创建下一个版本（`if_not_exists` 风格）；输掉竞争的
+写者 rebase 到赢家的快照上重试。提交者保留最新的八个版本并删除其余。删除即缺席，
+因此早先 tombstone 模型的 delete/recreate 竞争不存在。历史和审计属于独立的
+append-only 系统，不属于链。请求读一份快照（`Catalog::snapshot`），Mount 与其
+Source 永远一致。
 
-记录结构、条件写行为和 tombstone 约束见 [Catalog 设计](catalog.zh-CN.md)。
+快照 schema、probe 协议、提交循环与后端合同见 [Catalog 设计](catalog.zh-CN.md)。
 
 ### `tarn-storage`
 
@@ -107,7 +117,7 @@ Source 名或 Mount 路径经百分号编码后只占一个 key 段；`/finance/
 - `StorageLocation` 从 `SourceSpec` 得到 bucket 和规范化 base path（`fs` 的 root 充当容器；`ram` 没有物理位置）。
 - `ObjectLocation` 表示对象 key，始终使用 `/`，与宿主操作系统无关。
 - 启动配置的 `base_path` 允许首尾 `/` 和冗余 `.` 段；Mount subpath 与对象 key 则采用严格规则，拒绝绝对路径、空段、歧义段、反斜杠、NUL 和 `..` 穿越。
-- `opendal.rs` 承载带条件写语义的 OpenDAL 对象存储，满足 catalog 记录协议的要求：S3 使用服务端 `If-None-Match: *` / `If-Match` 条件写；`ram` 和 `fs` 用锁串行化写入者（分别为进程级互斥锁和主机级文件锁），并以内容哈希 token 做比较。存储暴露读改写链路所需的带 token `read`、纯读路径使用的 `read_plain` / 区间 `read_range` / 后缀 `read_suffix` 变体（任何 GET 之前都不发 stat），以及 `create_new`、`compare_and_swap` 和 `list`；没有无条件的 catalog 写。服务端条件失败会映射为 `StoreError::ConditionNotMatch`，让仓库的重试循环与后端无关。已注册 Source 的数据面 operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
+- `opendal.rs` 承载带条件写语义的 OpenDAL 对象存储，满足 catalog 版本链的要求：S3 兼容后端使用服务端 `If-None-Match: *` / `If-Match` 条件写；`ram` 和 `fs` 在"每个 store 一个写者进程"的合同下用一个进程内锁串行化条件写（`fs` 是本地测试与体验后端；生产要求 S3 兼容的原子写与条件写）。存储暴露读改写链路所需的带 token `read`、纯读路径使用的 `read_plain` / 区间 `read_range` / 后缀 `read_suffix` 变体（任何 GET 之前都不发 stat），以及 `create_new`、`compare_and_swap`、`delete` 和 `list`。服务端条件失败会映射为 `StoreError::ConditionNotMatch`，让仓库的重试循环与后端无关。已注册 Source 的数据面 operator、连接复用与凭证生命周期放在这里或命名明确的子模块。
 - 由调用方解析物理位置；查询层不得接收或处理 Source 凭证。
 
 `OpenDAL` SDK 由此处率先引入，背后是真实、经过测试的条件写客户端；数据面读取客户端在实现后再加入。
