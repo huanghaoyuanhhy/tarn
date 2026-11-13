@@ -56,8 +56,8 @@ pub use meta::{
 pub use plan::{
     BuildPlanRecord, CapturedPlan, INDEXES_PREFIX, IndexBuildConfig, IndexBuildService,
     InvalidationReason, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile,
-    PlanRouting, PlanValidity, PublishCondition, RecoveredBuild, Recovery, index_meta_key,
-    plan_key,
+    PlanRouting, PlanValidity, PublishCondition, RecoveredBuild, Recovery,
+    index_meta_head_from_keys, index_meta_versions_prefix, plan_key,
 };
 pub use publish::{PublicationOutcome, attempt_publication};
 pub use reduce::{

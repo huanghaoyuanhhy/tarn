@@ -15,7 +15,7 @@ use tarn_index::meta::{BindingView, metric_name, normalization_name};
 pub use tarn_index::meta::{
     DELETE_POLICY, INDEXES_PREFIX, IndexMeta, META_SCHEMA_VERSION, MetaBinding, MetaFileRef,
     MetaIndexedFile, MetaQueryConfig, MetaRouting, MetaSegment, MetaSnapshot, MetaTraining,
-    TRAINING_DESCRIPTOR_VERSION, index_meta_key, schema_identity,
+    TRAINING_DESCRIPTOR_VERSION, schema_identity,
 };
 
 use crate::map::MapRouting;
@@ -381,20 +381,15 @@ impl PublishIntent {
         if self.candidate_len == 0 {
             return Err("a publish intent must bind a candidate".to_owned());
         }
-        match &self.condition {
-            PublishCondition::CreateNew => {}
-            PublishCondition::Replace { token } => {
-                if token.is_empty() {
-                    return Err("a replace condition must carry its original token".to_owned());
-                }
-            }
-        }
+        // The condition needs no extra validation: `CreateNew` targets an
+        // empty chain and `Replace` carries the head version it captured,
+        // which the commit creates the next slot after.
         Ok(())
     }
 }
 
 /// Publish-intent record schema version.
-pub const PUBLISH_INTENT_SCHEMA_VERSION: u32 = 1;
+pub const PUBLISH_INTENT_SCHEMA_VERSION: u32 = 2;
 
 /// The persisted publication result (§11): written once the CAS
 /// definitively succeeded or the current meta proved the publication
@@ -456,7 +451,7 @@ impl PublishResult {
 }
 
 /// Publish-result record schema version.
-pub const PUBLISH_RESULT_SCHEMA_VERSION: u32 = 1;
+pub const PUBLISH_RESULT_SCHEMA_VERSION: u32 = 2;
 
 /// Object key of one build's publish intent.
 #[must_use]

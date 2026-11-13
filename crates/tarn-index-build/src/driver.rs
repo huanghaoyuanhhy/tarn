@@ -3118,7 +3118,9 @@ mod tests {
     use crate::meta::{
         IndexMeta, PublishIntent, PublishResult, publish_intent_key, publish_result_key,
     };
-    use crate::plan::index_meta_key;
+    use tarn_index::meta::{
+        index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
+    };
     use crate::plan::{
         INDEXES_PREFIX, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanInputFile,
         PlanRouting, PublishCondition, plan_key,
@@ -3602,6 +3604,30 @@ mod tests {
                 .unwrap(),
             None => store.create_new(key, bytes).await.unwrap(),
         }
+    }
+
+    /// The head of an index's meta chain, if anything was published. The
+    /// `Result<Option>` shape mirrors `read_plain` so the call sites keep
+    /// their `.unwrap().expect(...)` chains.
+    async fn meta_head_bytes(
+        store: &ObjectStore,
+        index_id: &str,
+    ) -> Result<Option<Vec<u8>>, tarn_storage::opendal::StoreError> {
+        let keys = store.list(&index_meta_versions_prefix(index_id)).await?;
+        let Some(head) = index_meta_head_from_keys(index_id, &keys) else {
+            return Ok(None);
+        };
+        store
+            .read_plain(&index_meta_version_key(index_id, head).unwrap())
+            .await
+    }
+
+    /// Seed one meta version into an index's chain.
+    async fn seed_meta(store: &ObjectStore, index_id: &str, version: u64, bytes: &[u8]) {
+        store
+            .create_new(&index_meta_version_key(index_id, version).unwrap(), bytes)
+            .await
+            .unwrap();
     }
 
     async fn record_keys(fixture: &Fixture, plan_id: &str) -> Vec<String> {
@@ -5603,9 +5629,7 @@ mod tests {
         // The meta exists, decodes, and validates against the plan and the
         // frozen routing.
         let plan = captured.record;
-        let meta_bytes = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let meta_bytes = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("the index meta was published");
@@ -5696,9 +5720,7 @@ mod tests {
         let BuildState::Published { created: true, .. } = first.state else {
             panic!("expected a first publication: {:?}", first.state)
         };
-        let first_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let first_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("meta published");
@@ -5708,15 +5730,13 @@ mod tests {
                 .index_generation,
             first.index_generation
         );
-        // The token the next build will capture: the first meta's, read
-        // before anything replaces it.
-        let first_token = fixture
-            .state_store()
-            .read(&index_meta_key(INDEX))
-            .await
-            .unwrap()
-            .expect("meta exists")
-            .token;
+        // The head the next build will capture: version 1, read before
+        // anything replaces it.
+        let chain = index_meta_versions_prefix(INDEX);
+        let first_head =
+            index_meta_head_from_keys(INDEX, &fixture.state_store().list(&chain).await.unwrap())
+                .expect("the first publication creates version 1");
+        assert_eq!(first_head, 1);
 
         let second = fixture
             .driver
@@ -5726,9 +5746,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = second.state else {
             panic!("expected a replacement: {:?}", second.state)
         };
-        let second_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let second_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("meta replaced");
@@ -5739,8 +5757,8 @@ mod tests {
             second.index_generation
         );
         assert_ne!(first.index_generation, second.index_generation);
-        // The second plan's intent carries the original token (the first
-        // meta's), verbatim.
+        // The second plan's intent carries the captured head (the first
+        // meta's version), verbatim.
         let intent: PublishIntent = serde_json::from_slice(
             &fixture
                 .state_store()
@@ -5750,15 +5768,15 @@ mod tests {
                 .expect("second intent"),
         )
         .unwrap();
-        let PublishCondition::Replace { token } = intent.condition else {
+        let PublishCondition::Replace { base_version } = intent.condition else {
             panic!("expected a replace condition")
         };
-        // The captured token is the first meta's, verbatim.
-        assert_eq!(first_token.as_str(), token);
+        // The captured head is the first meta's version, verbatim.
+        assert_eq!(first_head, base_version);
     }
 
     /// Two builds captured against the same pre-existing meta race: the
-    /// first to publish wins through the original token, the loser ends
+    /// first to publish wins through the captured head, the loser ends
     /// in conflict and never overwrites the winner — and a repeated
     /// resume of the loser reports the unprovable history without
     /// refreshing anything.
@@ -5767,27 +5785,14 @@ mod tests {
         let fixture = Fixture::new().await;
         // A pre-existing meta both plans capture as their replace condition.
         let seeded = b"{\"seeded\":true}".to_vec();
-        fixture
-            .state_store()
-            .create_new(&index_meta_key(INDEX), &seeded)
-            .await
-            .unwrap();
-        let seeded_token = fixture
-            .state_store()
-            .read(&index_meta_key(INDEX))
-            .await
-            .unwrap()
-            .expect("seeded meta")
-            .token;
+        seed_meta(&fixture.state_store(), INDEX, 1, &seeded).await;
 
         let mut first =
             persist_plan_at(&fixture, "table/data-a", &[TestFile::uniform(6, &[6])], &[]).await;
         let mut second =
             persist_plan_at(&fixture, "table/data-b", &[TestFile::uniform(6, &[6])], &[]).await;
         for plan in [&mut first, &mut second] {
-            plan.publish_condition = PublishCondition::Replace {
-                token: seeded_token.as_str().to_owned(),
-            };
+            plan.publish_condition = PublishCondition::Replace { base_version: 1 };
             let bytes = serde_json::to_vec(&*plan).unwrap();
             overwrite(
                 &fixture.state_store(),
@@ -5801,9 +5806,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = winner.state else {
             panic!("expected the winner to replace the seeded meta: {winner:?}")
         };
-        let winner_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let winner_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("winner meta");
@@ -5814,9 +5817,7 @@ mod tests {
         };
         // The winner's meta is untouched.
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("winner meta survives"),
@@ -5834,9 +5835,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             intent.condition,
-            PublishCondition::Replace {
-                token: seeded_token.as_str().to_owned(),
-            }
+            PublishCondition::Replace { base_version: 1 }
         );
         // A repeated resume of the conflicted build cannot prove its
         // history — and preserves the winner all the same.
@@ -5845,9 +5844,7 @@ mod tests {
             panic!("a repeated resume of a conflicted build cannot prove its history: {again:?}")
         };
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("winner meta survives the resume"),
@@ -5867,9 +5864,7 @@ mod tests {
         let BuildState::Published { manifest_id, .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let published_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("published meta");
@@ -5985,9 +5980,7 @@ mod tests {
         // The published meta is preserved — validation never re-publishes
         // over a failed audit.
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6005,9 +5998,7 @@ mod tests {
         let BuildState::Published { segments, .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let published_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("published meta");
@@ -6038,9 +6029,7 @@ mod tests {
             "corruption fails the frozen output recheck: {reason}"
         );
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6104,9 +6093,7 @@ mod tests {
         let BuildState::Published { .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let published_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("published meta");
@@ -6129,9 +6116,7 @@ mod tests {
             "{reason}"
         );
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6155,9 +6140,7 @@ mod tests {
             panic!("expected a scan-only publication: {outcome:?}")
         };
         let meta: IndexMeta = serde_json::from_slice(
-            &fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            &meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("published meta"),
@@ -6186,9 +6169,7 @@ mod tests {
         let BuildState::Published { created: true, .. } = outcome.state else {
             panic!("expected a first publication: {outcome:?}")
         };
-        let published_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let published_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("published meta");
@@ -6203,9 +6184,7 @@ mod tests {
         };
         // The meta was never rewritten, and the result record is back.
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("meta unchanged"),
@@ -6248,9 +6227,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = successor.state else {
             panic!("expected the successor to replace: {:?}", successor.state)
         };
-        let winner_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let winner_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("successor meta");
@@ -6268,9 +6245,7 @@ mod tests {
         assert_ne!(detail, "");
         // The winner is preserved, byte for byte.
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("winner meta"),
@@ -6309,9 +6284,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = successor.state else {
             panic!("expected the successor to replace: {:?}", successor.state)
         };
-        let winner_meta = fixture
-            .state_store()
-            .read_plain(&index_meta_key(INDEX))
+        let winner_meta = meta_head_bytes(&fixture.state_store(), INDEX)
             .await
             .unwrap()
             .expect("successor meta");
@@ -6321,9 +6294,7 @@ mod tests {
             panic!("the result record proves the build's own history: {resumed:?}")
         };
         assert_eq!(
-            fixture
-                .state_store()
-                .read_plain(&index_meta_key(INDEX))
+            meta_head_bytes(&fixture.state_store(), INDEX)
                 .await
                 .unwrap()
                 .expect("winner meta"),

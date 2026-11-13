@@ -1,37 +1,40 @@
-//! The CAS publication of one generation's index meta (index-build design
-//! §11, TIDX design §9.4).
+//! The publication of one generation's index meta as a version-chain commit
+//! (index-build design §11, TIDX design §9.4).
 //!
 //! The publication protocol has four durable milestones, in this order:
 //!
-//! 1. **Candidate** — the complete `index-meta.json` bytes, constructed
-//!    only from validated build facts. The bytes are deterministic (no
-//!    timestamps), so a resumed build re-derives identical candidates.
-//! 2. **Intent** — persisted (`create_new`, immutable) *before* the CAS:
+//! 1. **Candidate** — the complete index meta bytes, constructed only from
+//!    validated build facts. The bytes are deterministic (no timestamps),
+//!    so a resumed build re-derives identical candidates.
+//! 2. **Intent** — persisted (`create_new`, immutable) *before* the commit:
 //!    the candidate's length and CRC32C plus the build's original
 //!    publication condition, verbatim. A crash, timeout or lost response
-//!    after the CAS leaves this record as the evidence of exactly what was
-//!    attempted and under which condition.
-//! 3. **CAS** — one conditional write with the original condition:
-//!    `create_new` for a first publication, `compare_and_swap` with the
-//!    captured token for a replacement. The condition is never refreshed:
-//!    a conflict ends the attempt and preserves whatever generation won
-//!    (§11: do not copy the catalog's read/retry/upsert loop).
-//! 4. **Result** — persisted once the CAS definitively succeeded, or the
-//!    current meta provably holds this candidate. Its absence is never
-//!    evidence of failure: reconciliation against the current meta and the
+//!    after the commit leaves this record as the evidence of exactly what
+//!    was attempted and under which condition.
+//! 3. **Commit** — one atomic create at the captured head's next version:
+//!    `create_new(versions/{base+1})`, the same primitive the catalog's
+//!    submit loop uses. The condition is never refreshed: a conflict ends
+//!    the attempt and preserves whatever generation won (§11: do not copy
+//!    the catalog's read/retry/upsert loop — a build cannot rebase).
+//! 4. **Result** — persisted once the commit definitively succeeded, or the
+//!    chain head provably holds this candidate. Its absence is never
+//!    evidence of failure: reconciliation against the chain head and the
 //!    intent decides.
 //!
 //! Source, Mount, and index meta are separate objects. The revision gate
-//! the driver runs immediately before the CAS cannot make that check and
+//! the driver runs immediately before the commit cannot make that check and
 //! the write one atomic transaction — a configuration change between them
 //! may still let this meta land late; the published binding is what lets a
 //! later query reject it (TIDX design §9.4).
 
 use tarn_index::crc32c::crc32c;
-use tarn_storage::opendal::{ObjectStore, StoreError, StoreToken};
+use tarn_index::meta::{
+    index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
+};
+use tarn_storage::opendal::{ObjectStore, StoreError};
 
-use crate::meta::{PublishIntent, PublishResult, index_meta_key};
-use crate::plan::BuildPlanRecord;
+use crate::meta::{PublishIntent, PublishResult};
+use crate::plan::{BuildPlanRecord, PublishCondition};
 use crate::stage::{StageStop, unix_now};
 
 /// The publication attempt's verdict, as the driver reports it.
@@ -74,14 +77,14 @@ pub async fn attempt_publication(
 ) -> Result<(PublicationOutcome, PublishIntent), StageStop> {
     let candidate_len = candidate.len() as u64;
     let candidate_crc32c = crc32c(candidate);
-    let key = index_meta_key(&plan.index_id);
+    let versions_prefix = index_meta_versions_prefix(&plan.index_id);
 
     // Milestone 2: the intent. An existing one is verified against this
     // plan and this candidate and reused verbatim — its condition is the
     // original, never re-derived from current state. Freshness matters for
-    // the CAS verdicts: an intent minted inside this call has no crash
-    // window before the CAS, so the conditional write's verdict is
-    // authoritative for this build's publication history.
+    // the commit verdicts: an intent minted inside this call has no crash
+    // window before the commit, so the create's verdict is authoritative
+    // for this build's publication history.
     let mut intent_was_fresh = false;
     let intent = match load_intent(state, plan).await? {
         Some(existing) => {
@@ -163,16 +166,16 @@ pub async fn attempt_publication(
         ));
     }
 
-    // Confirm-before-CAS: a previous attempt may have won the CAS but died
-    // before its result record. The current meta holding exactly this
-    // candidate is proof of success — re-running the CAS would be a
-    // pointless overwrite of our own bytes with our own bytes.
-    match read_meta(state, &key).await? {
-        Some(current) if current == candidate => {
+    // Confirm-before-commit: a previous attempt may have won the create but
+    // died before its result record. The chain head holding exactly this
+    // candidate is proof of success — re-running the create would be a
+    // pointless write of our own bytes into a lower slot.
+    match read_head(state, &versions_prefix, &plan.index_id).await? {
+        Some((_, current)) if current == candidate => {
             persist_result(state, plan, &intent, candidate_len, candidate_crc32c).await;
             return Ok((
                 PublicationOutcome::Published {
-                    created: matches!(intent.condition, crate::plan::PublishCondition::CreateNew),
+                    created: matches!(intent.condition, PublishCondition::CreateNew),
                 },
                 intent,
             ));
@@ -180,46 +183,79 @@ pub async fn attempt_publication(
         _ => {}
     }
 
-    // Milestone 3: one CAS under the original condition. `ConditionNotMatch`
-    // is a verdict, never a reason to refresh anything. An ambiguous backend
-    // fault is reconciled against the current meta (and, for a create
-    // condition, retried once — create-on-absent can never overwrite).
-    let created = matches!(intent.condition, crate::plan::PublishCondition::CreateNew);
-    let cas = match &intent.condition {
-        crate::plan::PublishCondition::CreateNew => state.create_new(&key, candidate).await,
-        crate::plan::PublishCondition::Replace { token } => {
-            state
-                .compare_and_swap(&key, &StoreToken::from_captured(token.clone()), candidate)
-                .await
+    // The publication target follows the intent's condition: the slot after
+    // the captured head.
+    let target_version = match intent.condition {
+        PublishCondition::CreateNew => 1,
+        PublishCondition::Replace { base_version } => {
+            base_version.checked_add(1).ok_or_else(|| {
+                StageStop::Failed("the captured meta chain head is exhausted".to_owned())
+            })?
         }
     };
-    match cas {
+    let key = index_meta_version_key(&plan.index_id, target_version).ok_or_else(|| {
+        StageStop::Failed("the publication target is not a chain version".to_owned())
+    })?;
+
+    // Milestone 3: one atomic create at the captured head's next slot.
+    // `ConditionNotMatch` is a verdict, never a reason to refresh anything.
+    // An ambiguous backend fault is reconciled against the chain head (and,
+    // for a create condition, retried once — create-on-absent can never
+    // overwrite).
+    let created = matches!(intent.condition, PublishCondition::CreateNew);
+    match state.create_new(&key, candidate).await {
         Ok(()) => {
-            // Definitive success. The result record is best-effort
-            // bookkeeping: a failure here does not un-publish, and the
-            // next resume confirms through the current meta.
-            persist_result(state, plan, &intent, candidate_len, candidate_crc32c).await;
-            Ok((PublicationOutcome::Published { created }, intent))
+            // Head assertion: our slot must be the chain's maximum. A
+            // crashed writer's abandoned landing can leave debris inside the
+            // captured window, and a create into such a slot lands below the
+            // head — invisible to every reader. Delete it and report the
+            // verdict the head implies.
+            let keys = state.list(&versions_prefix).await.map_err(|err| {
+                StageStop::Failed(format!(
+                    "the meta chain could not be listed after the create: {err}"
+                ))
+            })?;
+            if index_meta_head_from_keys(&plan.index_id, &keys) == Some(target_version) {
+                // Definitive success. The result record is best-effort
+                // bookkeeping: a failure here does not un-publish, and the
+                // next resume confirms through the chain head.
+                persist_result(state, plan, &intent, candidate_len, candidate_crc32c).await;
+                Ok((PublicationOutcome::Published { created }, intent))
+            } else {
+                let _ = state.delete(&key).await;
+                if intent_was_fresh {
+                    Ok((PublicationOutcome::Conflict, intent))
+                } else {
+                    Ok((
+                        PublicationOutcome::Unknown {
+                            detail: "the create landed below the chain head, which is another \
+                                     generation; whether this build's original attempt \
+                                     published before being superseded cannot be proven"
+                                .to_owned(),
+                        },
+                        intent,
+                    ))
+                }
+            }
         }
         Err(StoreError::ConditionNotMatch) if intent_was_fresh => {
-            // No crash window separates the intent from the CAS: the
+            // No crash window separates the intent from the create: the
             // verdict is authoritative for this build's publication
             // attempt. Another writer won; the winner is preserved.
             Ok((PublicationOutcome::Conflict, intent))
         }
         Err(StoreError::ConditionNotMatch) => {
             // A resume re-attempting under a pre-existing intent: a crash
-            // window may separate the original CAS from this one, and the
-            // current generation being another build's cannot prove whether
-            // the original attempt published before being superseded (§11).
+            // window may separate the original create from this one, and
+            // the head being another build's cannot prove whether the
+            // original attempt published before being superseded (§11).
             // The re-attempt provably did not land; the history is
             // unprovable — report unknown and preserve the winner.
             Ok((
                 PublicationOutcome::Unknown {
-                    detail: "the re-attempt's condition no longer matches and the current \
-                             index meta is another generation; whether this build's \
-                             original attempt published before being superseded cannot be \
-                             proven"
+                    detail: "the re-attempt's slot is occupied and the chain head is another \
+                             generation; whether this build's original attempt published \
+                             before being superseded cannot be proven"
                         .to_owned(),
                 },
                 intent,
@@ -244,7 +280,6 @@ pub async fn attempt_publication(
                         reconcile_after_fault(
                             state,
                             plan,
-                            &key,
                             &intent,
                             candidate,
                             candidate_len,
@@ -260,7 +295,6 @@ pub async fn attempt_publication(
                     reconcile_after_fault(
                         state,
                         plan,
-                        &key,
                         &intent,
                         candidate,
                         candidate_len,
@@ -287,13 +321,13 @@ pub async fn attempt_publication(
 /// - the meta is absent → the publication provably did not land (a
 ///   successful write would have left the object). For a create condition
 ///   that is a retryable failure — the original condition is still
-///   meaningful; for a replace condition the token names a vanished
-///   object, so the attempt is dead: a conflict that preserves the
+///   meaningful; for a replace condition the captured head has vanished
+///   from the chain, so the attempt is dead: a conflict that preserves the
 ///   (empty) published state;
 /// - the reconciliation read fails → unknown: no verdict without
 ///   evidence.
 ///
-/// Nothing here refreshes a token, overwrites another generation, or
+/// Nothing here refreshes a condition, overwrites another generation, or
 /// deletes the current meta to resolve uncertainty.
 ///
 /// # Errors
@@ -303,61 +337,73 @@ pub async fn attempt_publication(
 async fn reconcile_after_fault(
     state: &ObjectStore,
     plan: &BuildPlanRecord,
-    key: &str,
     intent: &PublishIntent,
     candidate: &[u8],
     candidate_len: u64,
     candidate_crc32c: u32,
     cas_error: &StoreError,
 ) -> Result<PublicationOutcome, StageStop> {
-    let created = matches!(intent.condition, crate::plan::PublishCondition::CreateNew);
+    let created = matches!(intent.condition, PublishCondition::CreateNew);
     // The reconciliation read uses the publication's own uncertainty
-    // verdict: a read that cannot answer after an ambiguous CAS leaves the
-    // outcome unprovable — `unknown`, not a stage failure the operator
+    // verdict: a read that cannot answer after an ambiguous commit leaves
+    // the outcome unprovable — `unknown`, not a stage failure the operator
     // would read as "not published".
-    let current = match state.read_plain(key).await {
+    let versions_prefix = index_meta_versions_prefix(&plan.index_id);
+    let current = match read_head(state, &versions_prefix, &plan.index_id).await {
         Ok(current) => current,
         Err(read_err) => {
             return Ok(PublicationOutcome::Unknown {
                 detail: format!(
-                    "the CAS failed ({cas_error}) and the reconciliation read failed too \
+                    "the commit failed ({cas_error}) and the reconciliation read failed too \
                      ({read_err}); the outcome is unprovable"
                 ),
             });
         }
     };
     match current {
-        Some(current) if current == candidate => {
+        Some((_, current)) if current == candidate => {
             persist_result(state, plan, intent, candidate_len, candidate_crc32c).await;
             Ok(PublicationOutcome::Published { created })
         }
         Some(_) => Ok(PublicationOutcome::Unknown {
             detail: format!(
-                "the CAS failed ({cas_error}) and the current index meta is another \
+                "the commit failed ({cas_error}) and the chain head is another \
                  generation; whether an earlier attempt of this build published before \
                  being superseded cannot be proven"
             ),
         }),
         None => match intent.condition {
-            crate::plan::PublishCondition::CreateNew => Err(StageStop::Failed(format!(
-                "the CAS failed ({cas_error}) and the index meta is absent: the \
+            PublishCondition::CreateNew => Err(StageStop::Failed(format!(
+                "the commit failed ({cas_error}) and the meta chain is empty: the \
                  publication provably did not land; resume retries with the original \
                  condition"
             ))),
-            crate::plan::PublishCondition::Replace { .. } => Ok(PublicationOutcome::Conflict),
+            PublishCondition::Replace { .. } => Ok(PublicationOutcome::Conflict),
         },
     }
 }
 
-/// Read the current index meta bytes, if any.
+/// Read the chain head's version and bytes, if anything was published.
 ///
 /// # Errors
 /// A stop reason on store faults: a read that cannot answer is an
 /// uncertainty, never evidence.
-async fn read_meta(state: &ObjectStore, key: &str) -> Result<Option<Vec<u8>>, StageStop> {
-    state.read_plain(key).await.map_err(|err| {
+async fn read_head(
+    state: &ObjectStore,
+    versions_prefix: &str,
+    index_id: &str,
+) -> Result<Option<(u64, Vec<u8>)>, StageStop> {
+    let keys = state.list(versions_prefix).await.map_err(|err| {
+        StageStop::Failed(format!("the index meta chain could not be listed: {err}"))
+    })?;
+    let Some(head) = index_meta_head_from_keys(index_id, &keys) else {
+        return Ok(None);
+    };
+    let key = index_meta_version_key(index_id, head).expect("the head is a chain version");
+    let bytes = state.read_plain(&key).await.map_err(|err| {
         StageStop::Failed(format!("the current index meta could not be read: {err}"))
-    })
+    })?;
+    Ok(bytes.map(|bytes| (head, bytes)))
 }
 
 /// Load the build's publish intent, if one exists. An undecodable intent
@@ -451,12 +497,26 @@ async fn persist_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::meta::{
-        PUBLISH_INTENT_SCHEMA_VERSION, index_meta_key, publish_intent_key, publish_result_key,
-    };
+    use crate::meta::{PUBLISH_INTENT_SCHEMA_VERSION, publish_intent_key, publish_result_key};
     use crate::plan::{PlanBinding, PublishCondition};
     use tarn_core::source::{Credentials, S3ProviderConfig, SourceSpec};
     use tarn_storage::opendal::ObjectStore;
+
+    /// The head of an index's meta chain, if anything was published.
+    async fn meta_bytes(store: &ObjectStore, index_id: &str) -> Option<Vec<u8>> {
+        read_head(store, &index_meta_versions_prefix(index_id), index_id)
+            .await
+            .unwrap()
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Seed one meta version into the chain.
+    async fn seed_meta(store: &ObjectStore, index_id: &str, version: u64, bytes: &[u8]) {
+        store
+            .create_new(&index_meta_version_key(index_id, version).unwrap(), bytes)
+            .await
+            .unwrap();
+    }
 
     /// A minimal valid plan record: the publication mechanics only read
     /// its identity triple and its captured condition.
@@ -558,13 +618,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: true });
-        assert_eq!(
-            store
-                .read_plain(&index_meta_key(&plan.index_id))
-                .await
-                .unwrap(),
-            Some(candidate)
-        );
+        assert_eq!(meta_bytes(&store, &plan.index_id).await, Some(candidate));
         let intent: PublishIntent = serde_json::from_slice(
             &store
                 .read_plain(&publish_intent_key(&plan.index_id, &plan.plan_id))
@@ -586,72 +640,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_replacement_publishes_through_the_captured_token() {
+    async fn a_replacement_publishes_through_the_captured_head() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed(&store, &index_meta_key("idx"), &seeded).await;
-        let token = store
-            .read(&index_meta_key("idx"))
-            .await
-            .unwrap()
-            .expect("seeded")
-            .token;
-        let plan = plan_fixture(PublishCondition::Replace {
-            token: token.as_str().to_owned(),
-        });
+        seed_meta(&store, "idx", 1, &seeded).await;
+        let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":2}".to_vec();
 
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: false });
-        assert_eq!(
-            store.read_plain(&index_meta_key("idx")).await.unwrap(),
-            Some(candidate)
-        );
+        assert_eq!(meta_bytes(&store, "idx").await, Some(candidate));
     }
 
     #[tokio::test]
-    async fn a_stale_token_conflicts_and_preserves_the_winner() {
+    async fn a_stale_head_conflicts_and_preserves_the_winner() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed(&store, &index_meta_key("idx"), &seeded).await;
-        let token = store
-            .read(&index_meta_key("idx"))
-            .await
-            .unwrap()
-            .expect("seeded")
-            .token;
-        // Another writer wins between the capture and this build's CAS.
+        seed_meta(&store, "idx", 1, &seeded).await;
+        // Another writer wins between the capture and this build's commit.
         let winner = b"{\"winner\":1}".to_vec();
-        let stored = store
-            .read(&index_meta_key("idx"))
-            .await
-            .unwrap()
-            .expect("seeded");
-        store
-            .compare_and_swap(&index_meta_key("idx"), &stored.token, &winner)
-            .await
-            .unwrap();
+        seed_meta(&store, "idx", 2, &winner).await;
 
-        let plan = plan_fixture(PublishCondition::Replace {
-            token: token.as_str().to_owned(),
-        });
+        let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":3}".to_vec();
         let (verdict, intent) = attempt_publication(&store, &plan, &candidate)
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
         // The winner is preserved and the condition never refreshed.
-        assert_eq!(
-            store.read_plain(&index_meta_key("idx")).await.unwrap(),
-            Some(winner)
-        );
+        assert_eq!(meta_bytes(&store, "idx").await, Some(winner));
         assert_eq!(
             intent.condition,
-            PublishCondition::Replace {
-                token: token.as_str().to_owned(),
-            }
+            PublishCondition::Replace { base_version: 1 }
         );
     }
 
@@ -659,17 +681,14 @@ mod tests {
     async fn a_create_condition_conflicts_with_an_existing_meta() {
         let store = ram_store();
         let existing = b"{\"existing\":1}".to_vec();
-        seed(&store, &index_meta_key("idx"), &existing).await;
+        seed_meta(&store, "idx", 1, &existing).await;
         let plan = plan_fixture(PublishCondition::CreateNew);
         let candidate = b"{\"meta\":4}".to_vec();
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
-        assert_eq!(
-            store.read_plain(&index_meta_key("idx")).await.unwrap(),
-            Some(existing)
-        );
+        assert_eq!(meta_bytes(&store, "idx").await, Some(existing));
     }
 
     /// A resume whose intent predates the call cannot turn a lost
@@ -689,7 +708,7 @@ mod tests {
         )
         .await;
         let foreign = b"{\"foreign\":1}".to_vec();
-        seed(&store, &index_meta_key(&plan.index_id), &foreign).await;
+        seed_meta(&store, &plan.index_id, 1, &foreign).await;
 
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
@@ -699,13 +718,7 @@ mod tests {
             "the history is unprovable: {verdict:?}"
         );
         // The foreign generation is preserved.
-        assert_eq!(
-            store
-                .read_plain(&index_meta_key(&plan.index_id))
-                .await
-                .unwrap(),
-            Some(foreign)
-        );
+        assert_eq!(meta_bytes(&store, &plan.index_id).await, Some(foreign));
     }
 
     #[tokio::test]
@@ -721,7 +734,7 @@ mod tests {
             &serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
         )
         .await;
-        seed(&store, &index_meta_key(&plan.index_id), &candidate).await;
+        seed_meta(&store, &plan.index_id, 1, &candidate).await;
 
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
@@ -741,17 +754,15 @@ mod tests {
     async fn reconcile_verdicts_cover_every_current_state() {
         let plan = plan_fixture(PublishCondition::CreateNew);
         let candidate = b"{\"meta\":8}".to_vec();
-        let key = index_meta_key(&plan.index_id);
         let intent = intent_for(&plan, &candidate);
         let fault = StoreError::Task("simulated fault".to_owned());
 
-        // Meta absent under a create condition: provably not landed — a
+        // Chain empty under a create condition: provably not landed — a
         // retryable failure, never a fake success.
         let store = ram_store();
         let err = reconcile_after_fault(
             &store,
             &plan,
-            &key,
             &intent,
             &candidate,
             candidate.len() as u64,
@@ -762,22 +773,19 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("provably did not land"), "{err}");
         assert!(
-            store.read_plain(&key).await.unwrap().is_none(),
+            meta_bytes(&store, &plan.index_id).await.is_none(),
             "nothing was written by reconciliation"
         );
 
-        // Meta absent under a replace condition: the token is dead, the
-        // attempt is a conflict that preserves the (empty) state.
-        let plan = plan_fixture(PublishCondition::Replace {
-            token: "gone".to_owned(),
-        });
+        // Chain empty under a replace condition: the captured head has
+        // vanished, the attempt is a conflict that preserves the (empty)
+        // state.
+        let plan = plan_fixture(PublishCondition::Replace { base_version: 7 });
         let intent = intent_for(&plan, &candidate);
-        let key = index_meta_key(&plan.index_id);
         let store = ram_store();
         let verdict = reconcile_after_fault(
             &store,
             &plan,
-            &key,
             &intent,
             &candidate,
             candidate.len() as u64,
@@ -787,7 +795,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
-        assert!(store.read_plain(&key).await.unwrap().is_none());
+        assert!(meta_bytes(&store, &plan.index_id).await.is_none());
 
         // A reconciliation read that cannot answer: unknown, not a
         // fabricated verdict.
@@ -795,7 +803,6 @@ mod tests {
         let verdict = reconcile_after_fault(
             &broken,
             &plan,
-            &key,
             &intent,
             &candidate,
             candidate.len() as u64,
@@ -828,11 +835,7 @@ mod tests {
         // The refusal surfaces as a stage failure naming the binding.
         assert!(format!("{err}").contains("binds candidate"), "{err}");
         assert!(
-            store
-                .read_plain(&index_meta_key(&plan.index_id))
-                .await
-                .unwrap()
-                .is_none(),
+            meta_bytes(&store, &plan.index_id).await.is_none(),
             "nothing was published"
         );
     }

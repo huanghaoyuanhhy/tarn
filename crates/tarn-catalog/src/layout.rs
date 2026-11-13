@@ -86,29 +86,18 @@ pub fn versions_prefix(tenant: &TenantId) -> String {
 /// Returns `None` for version 0, which no chain ever contains.
 #[must_use]
 pub fn version_key(tenant: &TenantId, version: u64) -> Option<String> {
-    if version == 0 {
-        return None;
-    }
-    Some(format!(
-        "{}{:020}.json",
-        versions_prefix(tenant),
-        u64::MAX - version
-    ))
+    tarn_core::chain::version_object_key(&versions_prefix(tenant), version)
 }
 
 /// Rebuild the version number of a chain key produced by [`version_key`].
 /// Only flat 20-digit names decode; anything else the listing picked up is
-/// not a chain version.
+/// not a chain version. The tenant prefix is not recoverable from a bare
+/// key, so the parse runs on the file name alone; head discovery uses the
+/// strict prefixed form.
 #[must_use]
 pub fn parse_version(key: &str) -> Option<u64> {
     let name = key.rsplit('/').next()?;
-    let encoded = name.strip_suffix(".json")?;
-    if encoded.len() != 20 || !encoded.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let encoded: u64 = encoded.parse().ok()?;
-    // Version 0 does not exist: `u64::MAX - 0` is reserved, not a key.
-    (encoded != u64::MAX).then_some(u64::MAX - encoded)
+    tarn_core::chain::parse_version_object("", name)
 }
 
 /// Rebuild the encoded key component of a retired per-entity record under

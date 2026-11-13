@@ -44,13 +44,15 @@ use tarn_storage::opendal::{ObjectStore, StoreError};
 use crate::resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 
 /// Plan record schema version. Changing the layout changes the version.
-pub const PLAN_SCHEMA_VERSION: u32 = 1;
+pub const PLAN_SCHEMA_VERSION: u32 = 2;
 
 /// The index plane's prefix in the shared Tarn-owned storage, beside the
 /// catalog's `_tarn/v1/catalog/` subtree, and the published-meta key the
 /// plan's CAS condition targets (TIDX design §9.4). Both live in
 /// `tarn-index::meta` so the query side derives the same key.
-pub use tarn_index::meta::{INDEXES_PREFIX, index_meta_key};
+pub use tarn_index::meta::{
+    INDEXES_PREFIX, index_meta_head_from_keys, index_meta_versions_prefix,
+};
 
 /// Object key of one build's immutable plan.
 #[must_use]
@@ -131,14 +133,16 @@ pub struct PlanRouting {
 }
 
 /// The publication precondition captured at build start (TIDX design
-/// §9.4): the index-meta token a successful publication must replace, or
-/// the explicit first-publication "object does not exist" condition.
+/// §9.4): the meta-chain head a successful publication must extend, or the
+/// explicit first-publication "chain is empty" condition.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum PublishCondition {
-    /// First publication: create the index meta only when absent.
+    /// First publication: create meta version 1 on an empty chain.
     CreateNew,
-    /// The index meta exists; publication must replace exactly this token.
-    Replace { token: String },
+    /// The chain head is `base_version`; publication creates exactly
+    /// `base_version + 1`. Never refreshed: a conflict is a verdict, not a
+    /// reason to re-derive the condition.
+    Replace { base_version: u64 },
 }
 
 /// The persisted build plan (index build design §4): one immutable JSON
@@ -390,7 +394,8 @@ impl std::fmt::Debug for Recovery {
 pub struct CapturedPlan {
     pub record: BuildPlanRecord,
     pub plan_key: String,
-    pub index_meta_key: String,
+    /// The index meta chain prefix the captured condition targets.
+    pub index_meta_versions: String,
 }
 
 /// The live catalog records matching a plan's binding, returned when the
@@ -468,11 +473,10 @@ impl<R: BuildResolver> IndexBuildService<R> {
         // index per mount path. Delete-and-recreate of the mount invalidates
         // the build through the revision gate regardless.
         let index_id = path.key_component();
-        let index_meta = index_meta_key(&index_id);
-        let publish_condition = match self.catalog.store().read(&index_meta).await? {
-            Some(stored) => PublishCondition::Replace {
-                token: stored.token.as_str().to_owned(),
-            },
+        let meta_versions = index_meta_versions_prefix(&index_id);
+        let keys = self.catalog.store().list(&meta_versions).await?;
+        let publish_condition = match index_meta_head_from_keys(&index_id, &keys) {
+            Some(base_version) => PublishCondition::Replace { base_version },
             None => PublishCondition::CreateNew,
         };
 
@@ -525,7 +529,7 @@ impl<R: BuildResolver> IndexBuildService<R> {
         Ok(CapturedPlan {
             record,
             plan_key: key,
-            index_meta_key: index_meta,
+            index_meta_versions: meta_versions,
         })
     }
 
