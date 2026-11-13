@@ -288,6 +288,7 @@ mod tests {
             .await
             .seed(&mounts.test_store(&SourceSpec::Ram).unwrap())
             .await;
+        catalog.init("epoch-test").await.unwrap();
         catalog
             .sources()
             .put(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)

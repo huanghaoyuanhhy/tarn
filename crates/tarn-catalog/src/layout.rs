@@ -2,22 +2,18 @@
 //!
 //! `_tarn/v1` is tarn's namespace in the shared storage: the catalog plane
 //! keeps its objects in the `_tarn/v1/catalog/` subtree, and the index plane
-//! sits beside it under its own prefix. One object per Source or Mount holds
-//! both the current state and the tombstone; there are no version objects,
-//! generation directories or a separate commit pointer.
-//!
-//! The version-chain layout lives beside this per-entity layout: one JSON
-//! snapshot per tenant under `tenants/<tenant>/versions/`, named
+//! sits beside it under its own prefix. The catalog's own state is one JSON
+//! snapshot per tenant version under `tenants/<tenant>/versions/`, named
 //! `{u64::MAX - version:020}.json` after Lance V2 so the lexicographically
 //! first key of an ascending listing is the newest version.
-
-use tarn_core::mount::MountPath;
-use tarn_core::source::SourceName;
+//!
+//! The retired per-entity keys (`catalog.json`, `sources/`) are kept only
+//! for legacy-layout detection: a store that still holds them is rejected
+//! loudly instead of silently served.
 
 pub const CATALOG_PREFIX: &str = "_tarn/v1";
 pub const CATALOG_DESCRIPTOR_KEY: &str = "_tarn/v1/catalog/catalog.json";
 pub const SOURCES_PREFIX: &str = "_tarn/v1/catalog/sources/";
-pub const MOUNTS_PREFIX: &str = "_tarn/v1/catalog/mounts/";
 
 /// Root of the per-tenant version chains.
 pub const TENANTS_PREFIX: &str = "_tarn/v1/catalog/tenants/";
@@ -115,22 +111,9 @@ pub fn parse_version(key: &str) -> Option<u64> {
     (encoded != u64::MAX).then_some(u64::MAX - encoded)
 }
 
-/// Object key of a Source record.
-#[must_use]
-pub fn source_key(name: &SourceName) -> String {
-    format!("{SOURCES_PREFIX}{}.json", name.key_component())
-}
-
-/// Object key of a Mount record.
-#[must_use]
-pub fn mount_key(path: &MountPath) -> String {
-    format!("{MOUNTS_PREFIX}{}.json", path.key_component())
-}
-
-/// Rebuild the encoded key component of an entity enumerated under
-/// `entity_prefix`. Only direct `<encoded>.json` objects are entities; nested
-/// keys from the previous layout, the catalog descriptor and the writer lock
-/// are ignored.
+/// Rebuild the encoded key component of a retired per-entity record under
+/// `entity_prefix`. Only direct `<encoded>.json` objects count; nested keys
+/// from older layouts are not records.
 #[must_use]
 pub fn parse_key(entity_prefix: &str, key: &str) -> Option<String> {
     let component = key.strip_prefix(entity_prefix)?.strip_suffix(".json")?;
@@ -220,52 +203,23 @@ mod tests {
     }
 
     #[test]
-    fn entity_keys_are_single_objects() {
-        let source = SourceName::new("s3-prod").unwrap();
-        let mount = MountPath::new("/finance/reports").unwrap();
-        assert_eq!(source_key(&source), "_tarn/v1/catalog/sources/s3-prod.json");
-        assert_eq!(
-            mount_key(&mount),
-            "_tarn/v1/catalog/mounts/%2Ffinance%2Freports.json"
-        );
+    fn legacy_record_keys_are_still_recognized_for_rejection() {
+        // The retired per-entity layout is detected, not served: init turns
+        // any of these objects into a loud LegacyLayout error.
         assert_eq!(CATALOG_DESCRIPTOR_KEY, "_tarn/v1/catalog/catalog.json");
-    }
-
-    #[test]
-    fn entity_keys_round_trip_through_listing() {
-        let source = SourceName::new("s3-prod").unwrap();
         assert_eq!(
-            parse_key(SOURCES_PREFIX, &source_key(&source)),
+            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/s3-prod.json"),
             Some("s3-prod".to_owned())
         );
-
-        let mount = MountPath::new("/finance/财务").unwrap();
-        assert_eq!(
-            parse_key(MOUNTS_PREFIX, &mount_key(&mount)),
-            Some("%2Ffinance%2F%E8%B4%A2%E5%8A%A1".to_owned())
-        );
-    }
-
-    #[test]
-    fn nested_and_foreign_keys_are_not_entities() {
-        // The previous layout nested a pointer and version objects under the
-        // entity directory; those keys are not single-object entities.
         assert_eq!(
             parse_key(
                 SOURCES_PREFIX,
                 "_tarn/v1/catalog/sources/s3-prod/current.json"
             ),
-            None
+            None,
+            "nested keys were never records"
         );
         assert_eq!(parse_key(SOURCES_PREFIX, CATALOG_DESCRIPTOR_KEY), None);
-        assert_eq!(
-            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/.writer.lock"),
-            None
-        );
-        assert_eq!(
-            parse_key(MOUNTS_PREFIX, "_tarn/v1/catalog/sources/s3-prod.json"),
-            None
-        );
         assert_eq!(
             parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/.json"),
             None

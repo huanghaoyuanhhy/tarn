@@ -21,7 +21,6 @@
 
 use std::sync::Arc;
 
-use tarn_catalog::layout::source_key;
 use tarn_catalog::repository::{Catalog, RepoError};
 use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
 use tarn_core::vault::Vault;
@@ -153,8 +152,6 @@ async fn repository_lifecycle_over_s3() {
     catalog.init("epoch-live").await.unwrap();
 
     let name = SourceName::new(format!("s3-live-{}", uuid::Uuid::new_v4().simple())).unwrap();
-    let key = source_key(&name);
-    let raw = ObjectStore::from_source_spec(&spec).unwrap();
 
     let created = catalog
         .sources()
@@ -179,10 +176,10 @@ async fn repository_lifecycle_over_s3() {
         catalog.sources().get(&name).await,
         Err(RepoError::NotFound)
     ));
-    let tombstone: serde_json::Value =
-        serde_json::from_slice(&raw.read(&key).await.unwrap().unwrap().bytes).unwrap();
-    assert!(tombstone["deleted_at"].is_number());
-    assert!(tombstone["spec"].is_null());
+    assert!(
+        catalog.sources().list().await.unwrap().is_empty(),
+        "deletion is absence from the snapshot, not a tombstone"
+    );
 
     let recreated = catalog
         .sources()
@@ -196,7 +193,7 @@ async fn repository_lifecycle_over_s3() {
 
 #[tokio::test]
 #[ignore = "requires a live S3-compatible endpoint"]
-async fn revision_defeats_aba_over_s3() {
+async fn recreate_after_delete_gets_a_fresh_revision() {
     let Some(spec) = spec_or_skip() else {
         return;
     };
@@ -204,31 +201,25 @@ async fn revision_defeats_aba_over_s3() {
     catalog.init("epoch-live").await.unwrap();
 
     let name = SourceName::new(format!("s3-aba-{}", uuid::Uuid::new_v4().simple())).unwrap();
-    let key = source_key(&name);
-    let raw = ObjectStore::from_source_spec(&spec).unwrap();
 
-    catalog
+    let first = catalog
         .sources()
         .put(&name, source_spec("bucket-a"), 100)
         .await
         .unwrap();
-    let stale = raw.read(&key).await.unwrap().unwrap();
-
     catalog.sources().delete(&name, 200).await.unwrap();
-    catalog
+    let recreated = catalog
         .sources()
-        .put(&name, source_spec("bucket-a"), 100)
+        .put(&name, source_spec("bucket-a"), 300)
         .await
         .unwrap();
 
-    let current = raw.read(&key).await.unwrap().unwrap();
-    assert_ne!(current.token, stale.token);
-    assert!(matches!(
-        raw.compare_and_swap(&key, &stale.token, b"stale").await,
-        Err(StoreError::ConditionNotMatch)
-    ));
+    // The identical spec came back, but the incarnation is new: revisions
+    // never repeat, so a stale reader cannot confuse the two.
+    assert!(recreated.created);
+    assert_ne!(recreated.entity.revision, first.entity.revision);
     assert_eq!(
-        catalog.sources().get(&name).await.unwrap().spec,
-        source_spec("bucket-a")
+        catalog.sources().get(&name).await.unwrap().revision,
+        recreated.entity.revision
     );
 }

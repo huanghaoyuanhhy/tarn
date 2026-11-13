@@ -11,6 +11,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tarn-core = { path = "../tarn-core" }
+tracing = "0.1"
 tarn-storage = { path = "../tarn-storage" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt"] }

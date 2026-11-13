@@ -1,77 +1,58 @@
-//! Entity repository: Source and Mount metadata as one object per entity.
+//! Entity repository over one tenant's version chain.
 //!
-//! Publication is a single conditional PUT: `create_new` for a new name and
-//! `compare_and_swap` for updates, deletes and recreations. Every write embeds
-//! a fresh random revision, so the bytes — and therefore the storage token —
-//! change even when the spec does not; a token captured before a
-//! delete/recreate can never match the new incarnation.
+//! Every read resolves the tenant's current snapshot ([`crate::head`]) and
+//! every write is a submit loop: apply the intent to the head snapshot and
+//! atomically create the next version object. The create is the only
+//! serialization point — a losing writer never overwrites anything, it
+//! re-reads the head, replays its intent onto the winner's snapshot and
+//! retries. After a successful create the writer asserts it landed on the
+//! head (a slot can re-open under compaction) and compacts the chain,
+//! retaining a bounded window of recent versions.
+//!
+//! There are no tombstones: a delete removes the entity from the next
+//! snapshot, and the delete/recreate race of the per-entity record model is
+//! gone — both operations are ordered by the version chain.
 //!
 //! Source static credentials are sealed through the credentials vault
-//! ([`tarn_core::vault`]) in the encode path and unsealed in the decode path,
-//! so the store never holds plaintext secrets while every reader of records
-//! in memory sees them.
+//! ([`tarn_core::vault`]) when a snapshot is encoded and unsealed when it is
+//! decoded, with the tenant and source bound into the associated data, so
+//! the store never holds plaintext secrets and a sealed blob cannot be
+//! replayed across tenants.
 //!
-//! There is no version history, generation or commit pointer in the entity
-//! object. History and audit, if required, belong to separate append-only
-//! systems and never sit on the read path.
+//! History and audit are deliberately not part of the chain. An append-only
+//! event stream, if required, is a separate system that never sits on the
+//! read path.
 
-use std::marker::PhantomData;
+use std::sync::Arc;
 
-use serde::{Serialize, de::DeserializeOwned};
-use tarn_core::source::{Credentials, SourceName, SourceSpec};
+use tarn_core::mount::{MountPath, MountSpec};
+use tarn_core::source::{SourceName, SourceSpec};
 use tarn_core::vault::{Vault, VaultError};
-
-use crate::layout::{CATALOG_DESCRIPTOR_KEY, SOURCES_PREFIX, parse_key, source_key};
-use crate::model::{
-    CATALOG_DESCRIPTOR_SCHEMA_VERSION, CatalogDescriptor, ENTITY_RECORD_SCHEMA_VERSION,
-    EntityRecord,
-};
 use tarn_storage::opendal::{ObjectStore, StoreError};
+use tokio::sync::Mutex;
 
-mod mount;
+use crate::head;
+use crate::layout::{
+    CATALOG_DESCRIPTOR_KEY, SOURCES_PREFIX, TenantId, parse_key, parse_version, version_key,
+    versions_prefix,
+};
+use crate::snapshot::{CatalogSnapshot, EntityEntry};
 
-pub use mount::{MountEntity, MountRepository};
+/// Re-read/re-submit attempts before giving up with [`RepoError::Conflict`].
+const MAX_SUBMIT_ATTEMPTS: usize = 32;
 
-pub const SOURCE_ENTITY: &str = "source";
+/// Chain versions a successful commit retains. Older versions are deleted by
+/// the committing writer; retention must exceed the freshest reader's
+/// probe window, and every read falls back to discovery when its window was
+/// trimmed underneath it.
+const RETAINED_VERSIONS: usize = 8;
 
-/// Re-read/compare-and-swap attempts before giving up with [`RepoError::Conflict`].
-const MAX_CAS_ATTEMPTS: usize = 32;
-
-/// Binds a spec type to the entity kind that persists it.
-pub(crate) trait EntityKind: 'static {
-    /// Record envelope schema version.
-    const SCHEMA_VERSION: u32;
-    /// Entity tag written into every record (e.g. `"source"`).
-    const ENTITY: &'static str;
-    /// The business state carried by an active record.
-    type Spec: Clone + PartialEq + Serialize + DeserializeOwned;
-
-    /// Validate business rules before a record is written or accepted.
-    ///
-    /// # Errors
-    /// Returns a description of the invalid spec.
-    fn validate_spec(spec: &Self::Spec) -> Result<(), String>;
-
-    /// Map a spec into its stored form right before encoding (seal secrets).
-    /// Identity for specs that carry no secrets.
-    ///
-    /// # Errors
-    /// Returns `RepoError` when the spec cannot be sealed.
-    fn seal_spec(spec: Self::Spec, _vault: &Vault, _key: &str) -> Result<Self::Spec, RepoError> {
-        Ok(spec)
-    }
-
-    /// Reverse of [`EntityKind::seal_spec`], applied right after decoding.
-    ///
-    /// # Errors
-    /// Returns `RepoError` when the stored secrets cannot be unsealed.
-    fn unseal_spec(spec: Self::Spec, _vault: &Vault, _key: &str) -> Result<Self::Spec, RepoError> {
-        Ok(spec)
-    }
+/// The tenant every request resolves to until multi-tenancy lands. The
+/// submit and resolve paths take a tenant from day one; the facades below
+/// pin the default until the HTTP layer learns tenants.
+fn request_tenant() -> TenantId {
+    TenantId::default_tenant()
 }
-
-/// The on-disk record of one Source incarnation.
-pub type SourceRecord = EntityRecord<SourceSpec>;
 
 /// Result of an upsert: the published entity plus whether this call created
 /// (or recreated) the incarnation.
@@ -81,23 +62,21 @@ pub struct PutOutcome<E> {
     pub created: bool,
 }
 
-/// Result of a generic upsert over the raw record.
-pub(crate) struct RecordOutcome<R> {
-    pub(crate) record: R,
-    pub(crate) created: bool,
-}
-
-/// One active entity found by a catalog listing.
-pub(crate) struct ListedRecord<S> {
-    pub(crate) key_component: String,
-    pub(crate) record: EntityRecord<S>,
-}
-
 /// The published state of a Source, as returned by reads and writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceEntity {
     pub name: SourceName,
     pub spec: SourceSpec,
+    pub revision: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// The published state of a Mount, as returned by reads and writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountEntity {
+    pub path: MountPath,
+    pub spec: MountSpec,
     pub revision: String,
     pub created_at: u64,
     pub updated_at: u64,
@@ -115,6 +94,10 @@ pub enum RepoError {
     Corrupt { key: String, detail: String },
     #[error("catalog record could not be encoded: {0}")]
     Encode(String),
+    #[error(
+        "catalog uses the retired per-entity record layout; no automatic migration is provided"
+    )]
+    LegacyLayout,
     #[error("credentials vault: {0}")]
     Vault(#[from] VaultError),
     #[error("entity spec is invalid: {0}")]
@@ -125,534 +108,507 @@ pub enum RepoError {
     Store(#[from] StoreError),
 }
 
-/// Marks [`SourceSpec`] records as the Source entity.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct SourceKind;
+/// A change to apply to the head snapshot. Intents are replayable: the
+/// submit loop applies the same intent onto whichever snapshot is the head
+/// when its turn comes.
+#[derive(Clone, Debug)]
+enum Intent {
+    UpsertSource { name: String, spec: SourceSpec },
+    DeleteSource { name: String },
+    UpsertMount { path: String, spec: MountSpec },
+    DeleteMount { path: String },
+}
 
-impl EntityKind for SourceKind {
-    const SCHEMA_VERSION: u32 = ENTITY_RECORD_SCHEMA_VERSION;
-    const ENTITY: &'static str = SOURCE_ENTITY;
-    type Spec = SourceSpec;
+/// What applying one intent produced.
+struct Applied {
+    /// The snapshot to commit — or the unchanged head for a no-op.
+    snapshot: Arc<CatalogSnapshot>,
+    /// Whether a new version must be created.
+    changed: bool,
+    /// For upserts: whether the entity came into existence with this apply.
+    created: bool,
+}
 
-    fn validate_spec(spec: &SourceSpec) -> Result<(), String> {
-        spec.validate().map_err(|err| err.to_string())
-    }
-
-    fn seal_spec(spec: SourceSpec, vault: &Vault, key: &str) -> Result<SourceSpec, RepoError> {
-        seal_source_credentials(vault, &record_source_name(key)?, spec)
-    }
-
-    fn unseal_spec(spec: SourceSpec, vault: &Vault, key: &str) -> Result<SourceSpec, RepoError> {
-        unseal_source_credentials(vault, &record_source_name(key)?, spec)
+/// Insert or replace one entity in a snapshot map (`PUT` semantics):
+/// identical spec is a no-op, an update keeps the entity's birthday, a
+/// create starts one. Returns `(changed, created)`.
+fn upsert_entry<S: PartialEq>(
+    map: &mut std::collections::BTreeMap<String, EntityEntry<S>>,
+    key: &str,
+    spec: S,
+    now: u64,
+    validate: impl Fn(&S) -> Result<(), String>,
+) -> Result<(bool, bool), RepoError> {
+    validate(&spec).map_err(RepoError::InvalidSpec)?;
+    match map.get(key) {
+        Some(entry) if entry.spec == spec => Ok((false, false)),
+        Some(entry) => {
+            let created_at = entry.created_at;
+            map.insert(
+                key.to_owned(),
+                EntityEntry {
+                    revision: new_revision(),
+                    created_at,
+                    updated_at: now,
+                    spec,
+                },
+            );
+            Ok((true, false))
+        }
+        None => {
+            map.insert(
+                key.to_owned(),
+                EntityEntry {
+                    revision: new_revision(),
+                    created_at: now,
+                    updated_at: now,
+                    spec,
+                },
+            );
+            Ok((true, true))
+        }
     }
 }
 
-/// Read/commit access to one entity kind's metadata over an [`ObjectStore`].
-pub(crate) struct EntityRepository<K: EntityKind> {
+/// Apply one intent onto a snapshot. Validation and existence errors are
+/// terminal — the submit loop must not retry them, because rebasing can only
+/// change them by racing reality. A changed snapshot commits as the next
+/// version, so its `version` field is advanced here, keeping the body
+/// consistent with the key it will be stored under.
+fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<Applied, RepoError> {
+    let next_version = head
+        .version
+        .checked_add(1)
+        .ok_or_else(|| RepoError::Corrupt {
+            key: String::new(),
+            detail: "version chain is exhausted".into(),
+        })?;
+    let mut snapshot = head.clone();
+    let (changed, created) = match intent {
+        Intent::UpsertSource { name, spec } => {
+            upsert_entry(&mut snapshot.sources, name, spec.clone(), now, |spec| {
+                spec.validate().map_err(|err| err.to_string())
+            })?
+        }
+        Intent::UpsertMount { path, spec } => {
+            upsert_entry(&mut snapshot.mounts, path, spec.clone(), now, |spec| {
+                spec.validate().map_err(|err| err.to_string())
+            })?
+        }
+        Intent::DeleteSource { name } => {
+            if snapshot.sources.remove(name.as_str()).is_none() {
+                return Err(RepoError::NotFound);
+            }
+            (true, false)
+        }
+        Intent::DeleteMount { path } => {
+            if snapshot.mounts.remove(path.as_str()).is_none() {
+                return Err(RepoError::NotFound);
+            }
+            (true, false)
+        }
+    };
+    if !changed {
+        return Ok(Applied {
+            snapshot: Arc::new(head.clone()),
+            changed: false,
+            created: false,
+        });
+    }
+    snapshot.version = next_version;
+    Ok(Applied {
+        snapshot: Arc::new(snapshot),
+        changed: true,
+        created,
+    })
+}
+
+/// Shared state of one catalog: the store, the vault and the freshest
+/// snapshot this process has resolved.
+struct CatalogState {
     store: ObjectStore,
     vault: Vault,
-    _kind: PhantomData<K>,
+    /// `(version, snapshot)` of the newest resolved head. Probing keeps it
+    /// honest; a stale entry costs one extra refresh, never a wrong answer.
+    cache: Mutex<Option<(u64, Arc<CatalogSnapshot>)>>,
 }
 
-impl<K> EntityRepository<K>
-where
-    K: EntityKind,
-{
-    fn new(store: ObjectStore, vault: Vault) -> Self {
-        Self {
-            store,
-            vault,
-            _kind: PhantomData,
+impl CatalogState {
+    /// Resolve the tenant's current snapshot through the freshness probe,
+    /// admitting the result into the cache.
+    async fn current(&self, tenant: &TenantId) -> Result<Arc<CatalogSnapshot>, RepoError> {
+        let cached = self.cache.lock().await.clone();
+        let snapshot = head::resolve(&self.store, tenant, &self.vault, cached).await?;
+        self.cache_admit(snapshot.version, Arc::clone(&snapshot))
+            .await;
+        Ok(snapshot)
+    }
+
+    /// Admit a resolved snapshot unless the cache already holds a newer one
+    /// (a slower writer must not un-commit a faster one's visibility).
+    async fn cache_admit(&self, version: u64, snapshot: Arc<CatalogSnapshot>) {
+        let mut guard = self.cache.lock().await;
+        if guard.as_ref().is_none_or(|(cached, _)| *cached < version) {
+            *guard = Some((version, snapshot));
         }
     }
 
-    /// Direct store access for tests (raw record inspection, CAS races).
-    #[cfg(test)]
-    pub(crate) fn store(&self) -> &ObjectStore {
-        &self.store
-    }
-
-    /// Ensure the catalog descriptor exists and is a supported schema version.
-    /// Concurrent initialization races on an atomic create; the winner's
-    /// descriptor is validated by the loser and returned to both.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or an unsupported existing
-    /// descriptor; the caller must not write metadata afterwards.
-    pub(crate) async fn init_catalog(&self, epoch: &str) -> Result<CatalogDescriptor, RepoError> {
-        let descriptor = CatalogDescriptor::new(epoch);
-        let bytes = encode_json(CATALOG_DESCRIPTOR_KEY, &descriptor)?;
-        match self.store.create_new(CATALOG_DESCRIPTOR_KEY, &bytes).await {
-            Ok(()) => Ok(descriptor),
-            Err(StoreError::ConditionNotMatch) => {
-                let stored = self
-                    .store
-                    .read_plain(CATALOG_DESCRIPTOR_KEY)
-                    .await?
-                    .ok_or_else(|| RepoError::Corrupt {
-                        key: CATALOG_DESCRIPTOR_KEY.into(),
-                        detail: "descriptor vanished after a create race".into(),
-                    })?;
-                let existing: CatalogDescriptor = decode_json(CATALOG_DESCRIPTOR_KEY, &stored)?;
-                if existing.schema_version != CATALOG_DESCRIPTOR_SCHEMA_VERSION {
-                    return Err(RepoError::UnsupportedSchema(existing.schema_version));
-                }
-                Ok(existing)
-            }
-            Err(err) => Err(err.into()),
-        }
-    }
-
-    /// Read the published record of one entity.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` for a missing or tombstoned entity.
-    pub(crate) async fn get_record(&self, key: &str) -> Result<EntityRecord<K::Spec>, RepoError> {
-        let Some(bytes) = self.store.read_plain(key).await? else {
-            return Err(RepoError::NotFound);
-        };
-        let record = decode_record::<K>(key, &bytes, &self.vault)?;
-        if record.is_deleted() {
-            return Err(RepoError::NotFound);
-        }
-        Ok(record)
-    }
-
-    /// Enumerate the active entities under `entity_prefix`.
-    ///
-    /// The result is an eventually consistent snapshot per entity: each listed
-    /// entity reflects one committed state at some point during the call, and
-    /// entities committed or deleted concurrently may appear or disappear
-    /// relative to each other.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or when a listed record fails
-    /// validation.
-    pub(crate) async fn list_records(
+    /// Submit one intent: apply it onto the head and atomically create the
+    /// next version, rebasing on every lost race until the create wins and
+    /// the writer is the head.
+    async fn submit(
         &self,
-        entity_prefix: &str,
-    ) -> Result<Vec<ListedRecord<K::Spec>>, RepoError> {
-        let mut listed = Vec::new();
-        for key in self.store.list(entity_prefix).await? {
-            let Some(key_component) = parse_key(entity_prefix, &key) else {
-                continue;
-            };
-            // Re-read the object: it may have changed since the listing.
-            let Some(bytes) = self.store.read_plain(&key).await? else {
-                continue;
-            };
-            let record = decode_record::<K>(&key, &bytes, &self.vault)?;
-            if record.is_deleted() {
-                continue;
-            }
-            listed.push(ListedRecord {
-                key_component,
-                record,
-            });
-        }
-        Ok(listed)
-    }
-
-    /// Register or update an entity (`PUT` semantics): create when absent,
-    /// replace the record when active, recreate when tombstoned.
-    /// Re-publishing the identical spec is a no-op.
-    ///
-    /// # Errors
-    /// Returns `RepoError::InvalidSpec` before any write when the spec is
-    /// invalid, and `RepoError::Conflict` when concurrent writers keep winning
-    /// the race.
-    pub(crate) async fn put_record(
-        &self,
-        key: &str,
-        spec: K::Spec,
+        tenant: &TenantId,
+        intent: Intent,
         now: u64,
-    ) -> Result<RecordOutcome<EntityRecord<K::Spec>>, RepoError> {
-        K::validate_spec(&spec).map_err(RepoError::InvalidSpec)?;
-
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            match self.store.read(key).await? {
-                None => {
-                    let record = EntityRecord::active(
-                        K::SCHEMA_VERSION,
-                        K::ENTITY,
-                        new_revision(),
-                        now,
-                        now,
-                        spec.clone(),
-                    );
-                    match self
-                        .store
-                        .create_new(key, &encode_record::<K>(&self.vault, key, &record)?)
-                        .await
-                    {
-                        Ok(()) => {
-                            return Ok(RecordOutcome {
-                                record,
-                                created: true,
-                            });
-                        }
-                        Err(StoreError::ConditionNotMatch) => {}
-                        Err(err) => return Err(err.into()),
-                    }
-                }
-                Some(stored) => {
-                    let current = decode_record::<K>(key, &stored.bytes, &self.vault)?;
-                    if !current.is_deleted() && current.spec.as_ref() == Some(&spec) {
-                        return Ok(RecordOutcome {
-                            record: current,
-                            created: false,
-                        });
-                    }
-                    let created = current.is_deleted();
-                    let created_at = if created { now } else { current.created_at };
-                    let record = EntityRecord::active(
-                        K::SCHEMA_VERSION,
-                        K::ENTITY,
-                        new_revision(),
-                        created_at,
-                        now,
-                        spec.clone(),
-                    );
-                    match self
-                        .store
-                        .compare_and_swap(
-                            key,
-                            &stored.token,
-                            &encode_record::<K>(&self.vault, key, &record)?,
-                        )
-                        .await
-                    {
-                        Ok(()) => return Ok(RecordOutcome { record, created }),
-                        Err(StoreError::ConditionNotMatch) => {}
-                        Err(err) => return Err(err.into()),
-                    }
-                }
+    ) -> Result<Applied, RepoError> {
+        for _ in 0..MAX_SUBMIT_ATTEMPTS {
+            let head_snapshot = self.current(tenant).await?;
+            let applied = apply_intent(&head_snapshot, &intent, now)?;
+            if !applied.changed {
+                return Ok(applied);
             }
-            // Give a competing writer a chance instead of starving it in a
-            // tight read/CAS loop.
-            tokio::task::yield_now().await;
-        }
-        Err(RepoError::Conflict {
-            attempts: MAX_CAS_ATTEMPTS,
-        })
-    }
-
-    /// Delete an entity by replacing its record with a tombstone. The
-    /// tombstone keeps the key, clears the spec (and any credentials) and is
-    /// retained; there is no automatic tombstone garbage collection.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` when the entity is missing or already
-    /// deleted, `RepoError::Conflict` when the race cannot be won.
-    pub(crate) async fn delete_record(&self, key: &str, now: u64) -> Result<(), RepoError> {
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            let Some(stored) = self.store.read(key).await? else {
-                return Err(RepoError::NotFound);
+            let Some(next_version) = head_snapshot.version.checked_add(1) else {
+                return Err(RepoError::Corrupt {
+                    key: versions_prefix(tenant),
+                    detail: "version chain is exhausted".into(),
+                });
             };
-            let current = decode_record::<K>(key, &stored.bytes, &self.vault)?;
-            if current.is_deleted() {
-                return Err(RepoError::NotFound);
-            }
-            let tombstone: EntityRecord<K::Spec> = EntityRecord::tombstone(
-                K::SCHEMA_VERSION,
-                K::ENTITY,
-                new_revision(),
-                current.created_at,
-                now,
-                now,
-            );
-            match self
-                .store
-                .compare_and_swap(
-                    key,
-                    &stored.token,
-                    &encode_record::<K>(&self.vault, key, &tombstone)?,
-                )
-                .await
-            {
-                Ok(()) => return Ok(()),
+            let Some(key) = version_key(tenant, next_version) else {
+                return Err(RepoError::Corrupt {
+                    key: versions_prefix(tenant),
+                    detail: "version chain is exhausted".into(),
+                });
+            };
+            let bytes = applied.snapshot.encode(&self.vault, tenant)?;
+            match self.store.create_new(&key, &bytes).await {
+                Ok(()) => {
+                    // Head assertion and compaction scan in one listing.
+                    let keys = self.store.list(&versions_prefix(tenant)).await?;
+                    let versions: Vec<u64> =
+                        keys.iter().filter_map(|key| parse_version(key)).collect();
+                    if versions.iter().max() == Some(&next_version) {
+                        self.compact(tenant, versions).await;
+                        self.cache_admit(next_version, Arc::clone(&applied.snapshot))
+                            .await;
+                        return Ok(applied);
+                    }
+                    // Below-head landing: our slot had been opened by
+                    // compaction while the chain moved past it. The object is
+                    // invisible to every reader (discovery takes the max), so
+                    // abandoning it is safe; rebase and try again.
+                    self.store.delete(&key).await?;
+                }
                 Err(StoreError::ConditionNotMatch) => {}
                 Err(err) => return Err(err.into()),
             }
+            // Give a competing writer a chance instead of starving it in a
+            // tight resolve/create loop.
             tokio::task::yield_now().await;
         }
         Err(RepoError::Conflict {
-            attempts: MAX_CAS_ATTEMPTS,
+            attempts: MAX_SUBMIT_ATTEMPTS,
         })
     }
-}
 
-/// Mint the next record revision. The value is opaque — compared for equality
-/// and never parsed — but it uses the canonical hyphenated UUID form so catalog
-/// records, build plans and index identities share one textual spelling.
-fn new_revision() -> String {
-    uuid::Uuid::new_v4().to_string()
-}
-
-fn encode_json<T: Serialize>(key: &str, value: &T) -> Result<Vec<u8>, RepoError> {
-    serde_json::to_vec(value).map_err(|err| RepoError::Encode(format!("{key}: {err}")))
-}
-
-fn decode_json<T: DeserializeOwned>(key: &str, bytes: &[u8]) -> Result<T, RepoError> {
-    serde_json::from_slice(bytes).map_err(|err| RepoError::Corrupt {
-        key: key.to_owned(),
-        detail: err.to_string(),
-    })
-}
-
-/// Encode a record with its spec sealed for storage. The record passed in
-/// keeps its plaintext spec: only the encoded bytes carry sealed secrets, so
-/// every in-memory consumer — including the entity returned from a write —
-/// sees credentials.
-fn encode_record<K: EntityKind>(
-    vault: &Vault,
-    key: &str,
-    record: &EntityRecord<K::Spec>,
-) -> Result<Vec<u8>, RepoError> {
-    let spec = match &record.spec {
-        Some(spec) => Some(K::seal_spec(spec.clone(), vault, key)?),
-        None => None,
-    };
-    let stored = EntityRecord {
-        schema_version: record.schema_version,
-        entity: record.entity.clone(),
-        revision: record.revision.clone(),
-        created_at: record.created_at,
-        updated_at: record.updated_at,
-        deleted_at: record.deleted_at,
-        spec,
-    };
-    encode_json(key, &stored)
-}
-
-fn decode_record<K: EntityKind>(
-    key: &str,
-    bytes: &[u8],
-    vault: &Vault,
-) -> Result<EntityRecord<K::Spec>, RepoError> {
-    let mut record: EntityRecord<K::Spec> = decode_json(key, bytes)?;
-    record
-        .validate(K::SCHEMA_VERSION, K::ENTITY)
-        .map_err(|detail| RepoError::Corrupt {
-            key: key.to_owned(),
-            detail,
-        })?;
-    if let Some(spec) = record.spec.as_ref() {
-        K::validate_spec(spec).map_err(|detail| RepoError::Corrupt {
-            key: key.to_owned(),
-            detail: format!("stored spec is invalid: {detail}"),
-        })?;
-    }
-    if let Some(spec) = record.spec.take() {
-        record.spec = Some(K::unseal_spec(spec, vault, key)?);
-    }
-    Ok(record)
-}
-
-/// Rebuild the Source name from a record key. The name — not the layout's key
-/// string — binds sealed blobs as associated data, so a layout migration does
-/// not invalidate existing ciphertext.
-fn record_source_name(key: &str) -> Result<SourceName, RepoError> {
-    let component = key
-        .strip_prefix(SOURCES_PREFIX)
-        .and_then(|rest| rest.strip_suffix(".json"))
-        .ok_or_else(|| RepoError::Corrupt {
-            key: key.to_owned(),
-            detail: "source record key is outside the sources layout".into(),
-        })?;
-    SourceName::from_key_component(component).map_err(|_| RepoError::Corrupt {
-        key: key.to_owned(),
-        detail: "source record key is not a valid source name".into(),
-    })
-}
-
-/// Associated data binding a sealed credential blob to its Source, so a blob
-/// cannot be replayed under another Source's record.
-fn credentials_aad(name: &SourceName) -> String {
-    format!("source/{name}/cred")
-}
-
-/// Replace static credentials with their sealed form before a record is
-/// stored. Specs without static credentials — and every spec when no
-/// encrypting vault is configured — pass through unchanged.
-fn seal_source_credentials(
-    vault: &Vault,
-    name: &SourceName,
-    spec: SourceSpec,
-) -> Result<SourceSpec, RepoError> {
-    let SourceSpec::S3(mut config) = spec else {
-        return Ok(spec);
-    };
-    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
-    config.cred = match cred {
-        cred @ Credentials::Static { .. } if vault.is_encrypting() => {
-            let plaintext =
-                serde_json::to_vec(&cred).map_err(|err| RepoError::Encode(format!("{err}")))?;
-            let blob = vault.seal(&plaintext, &credentials_aad(name))?;
-            Credentials::Sealed { blob }
+    /// Delete the versions beyond the retention window. Never touches the
+    /// head (the caller just committed it); a failed delete only leaves a
+    /// longer chain for the next commit to trim.
+    async fn compact(&self, tenant: &TenantId, mut versions: Vec<u64>) {
+        versions.sort_unstable_by(|a, b| b.cmp(a));
+        for version in versions.into_iter().skip(RETAINED_VERSIONS) {
+            let Some(key) = version_key(tenant, version) else {
+                continue;
+            };
+            if let Err(err) = self.store.delete(&key).await {
+                tracing::warn!(
+                    tenant = %tenant,
+                    version,
+                    %err,
+                    "chain compaction delete failed; a later commit retries it"
+                );
+            }
         }
-        cred => cred,
-    };
-    Ok(SourceSpec::S3(config))
-}
+    }
 
-/// Restore static credentials from their sealed form after a record is read.
-/// Records written without a vault keep their plaintext credentials, so a
-/// vault can be introduced over existing catalogs.
-fn unseal_source_credentials(
-    vault: &Vault,
-    name: &SourceName,
-    spec: SourceSpec,
-) -> Result<SourceSpec, RepoError> {
-    let SourceSpec::S3(mut config) = spec else {
-        return Ok(spec);
-    };
-    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
-    config.cred = match cred {
-        Credentials::Sealed { blob } => {
-            let plaintext = vault.unseal(&blob, &credentials_aad(name))?;
-            serde_json::from_slice(&plaintext).map_err(|err| RepoError::Corrupt {
-                key: source_key(name),
-                detail: format!("sealed credentials do not decode: {err}"),
-            })?
+    /// Whether the store still holds the retired per-entity layout.
+    async fn legacy_layout_present(&self) -> Result<bool, StoreError> {
+        if self
+            .store
+            .read_plain(CATALOG_DESCRIPTOR_KEY)
+            .await?
+            .is_some()
+        {
+            return Ok(true);
         }
-        cred => cred,
-    };
-    Ok(SourceSpec::S3(config))
+        Ok(self
+            .store
+            .list(SOURCES_PREFIX)
+            .await?
+            .iter()
+            .any(|key| parse_key(SOURCES_PREFIX, key).is_some()))
+    }
 }
 
 /// Read/commit access to Source metadata over an [`ObjectStore`].
-pub struct SourceRepository(EntityRepository<SourceKind>);
+#[derive(Clone)]
+pub struct SourceRepository {
+    state: Arc<CatalogState>,
+}
 
 impl SourceRepository {
-    #[must_use]
-    pub fn new(store: ObjectStore, vault: Vault) -> Self {
-        Self(EntityRepository::new(store, vault))
-    }
-
-    /// Direct store access for tests (raw record inspection, CAS races).
-    #[cfg(test)]
-    pub(crate) fn store(&self) -> &ObjectStore {
-        self.0.store()
-    }
-
     /// Read the published state of a Source.
     ///
     /// # Errors
-    /// Returns `RepoError::NotFound` for a missing or tombstoned Source.
+    /// Returns `RepoError::NotFound` for a Source absent from the current
+    /// snapshot.
     pub async fn get(&self, name: &SourceName) -> Result<SourceEntity, RepoError> {
-        let record = self.0.get_record(&source_key(name)).await?;
-        entity_from(name.clone(), record)
+        let snapshot = self.state.current(&request_tenant()).await?;
+        let entry = snapshot
+            .sources
+            .get(name.as_str())
+            .ok_or(RepoError::NotFound)?;
+        Ok(source_entity(name, entry))
     }
 
-    /// List all active Sources, ordered by name. Read-only: unlike [`Self::get`],
-    /// no backend connectivity probe runs.
+    /// List all active Sources, ordered by name (the snapshot's map is
+    /// ordered). Read-only: unlike [`Self::get`], no backend connectivity
+    /// probe runs.
     ///
     /// # Errors
-    /// Returns `RepoError` on store failures or when a listed record fails
-    /// validation.
+    /// Returns `RepoError` on store failures or when the snapshot fails to
+    /// decode.
     pub async fn list(&self) -> Result<Vec<SourceEntity>, RepoError> {
-        let listed = self.0.list_records(SOURCES_PREFIX).await?;
-        let mut entities = listed
-            .into_iter()
-            .map(|listed| {
-                let name = SourceName::from_key_component(&listed.key_component).map_err(|_| {
-                    RepoError::Corrupt {
-                        key: format!("{SOURCES_PREFIX}{}.json", listed.key_component),
-                        detail: "listed source key component is not a valid source name".into(),
-                    }
+        let snapshot = self.state.current(&request_tenant()).await?;
+        snapshot
+            .sources
+            .iter()
+            .map(|(name, entry)| {
+                let name = SourceName::new(name).map_err(|_| RepoError::Corrupt {
+                    key: name.clone(),
+                    detail: "snapshot source key is not a valid source name".into(),
                 })?;
-                entity_from(name, listed.record)
+                Ok(source_entity(&name, entry))
             })
-            .collect::<Result<Vec<_>, RepoError>>()?;
-        entities.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entities)
+            .collect()
     }
 
-    /// Register or update a Source (`PUT` semantics): create when absent,
-    /// replace the record when active, recreate when tombstoned.
-    /// Re-publishing the identical spec is a no-op.
+    /// Register or update a Source (`PUT` semantics): create when absent
+    /// from the snapshot, replace when present with a different spec.
+    /// Re-publishing the identical spec is a no-op that commits nothing.
     ///
     /// # Errors
     /// Returns `RepoError::InvalidSpec` before any write when the spec is
-    /// invalid, and `RepoError::Conflict` when concurrent writers keep winning
-    /// the race.
+    /// invalid, and `RepoError::Conflict` when concurrent writers keep
+    /// winning the race.
     pub async fn put(
         &self,
         name: &SourceName,
         spec: SourceSpec,
         now: u64,
     ) -> Result<PutOutcome<SourceEntity>, RepoError> {
-        let outcome = self.0.put_record(&source_key(name), spec, now).await?;
+        let applied = self
+            .state
+            .submit(
+                &request_tenant(),
+                Intent::UpsertSource {
+                    name: name.to_string(),
+                    spec,
+                },
+                now,
+            )
+            .await?;
+        let entry = snapshot_entry(applied.snapshot.sources.get(name.as_str()), name.as_str())?;
         Ok(PutOutcome {
-            entity: entity_from(name.clone(), outcome.record)?,
-            created: outcome.created,
+            entity: source_entity(name, entry),
+            created: applied.created,
         })
     }
 
-    /// Delete a Source by replacing its record with a tombstone.
+    /// Delete a Source: it disappears from the next snapshot.
     ///
     /// # Errors
-    /// Returns `RepoError::NotFound` when the Source is missing or already
-    /// deleted, `RepoError::Conflict` when the race cannot be won.
+    /// Returns `RepoError::NotFound` when the Source is absent,
+    /// `RepoError::Conflict` when the race cannot be won.
     pub async fn delete(&self, name: &SourceName, now: u64) -> Result<(), RepoError> {
-        self.0.delete_record(&source_key(name), now).await
+        self.state
+            .submit(
+                &request_tenant(),
+                Intent::DeleteSource {
+                    name: name.to_string(),
+                },
+                now,
+            )
+            .await
+            .map(|_| ())
     }
 }
 
-fn entity_from(name: SourceName, record: SourceRecord) -> Result<SourceEntity, RepoError> {
-    let spec = record.spec.ok_or_else(|| RepoError::Corrupt {
-        key: source_key(&name),
-        detail: "active record is missing its spec".into(),
-    })?;
-    Ok(SourceEntity {
-        name,
-        spec,
-        revision: record.revision,
-        created_at: record.created_at,
-        updated_at: record.updated_at,
+/// Read/commit access to Mount metadata over an [`ObjectStore`].
+#[derive(Clone)]
+pub struct MountRepository {
+    state: Arc<CatalogState>,
+}
+
+impl MountRepository {
+    /// Read the published state of a Mount.
+    ///
+    /// # Errors
+    /// Returns `RepoError::NotFound` for a Mount absent from the current
+    /// snapshot.
+    pub async fn get(&self, path: &MountPath) -> Result<MountEntity, RepoError> {
+        let snapshot = self.state.current(&request_tenant()).await?;
+        let entry = snapshot
+            .mounts
+            .get(path.as_str())
+            .ok_or(RepoError::NotFound)?;
+        Ok(mount_entity(path, entry))
+    }
+
+    /// List all active Mounts, ordered by logical path.
+    ///
+    /// # Errors
+    /// Returns `RepoError` on store failures or when the snapshot fails to
+    /// decode.
+    pub async fn list(&self) -> Result<Vec<MountEntity>, RepoError> {
+        let snapshot = self.state.current(&request_tenant()).await?;
+        snapshot
+            .mounts
+            .iter()
+            .map(|(path, entry)| {
+                let path = MountPath::new(path).map_err(|_| RepoError::Corrupt {
+                    key: path.clone(),
+                    detail: "snapshot mount key is not a valid mount path".into(),
+                })?;
+                Ok(mount_entity(&path, entry))
+            })
+            .collect()
+    }
+
+    /// Mount or update a path (`PUT` semantics): create when absent from the
+    /// snapshot, replace when present with a different spec. Re-publishing
+    /// the identical spec is a no-op that commits nothing.
+    ///
+    /// # Errors
+    /// Returns `RepoError::InvalidSpec` before any write when the spec is
+    /// invalid, and `RepoError::Conflict` when concurrent writers keep
+    /// winning the race.
+    pub async fn put(
+        &self,
+        path: &MountPath,
+        spec: MountSpec,
+        now: u64,
+    ) -> Result<PutOutcome<MountEntity>, RepoError> {
+        let applied = self
+            .state
+            .submit(
+                &request_tenant(),
+                Intent::UpsertMount {
+                    path: path.to_string(),
+                    spec,
+                },
+                now,
+            )
+            .await?;
+        let entry = snapshot_entry(applied.snapshot.mounts.get(path.as_str()), path.as_str())?;
+        Ok(PutOutcome {
+            entity: mount_entity(path, entry),
+            created: applied.created,
+        })
+    }
+
+    /// Unmount a path: it disappears from the next snapshot.
+    ///
+    /// # Errors
+    /// Returns `RepoError::NotFound` when the Mount is absent,
+    /// `RepoError::Conflict` when the race cannot be won.
+    pub async fn delete(&self, path: &MountPath, now: u64) -> Result<(), RepoError> {
+        self.state
+            .submit(
+                &request_tenant(),
+                Intent::DeleteMount {
+                    path: path.to_string(),
+                },
+                now,
+            )
+            .await
+            .map(|_| ())
+    }
+}
+
+fn snapshot_entry<'a, S>(
+    entry: Option<&'a EntityEntry<S>>,
+    key: &str,
+) -> Result<&'a EntityEntry<S>, RepoError> {
+    entry.ok_or_else(|| RepoError::Corrupt {
+        key: key.to_owned(),
+        detail: "applied snapshot is missing the entity it just wrote".into(),
     })
 }
 
-/// A catalog over one object store. Both entity repositories share the store,
-/// so guarded backends (`fs`, `ram`) serialize their writers with each other.
-///
-/// Cheaply cloneable: the repositories are immutable facades over one shared
-/// store, so clones publish through the same records.
-#[derive(Clone)]
-pub struct Catalog {
-    inner: std::sync::Arc<CatalogRepositories>,
+fn source_entity(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEntity {
+    SourceEntity {
+        name: name.clone(),
+        spec: entry.spec.clone(),
+        revision: entry.revision.clone(),
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+    }
 }
 
-struct CatalogRepositories {
-    /// The one shared Tarn-owned store every repository publishes through.
-    store: ObjectStore,
-    sources: SourceRepository,
-    mounts: MountRepository,
+fn mount_entity(path: &MountPath, entry: &EntityEntry<MountSpec>) -> MountEntity {
+    MountEntity {
+        path: path.clone(),
+        spec: entry.spec.clone(),
+        revision: entry.revision.clone(),
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+    }
+}
+
+/// Mint the next entity revision. The value is opaque — compared for
+/// equality and never parsed — but it uses the canonical hyphenated UUID form
+/// so catalog records, build plans and index identities share one spelling.
+fn new_revision() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// A catalog over one object store: one tenant's version chain, a shared
+/// freshness cache, and the two entity facades.
+///
+/// Cheaply cloneable: every handle shares one state, so writes from all
+/// clones serialize through the same chain and reads share one cache.
+#[derive(Clone)]
+pub struct Catalog {
+    state: Arc<CatalogState>,
 }
 
 impl Catalog {
     /// Build a catalog over one object store. The vault seals Source static
-    /// credentials at rest; [`Vault::Noop`] keeps records plaintext.
+    /// credentials at rest; [`Vault::Noop`] keeps snapshots plaintext.
     #[must_use]
     pub fn new(store: ObjectStore, vault: Vault) -> Self {
         Self {
-            inner: std::sync::Arc::new(CatalogRepositories {
-                store: store.clone(),
-                sources: SourceRepository::new(store.clone(), vault),
-                mounts: MountRepository::new(store),
+            state: Arc::new(CatalogState {
+                store,
+                vault,
+                cache: Mutex::new(None),
             }),
         }
     }
 
     #[must_use]
-    pub fn sources(&self) -> &SourceRepository {
-        &self.inner.sources
+    pub fn sources(&self) -> SourceRepository {
+        SourceRepository {
+            state: Arc::clone(&self.state),
+        }
     }
 
     #[must_use]
-    pub fn mounts(&self) -> &MountRepository {
-        &self.inner.mounts
+    pub fn mounts(&self) -> MountRepository {
+        MountRepository {
+            state: Arc::clone(&self.state),
+        }
     }
 
     /// The shared Tarn-owned object store this catalog lives in. The index
@@ -661,17 +617,45 @@ impl Catalog {
     /// writes serialize through the same backend.
     #[must_use]
     pub fn store(&self) -> &ObjectStore {
-        &self.inner.store
+        &self.state.store
     }
 
-    /// Ensure the catalog descriptor exists and is a supported schema version.
-    /// Returns the stored descriptor, so callers can log the actual epoch.
+    /// Initialize the default tenant's chain: reject a retired per-entity
+    /// layout loudly, then atomically create the genesis snapshot. A racing
+    /// or repeated init resolves the existing head instead, so every caller
+    /// ends on the same catalog.
+    ///
+    /// Returns the epoch actually in effect — the caller's value for a fresh
+    /// catalog, the stored one otherwise.
     ///
     /// # Errors
-    /// Returns `RepoError` on store failures or an unsupported existing
-    /// descriptor; the caller must not write metadata afterwards.
-    pub async fn init(&self, epoch: &str) -> Result<CatalogDescriptor, RepoError> {
-        self.inner.sources.0.init_catalog(epoch).await
+    /// Returns [`RepoError::LegacyLayout`] when per-entity records are
+    /// present, and store errors otherwise.
+    ///
+    /// # Panics
+    /// Never: the genesis version is the constant 1, which [`version_key`]
+    /// always accepts.
+    pub async fn init(&self, epoch: &str) -> Result<String, RepoError> {
+        let tenant = request_tenant();
+        if self.state.legacy_layout_present().await? {
+            return Err(RepoError::LegacyLayout);
+        }
+        let snapshot = CatalogSnapshot::genesis(1, epoch);
+        let bytes = snapshot.encode(&self.state.vault, &tenant)?;
+        let key = version_key(&tenant, 1).expect("the genesis version is 1");
+        match self.state.store.create_new(&key, &bytes).await {
+            Ok(()) => {
+                self.state.cache_admit(1, Arc::new(snapshot)).await;
+                Ok(epoch.to_owned())
+            }
+            Err(StoreError::ConditionNotMatch) => {
+                // An existing catalog wins; validate it and report its epoch.
+                let existing =
+                    head::resolve(&self.state.store, &tenant, &self.state.vault, None).await?;
+                Ok(existing.epoch.clone())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 }
 

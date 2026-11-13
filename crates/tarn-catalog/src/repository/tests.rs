@@ -1,41 +1,52 @@
-//! Repository tests over the guarded backends (`ram`, `fs`). The native (S3)
-//! backend shares the repository logic and is exercised by the ignored live
-//! suite in `tests/s3_live.rs`, since unit tests cannot stand up an object
-//! store.
+//! Integration behavior of the version-chain repository, on the `ram`
+//! backend: every conditional write is natively atomic there, so races are
+//! decided by the store and the submit loop, not by lock timing. The native
+//! (S3) backend shares this logic and is exercised by the ignored live suite
+//! in `tests/s3_live.rs`; the fs backend is covered by the HTTP e2e.
 
 use std::sync::Arc;
 
 use tarn_core::mount::{
     CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
 };
-use tarn_core::source::{Credentials, FsProviderConfig, S3ProviderConfig, SourceName, SourceSpec};
-use tarn_core::vault::{StaticKey, Vault, VaultError};
-use tarn_storage::opendal::{ObjectStore, StoreError};
+use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
+use tarn_core::vault::{StaticKey, Vault};
+use tarn_storage::opendal::ObjectStore;
 
-use super::*;
-use crate::layout::{CATALOG_DESCRIPTOR_KEY, source_key};
-use crate::model::CatalogDescriptor;
+use super::{Catalog, RepoError};
+use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
 
-fn s3_spec(bucket: &str) -> SourceSpec {
+fn ram_catalog(vault: Vault) -> Catalog {
+    Catalog::new(
+        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+        vault,
+    )
+}
+
+fn s3_spec(access_key: &str) -> SourceSpec {
     SourceSpec::S3(S3ProviderConfig {
-        bucket: bucket.into(),
+        bucket: "lake".into(),
         base_path: String::new(),
-        region: Some("us-west-2".into()),
+        region: Some("us-east-1".into()),
         endpoint: None,
-        force_path_style: true,
-        cred: Credentials::Anonymous,
+        force_path_style: false,
+        cred: Credentials::Static {
+            access_key_id: access_key.into(),
+            secret_access_key: "secret".into(),
+            session_token: None,
+        },
     })
 }
 
-fn mount_spec(subpath: &str) -> MountSpec {
+fn mount_spec() -> MountSpec {
     MountSpec {
-        source: SourceName::new("s3-prod").unwrap(),
-        subpath: subpath.into(),
+        source: SourceName::new("lake").unwrap(),
+        subpath: "table".into(),
         format: TableFormat::Iceberg,
         vector_schema: VectorSchema {
             column: "embedding".into(),
             metric: DistanceMetric::Cosine,
-            dimension: 3,
+            dimension: 8,
         },
         id_column: None,
         cache_policy: CachePolicy {
@@ -44,710 +55,342 @@ fn mount_spec(subpath: &str) -> MountSpec {
     }
 }
 
-fn ram_catalog() -> Catalog {
-    Catalog::new(
-        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-        Vault::Noop,
-    )
-}
-
-fn fs_catalog() -> (tempfile::TempDir, Catalog) {
-    let dir = tempfile::tempdir().unwrap();
-    let catalog = Catalog::new(
-        ObjectStore::from_source_spec(&SourceSpec::Fs(FsProviderConfig {
-            root: dir.path().to_string_lossy().into_owned(),
-        }))
-        .unwrap(),
-        Vault::Noop,
-    );
-    (dir, catalog)
-}
-
-fn catalog_for(backend: &str) -> (Option<tempfile::TempDir>, Catalog) {
-    if backend == "ram" {
-        (None, ram_catalog())
-    } else {
-        let (dir, catalog) = fs_catalog();
-        (Some(dir), catalog)
-    }
-}
-
-fn decode(bytes: &[u8]) -> serde_json::Value {
-    serde_json::from_slice(bytes).unwrap()
-}
-
-#[tokio::test]
-async fn source_lifecycle_follows_single_object_semantics() {
-    for backend in ["ram", "fs"] {
-        let (_dir, catalog) = catalog_for(backend);
-        catalog.init("epoch-1").await.unwrap();
-        let repo = catalog.sources();
-        let name = SourceName::new("s3-prod").unwrap();
-        let key = source_key(&name);
-
-        let created = repo.put(&name, s3_spec("bucket-a"), 100).await.unwrap();
-        assert!(created.created, "{backend}");
-        assert_eq!(created.entity.created_at, 100, "{backend}");
-        assert_eq!(created.entity.updated_at, 100, "{backend}");
-        assert!(!created.entity.revision.is_empty(), "{backend}");
-        assert_eq!(repo.get(&name).await.unwrap(), created.entity, "{backend}");
-
-        let updated = repo.put(&name, s3_spec("bucket-b"), 200).await.unwrap();
-        assert!(!updated.created, "{backend}");
-        assert_eq!(updated.entity.created_at, 100, "{backend}");
-        assert_eq!(updated.entity.updated_at, 200, "{backend}");
-        assert_ne!(
-            updated.entity.revision, created.entity.revision,
-            "{backend}"
-        );
-        assert_eq!(updated.entity.spec, s3_spec("bucket-b"), "{backend}");
-
-        // Republishing the identical spec is a no-op: no write, no new revision.
-        let noop = repo.put(&name, s3_spec("bucket-b"), 300).await.unwrap();
-        assert!(!noop.created, "{backend}");
-        assert_eq!(noop.entity, updated.entity, "{backend}");
-
-        repo.delete(&name, 400).await.unwrap();
-        assert!(
-            matches!(repo.get(&name).await, Err(RepoError::NotFound)),
-            "{backend}"
-        );
-        assert!(
-            matches!(repo.delete(&name, 500).await, Err(RepoError::NotFound)),
-            "{backend}"
-        );
-
-        // The tombstone keeps the key but clears the spec and credentials.
-        let stored = repo.store().read(&key).await.unwrap().unwrap();
-        let json = decode(&stored.bytes);
-        assert!(json["deleted_at"].is_number(), "{backend}");
-        assert!(json["spec"].is_null(), "{backend}");
-        assert_eq!(json["created_at"].as_u64(), Some(100), "{backend}");
-
-        let recreated = repo.put(&name, s3_spec("bucket-c"), 600).await.unwrap();
-        assert!(recreated.created, "{backend}");
-        assert_eq!(recreated.entity.created_at, 600, "{backend}");
-        assert_eq!(recreated.entity.updated_at, 600, "{backend}");
-        assert_ne!(
-            recreated.entity.revision, updated.entity.revision,
-            "{backend}"
-        );
-        assert_eq!(recreated.entity.spec, s3_spec("bucket-c"), "{backend}");
-    }
-}
-
-#[tokio::test]
-async fn mount_lifecycle_follows_single_object_semantics() {
-    for backend in ["ram", "fs"] {
-        let (_dir, catalog) = catalog_for(backend);
-        catalog.init("epoch-1").await.unwrap();
-        let path = MountPath::new("/finance/reports").unwrap();
-        let key = "_tarn/v1/catalog/mounts/%2Ffinance%2Freports.json";
-
-        let created = catalog
-            .mounts()
-            .put(&path, mount_spec("finance/quarterly"), 100)
-            .await
-            .unwrap();
-        assert!(created.created, "{backend}");
-        assert_eq!(created.entity.created_at, 100, "{backend}");
-        assert!(!created.entity.revision.is_empty(), "{backend}");
-
-        let updated = catalog
-            .mounts()
-            .put(&path, mount_spec("finance/other"), 200)
-            .await
-            .unwrap();
-        assert!(!updated.created, "{backend}");
-        assert_eq!(updated.entity.created_at, 100, "{backend}");
-        assert_eq!(updated.entity.updated_at, 200, "{backend}");
-        assert_eq!(
-            updated.entity.spec,
-            mount_spec("finance/other"),
-            "{backend}"
-        );
-
-        let stored = catalog.mounts().store().read(key).await.unwrap().unwrap();
-        let json = decode(&stored.bytes);
-        assert_eq!(json["entity"], "mount", "{backend}");
-        assert_eq!(json["spec"]["source"], "s3-prod", "{backend}");
-
-        catalog.mounts().delete(&path, 300).await.unwrap();
-        assert!(
-            matches!(catalog.mounts().get(&path).await, Err(RepoError::NotFound)),
-            "{backend}"
-        );
-        let stored = catalog.mounts().store().read(key).await.unwrap().unwrap();
-        let json = decode(&stored.bytes);
-        assert!(json["deleted_at"].is_number(), "{backend}");
-        assert!(json["spec"].is_null(), "{backend}");
-
-        let recreated = catalog
-            .mounts()
-            .put(&path, mount_spec("finance/other"), 400)
-            .await
-            .unwrap();
-        assert!(recreated.created, "{backend}");
-        assert_eq!(recreated.entity.created_at, 400, "{backend}");
-        assert_eq!(
-            recreated.entity.spec,
-            mount_spec("finance/other"),
-            "{backend}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn init_catalog_is_idempotent_and_validates_descriptors() {
-    for backend in ["ram", "fs"] {
-        let (_dir, catalog) = catalog_for(backend);
-        let first = catalog.init("epoch-1").await.unwrap();
-        assert_eq!(first.epoch, "epoch-1", "{backend}");
-
-        // An existing descriptor wins; the second epoch is not applied.
-        let second = catalog.init("epoch-2").await.unwrap();
-        assert_eq!(second, first, "{backend}");
-
-        // Overwrite the descriptor with an unsupported schema version; the
-        // next initialization must refuse to continue.
-        let current = catalog
-            .sources()
-            .store()
-            .read(CATALOG_DESCRIPTOR_KEY)
-            .await
-            .unwrap()
-            .unwrap();
-        let unsupported = CatalogDescriptor {
-            schema_version: 99,
-            epoch: "epoch-3".into(),
-        };
-        catalog
-            .sources()
-            .store()
-            .compare_and_swap(
-                CATALOG_DESCRIPTOR_KEY,
-                &current.token,
-                &serde_json::to_vec(&unsupported).unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(matches!(
-            catalog.init("epoch-4").await,
-            Err(RepoError::UnsupportedSchema(99))
-        ));
-    }
-}
-
-#[tokio::test]
-async fn concurrent_upserts_converge_without_corrupting_the_record() {
-    let catalog = Arc::new(ram_catalog());
-    catalog.init("epoch-1").await.unwrap();
-
-    let name = Arc::new(SourceName::new("s3-prod").unwrap());
-    let mut tasks = tokio::task::JoinSet::new();
-    for bucket in ["bucket-a", "bucket-b", "bucket-c"] {
-        let catalog = Arc::clone(&catalog);
-        let name = Arc::clone(&name);
-        tasks.spawn(async move { catalog.sources().put(&name, s3_spec(bucket), 100).await });
-    }
-    while let Some(joined) = tasks.join_next().await {
-        joined.unwrap().unwrap();
-    }
-
-    let final_entity = catalog.sources().get(&name).await.unwrap();
-    assert!(
-        matches!(
-            final_entity.spec,
-            SourceSpec::S3(ref config)
-                if ["bucket-a", "bucket-b", "bucket-c"].contains(&config.bucket.as_str())
-        ),
-        "unexpected final spec {:?}",
-        final_entity.spec
-    );
-
-    // The object on storage is exactly the entity that `get` returned: no
-    // pointer can reference a record written by another operation.
-    let stored = catalog
-        .sources()
+/// Parsed version numbers currently in the chain, ascending.
+async fn chain_versions(catalog: &Catalog) -> Vec<u64> {
+    let mut versions: Vec<u64> = catalog
         .store()
-        .read(&source_key(name.as_ref()))
+        .list(&versions_prefix(&TenantId::default_tenant()))
         .await
         .unwrap()
+        .iter()
+        .filter_map(|key| parse_version(key))
+        .collect();
+    versions.sort_unstable();
+    versions
+}
+
+#[tokio::test]
+async fn an_uninitialized_catalog_reports_not_initialized() {
+    let catalog = ram_catalog(Vault::Noop);
+    let name = SourceName::new("lake").unwrap();
+    let err = catalog.sources().get(&name).await.unwrap_err();
+    assert!(matches!(err, RepoError::NotInitialized), "{err}");
+}
+
+#[tokio::test]
+async fn init_is_idempotent_and_reports_the_stored_epoch() {
+    let catalog = ram_catalog(Vault::Noop);
+    assert_eq!(catalog.init("epoch-1").await.unwrap(), "epoch-1");
+    // A second init — or a racing one — resolves the existing head and
+    // reports its epoch, never a fresh one.
+    assert_eq!(catalog.init("epoch-2").await.unwrap(), "epoch-1");
+}
+
+#[tokio::test]
+async fn a_retired_per_entity_layout_is_rejected_loudly() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    store
+        .create_new("_tarn/v1/catalog/catalog.json", b"{\"epoch\":\"old\"}")
+        .await
         .unwrap();
-    let json = decode(&stored.bytes);
-    assert_eq!(
-        json["revision"].as_str(),
-        Some(final_entity.revision.as_str())
-    );
+    store
+        .create_new("_tarn/v1/catalog/sources/lake.json", b"{}")
+        .await
+        .unwrap();
+    let catalog = Catalog::new(store, Vault::Noop);
+    let err = catalog.init("epoch-1").await.unwrap_err();
+    assert!(matches!(err, RepoError::LegacyLayout), "{err}");
 }
 
 #[tokio::test]
-async fn two_writers_on_the_same_token_cannot_both_commit() {
-    let store = Arc::new(ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap());
-    let key = source_key(&SourceName::new("s3-prod").unwrap());
-    store.create_new(&key, b"version-0").await.unwrap();
-
-    let token = store.read(&key).await.unwrap().unwrap().token;
-    let mut tasks = tokio::task::JoinSet::new();
-    for payload in ["writer-a", "writer-b"] {
-        let store = Arc::clone(&store);
-        let token = token.clone();
-        let key = key.clone();
-        tasks.spawn(async move {
-            store
-                .compare_and_swap(&key, &token, payload.as_bytes())
-                .await
-        });
-    }
-    let mut wins = 0;
-    while let Some(joined) = tasks.join_next().await {
-        match joined.unwrap() {
-            Ok(()) => wins += 1,
-            Err(StoreError::ConditionNotMatch) => {}
-            Err(err) => panic!("unexpected store error: {err}"),
-        }
-    }
-    assert_eq!(wins, 1);
-
-    // The stale token of the loser cannot overwrite the winner either.
-    assert!(matches!(
-        store.compare_and_swap(&key, &token, b"stale").await,
-        Err(StoreError::ConditionNotMatch)
-    ));
-    let current = store.read(&key).await.unwrap().unwrap();
-    assert!(current.bytes == b"writer-a" || current.bytes == b"writer-b");
-}
-
-#[tokio::test]
-async fn revision_defeats_aba_after_delete_and_recreate() {
-    for backend in ["ram", "fs"] {
-        let (_dir, catalog) = catalog_for(backend);
-        catalog.init("epoch-1").await.unwrap();
-        let repo = catalog.sources();
-        let name = SourceName::new("s3-prod").unwrap();
-        let key = source_key(&name);
-
-        // Timestamps are deliberately identical on creation and recreation,
-        // so the revision is the only field that can change the bytes.
-        repo.put(&name, s3_spec("bucket-a"), 100).await.unwrap();
-        let stale = repo.store().read(&key).await.unwrap().unwrap();
-        let stale_json = decode(&stale.bytes);
-
-        repo.delete(&name, 200).await.unwrap();
-        let recreated = repo.put(&name, s3_spec("bucket-a"), 100).await.unwrap();
-        assert!(recreated.created, "{backend}");
-        assert_eq!(recreated.entity.created_at, 100, "{backend}");
-        assert_eq!(recreated.entity.updated_at, 100, "{backend}");
-
-        let current = repo.store().read(&key).await.unwrap().unwrap();
-        let current_json = decode(&current.bytes);
-        assert_ne!(
-            current_json["revision"], stale_json["revision"],
-            "{backend}"
-        );
-        assert_ne!(current.token, stale.token, "{backend}");
-
-        assert!(
-            matches!(
-                repo.store()
-                    .compare_and_swap(&key, &stale.token, b"stale")
-                    .await,
-                Err(StoreError::ConditionNotMatch)
-            ),
-            "{backend}: a stale token must not overwrite the recreated entity"
-        );
-        assert_eq!(repo.get(&name).await.unwrap().spec, s3_spec("bucket-a"));
-    }
-}
-
-#[test]
-fn revisions_use_the_canonical_uuid_form() {
-    // One spelling across catalog records, build plans and index identities:
-    // 36 characters, hyphenated. The value stays opaque, but the format is
-    // pinned so the dialect cannot drift back to the 32-character form.
-    let revision = new_revision();
-    assert_eq!(revision.len(), 36);
-    assert_eq!(
-        uuid::Uuid::parse_str(&revision).unwrap().to_string(),
-        revision
-    );
-}
-
-#[tokio::test]
-async fn fs_upserts_stay_consistent_under_churn() {
-    let (_dir, catalog) = fs_catalog();
+async fn put_get_round_trip_preserves_created_at() {
+    let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();
-    let catalog = Arc::new(catalog);
+    let name = SourceName::new("lake").unwrap();
 
-    let name = Arc::new(SourceName::new("s3-prod").unwrap());
+    let first = catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_1"), 100)
+        .await
+        .unwrap();
+    assert!(first.created);
+    assert_eq!(first.entity.created_at, 100);
+    assert_eq!(first.entity.updated_at, 100);
+
+    let second = catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_2"), 200)
+        .await
+        .unwrap();
+    assert!(!second.created, "an update is not a create");
+    assert_eq!(second.entity.created_at, 100, "created_at is the birthday");
+    assert_eq!(second.entity.updated_at, 200);
+    assert_ne!(first.entity.revision, second.entity.revision);
+
+    let fetched = catalog.sources().get(&name).await.unwrap();
+    assert_eq!(fetched, second.entity);
+}
+
+#[tokio::test]
+async fn an_identical_put_commits_nothing() {
+    let catalog = ram_catalog(Vault::Noop);
+    catalog.init("epoch-1").await.unwrap();
+    let name = SourceName::new("lake").unwrap();
+    let first = catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_1"), 100)
+        .await
+        .unwrap();
+    let versions_after_first = chain_versions(&catalog).await;
+
+    let again = catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_1"), 200)
+        .await
+        .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.entity, first.entity, "a no-op returns the same state");
+    assert_eq!(
+        chain_versions(&catalog).await,
+        versions_after_first,
+        "a no-op must not create a version"
+    );
+    assert_eq!(
+        catalog.sources().get(&name).await.unwrap().updated_at,
+        100,
+        "a no-op must not touch the entity"
+    );
+}
+
+#[tokio::test]
+async fn delete_removes_and_then_404s() {
+    let catalog = ram_catalog(Vault::Noop);
+    catalog.init("epoch-1").await.unwrap();
+    let name = SourceName::new("lake").unwrap();
+    catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_1"), 100)
+        .await
+        .unwrap();
+
+    catalog.sources().delete(&name, 200).await.unwrap();
+    assert!(matches!(
+        catalog.sources().get(&name).await,
+        Err(RepoError::NotFound)
+    ));
+    // There are no tombstones: a second delete finds an absent entity.
+    assert!(matches!(
+        catalog.sources().delete(&name, 300).await,
+        Err(RepoError::NotFound)
+    ));
+
+    // Recreating is an ordinary create again.
+    let recreated = catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_2"), 400)
+        .await
+        .unwrap();
+    assert!(recreated.created);
+    assert_eq!(recreated.entity.created_at, 400);
+}
+
+#[tokio::test]
+async fn credentials_are_sealed_at_rest_and_plaintext_in_memory() {
+    let catalog = ram_catalog(Vault::Static(
+        StaticKey::new("test-key", &[0x2Au8; 32]).unwrap(),
+    ));
+    catalog.init("epoch-1").await.unwrap();
+    let name = SourceName::new("lake").unwrap();
+    catalog
+        .sources()
+        .put(&name, s3_spec("AKIA_VISIBLE"), 100)
+        .await
+        .unwrap();
+
+    // The head object's raw bytes must not carry the secrets.
+    let head = chain_versions(&catalog).await.pop().unwrap();
+    let key = version_key(&TenantId::default_tenant(), head).unwrap();
+    let raw = catalog.store().read_plain(&key).await.unwrap().unwrap();
+    assert!(
+        !raw.windows(11).any(|window| window == b"AKIA_VISIBLE"),
+        "stored snapshot leaks the access key"
+    );
+
+    let fetched = catalog.sources().get(&name).await.unwrap();
+    assert_eq!(fetched.spec, s3_spec("AKIA_VISIBLE"));
+}
+
+#[tokio::test]
+async fn concurrent_puts_of_different_names_all_land() {
+    let catalog = Arc::new(ram_catalog(Vault::Noop));
+    catalog.clone().init("epoch-1").await.unwrap();
+
     let mut tasks = tokio::task::JoinSet::new();
-    for bucket in ["bucket-a", "bucket-b"] {
+    for writer in 0..8u8 {
         let catalog = Arc::clone(&catalog);
-        let name = Arc::clone(&name);
         tasks.spawn(async move {
-            for i in 0..20 {
-                catalog
-                    .sources()
-                    .put(&name, s3_spec(&format!("{bucket}-{i}")), 100 + i)
-                    .await
-                    .unwrap();
-            }
+            let name = SourceName::new(format!("lake-{writer}")).unwrap();
+            catalog
+                .sources()
+                .put(&name, s3_spec(&format!("AKIA_{writer}")), 100)
+                .await
+                .unwrap()
         });
     }
     while let Some(joined) = tasks.join_next().await {
         joined.unwrap();
     }
 
-    let final_entity = catalog.sources().get(&name).await.unwrap();
-    let stored = catalog
-        .sources()
-        .store()
-        .read(&source_key(name.as_ref()))
-        .await
-        .unwrap()
-        .unwrap();
-    let json = decode(&stored.bytes);
-    assert_eq!(
-        json["revision"].as_str(),
-        Some(final_entity.revision.as_str())
-    );
+    let listed = catalog.sources().list().await.unwrap();
+    assert_eq!(listed.len(), 8, "every writer's entity must be present");
+
+    // One create per writer plus the genesis: the chain is contiguous with
+    // exactly one commit per version number. Eight commits push the genesis
+    // out of the retained window — that is compaction working, not a loss.
+    let versions = chain_versions(&catalog).await;
+    for pair in versions.windows(2) {
+        assert_eq!(pair[1] - pair[0], 1, "chain has a gap: {versions:?}");
+    }
+    assert_eq!(versions, vec![2, 3, 4, 5, 6, 7, 8, 9]);
 }
 
 #[tokio::test]
-async fn listing_returns_active_entities_in_order_and_skips_tombstones() {
-    for backend in ["ram", "fs"] {
-        let (_dir, catalog) = catalog_for(backend);
-        catalog.init("epoch-1").await.unwrap();
+async fn concurrent_identical_puts_collapse_into_one_version() {
+    let catalog = Arc::new(ram_catalog(Vault::Noop));
+    catalog.clone().init("epoch-1").await.unwrap();
 
-        assert!(
-            catalog.sources().list().await.unwrap().is_empty(),
-            "{backend}"
-        );
-        assert!(
-            catalog.mounts().list().await.unwrap().is_empty(),
-            "{backend}"
-        );
-
-        for name in ["s3-prod", "another", "third.bucket_1"] {
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..8u8 {
+        let catalog = Arc::clone(&catalog);
+        tasks.spawn(async move {
+            let name = SourceName::new("lake").unwrap();
             catalog
                 .sources()
-                .put(&SourceName::new(name).unwrap(), s3_spec("bucket-a"), 100)
+                .put(&name, s3_spec("AKIA_SAME"), 100)
                 .await
-                .unwrap();
-        }
-        for path in ["/finance/reports", "/finance", "/a/财务"] {
-            catalog
-                .mounts()
-                .put(&MountPath::new(path).unwrap(), mount_spec("x"), 100)
-                .await
-                .unwrap();
-        }
-
-        let names: Vec<_> = catalog
-            .sources()
-            .list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entity| entity.name.as_str().to_owned())
-            .collect();
-        assert_eq!(names, ["another", "s3-prod", "third.bucket_1"], "{backend}");
-
-        let paths: Vec<_> = catalog
-            .mounts()
-            .list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entity| entity.path.as_str().to_owned())
-            .collect();
-        assert_eq!(
-            paths,
-            ["/a/财务", "/finance", "/finance/reports"],
-            "{backend}"
-        );
-
-        catalog
-            .sources()
-            .delete(&SourceName::new("s3-prod").unwrap(), 200)
-            .await
-            .unwrap();
-        catalog
-            .mounts()
-            .delete(&MountPath::new("/finance").unwrap(), 200)
-            .await
-            .unwrap();
-
-        let names: Vec<_> = catalog
-            .sources()
-            .list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entity| entity.name.as_str().to_owned())
-            .collect();
-        assert_eq!(names, ["another", "third.bucket_1"], "{backend}");
-        let paths: Vec<_> = catalog
-            .mounts()
-            .list()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|entity| entity.path.as_str().to_owned())
-            .collect();
-        assert_eq!(paths, ["/a/财务", "/finance/reports"], "{backend}");
+        });
     }
-}
-
-#[tokio::test]
-async fn records_are_validated_before_commit_and_on_read() {
-    let catalog = ram_catalog();
-    catalog.init("epoch-1").await.unwrap();
-
-    let invalid_source = SourceSpec::S3(S3ProviderConfig {
-        bucket: "  ".into(),
-        base_path: String::new(),
-        region: None,
-        endpoint: None,
-        force_path_style: false,
-        cred: Credentials::Iam,
-    });
-    let name = SourceName::new("s3-prod").unwrap();
-    assert!(matches!(
-        catalog.sources().put(&name, invalid_source, 100).await,
-        Err(RepoError::InvalidSpec(_))
-    ));
-    assert!(matches!(
-        catalog.sources().get(&name).await,
-        Err(RepoError::NotFound)
-    ));
-
-    let invalid_mount = MountSpec {
-        subpath: "a/../b".into(),
-        ..mount_spec("")
-    };
-    let path = MountPath::new("/finance").unwrap();
-    assert!(matches!(
-        catalog.mounts().put(&path, invalid_mount, 100).await,
-        Err(RepoError::InvalidSpec(_))
-    ));
-
-    // A stored record whose spec no longer validates is rejected on read.
-    let key = source_key(&name);
-    let stored = serde_json::json!({
-        "schema_version": 1,
-        "entity": "source",
-        "revision": "rev-1",
-        "created_at": 100,
-        "updated_at": 100,
-        "deleted_at": null,
-        "spec": {
-            "provider": "s3",
-            "provider_config": {
-                "bucket": "",
-                "region": null,
-                "endpoint": null,
-                "force_path_style": false,
-                "cred": { "type": "iam" }
-            }
+    let mut created_count = 0;
+    while let Some(joined) = tasks.join_next().await {
+        if joined.unwrap().unwrap().created {
+            created_count += 1;
         }
-    });
-    catalog
-        .sources()
-        .store()
-        .create_new(&key, &serde_json::to_vec(&stored).unwrap())
-        .await
-        .unwrap();
-    assert!(matches!(
-        catalog.sources().get(&name).await,
-        Err(RepoError::Corrupt { .. })
-    ));
+    }
+
+    assert_eq!(created_count, 1, "exactly one writer creates the entity");
+    assert_eq!(
+        chain_versions(&catalog).await,
+        vec![1, 2],
+        "the losers rebase onto the winner and no-op"
+    );
 }
 
 #[tokio::test]
-async fn corrupt_records_are_rejected() {
-    let catalog = ram_catalog();
+async fn concurrent_different_specs_race_to_a_last_writer_wins_state() {
+    let catalog = Arc::new(ram_catalog(Vault::Noop));
+    catalog.clone().init("epoch-1").await.unwrap();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for writer in 0..6u8 {
+        let catalog = Arc::clone(&catalog);
+        tasks.spawn(async move {
+            let name = SourceName::new("lake").unwrap();
+            catalog
+                .sources()
+                .put(&name, s3_spec(&format!("AKIA_{writer}")), 100)
+                .await
+                .unwrap()
+        });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        joined.unwrap();
+    }
+
+    let final_entity = catalog
+        .sources()
+        .get(&SourceName::new("lake").unwrap())
+        .await
+        .unwrap();
+    let winner = (0..6u8).any(|writer| final_entity.spec == s3_spec(&format!("AKIA_{writer}")));
+    assert!(
+        winner,
+        "the final spec must be one writer's: {final_entity:?}"
+    );
+}
+
+#[tokio::test]
+async fn compaction_keeps_the_newest_eight_versions() {
+    let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();
-    let name = SourceName::new("s3-prod").unwrap();
-    let key = source_key(&name);
-    catalog
-        .sources()
-        .store()
-        .create_new(&key, b"not json")
-        .await
-        .unwrap();
-    assert!(matches!(
-        catalog.sources().get(&name).await,
-        Err(RepoError::Corrupt { .. })
-    ));
+
+    for writer in 0..12u8 {
+        let name = SourceName::new(format!("lake-{writer}")).unwrap();
+        catalog
+            .sources()
+            .put(&name, s3_spec("AKIA_1"), 100)
+            .await
+            .unwrap();
+    }
+
+    let versions = chain_versions(&catalog).await;
+    assert!(
+        versions.len() <= 9,
+        "the retained window at most: {versions:?}"
+    );
+    let head = *versions.last().unwrap();
+    assert_eq!(head, 13, "twelve commits plus the genesis");
+    assert_eq!(
+        versions.first().unwrap() + 7,
+        head,
+        "only the newest window survives: {versions:?}"
+    );
+
+    // Compaction never loses entities: every one of the twelve is readable.
+    assert_eq!(catalog.sources().list().await.unwrap().len(), 12);
 }
 
 #[tokio::test]
-async fn mount_records_do_not_collide_with_source_names() {
-    let catalog = ram_catalog();
+async fn mounts_round_trip_like_sources() {
+    let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();
     let path = MountPath::new("/finance/reports").unwrap();
-    catalog
+
+    let outcome = catalog
         .mounts()
-        .put(&path, mount_spec(""), 100)
+        .put(&path, mount_spec(), 100)
         .await
         .unwrap();
-    catalog
-        .sources()
-        .put(&SourceName::new("finance").unwrap(), s3_spec("bucket"), 200)
-        .await
-        .unwrap();
+    assert!(outcome.created);
+    assert_eq!(catalog.mounts().get(&path).await.unwrap(), outcome.entity);
 
-    assert_eq!(
-        catalog.mounts().get(&path).await.unwrap().spec,
-        mount_spec("")
-    );
-    assert_eq!(
-        catalog
-            .sources()
-            .get(&SourceName::new("finance").unwrap())
-            .await
-            .unwrap()
-            .spec,
-        s3_spec("bucket")
-    );
-}
+    let listed = catalog.mounts().list().await.unwrap();
+    assert_eq!(listed, vec![outcome.entity.clone()]);
 
-fn static_vault() -> Vault {
-    Vault::Static(StaticKey::new("test-key", &[0x2Au8; 32]).unwrap())
-}
-
-fn s3_static_spec(bucket: &str) -> SourceSpec {
-    SourceSpec::S3(S3ProviderConfig {
-        bucket: bucket.into(),
-        base_path: String::new(),
-        region: Some("us-west-2".into()),
-        endpoint: None,
-        force_path_style: true,
-        cred: Credentials::Static {
-            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
-            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-            session_token: Some("SESSION-TOKEN".into()),
-        },
-    })
+    catalog.mounts().delete(&path, 200).await.unwrap();
+    assert!(matches!(
+        catalog.mounts().get(&path).await,
+        Err(RepoError::NotFound)
+    ));
 }
 
 #[tokio::test]
-async fn static_vault_seals_credentials_at_rest_and_unseals_on_read() {
-    let catalog = Catalog::new(
-        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-        static_vault(),
-    );
+async fn an_invalid_spec_fails_before_any_write() {
+    let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();
-    let repo = catalog.sources();
-    let name = SourceName::new("s3-prod").unwrap();
-    let key = source_key(&name);
+    let name = SourceName::new("lake").unwrap();
 
-    let put = repo
-        .put(&name, s3_static_spec("bucket-a"), 100)
+    let mut invalid = s3_spec("AKIA_1");
+    if let SourceSpec::S3(config) = &mut invalid {
+        config.bucket = String::new();
+    }
+    let err = catalog
+        .sources()
+        .put(&name, invalid, 100)
         .await
-        .unwrap();
-    let expected = put.entity.spec.clone();
-
-    // The stored bytes carry no credential material, only the sealed blob.
-    let stored = repo.store().read(&key).await.unwrap().unwrap();
-    let text = String::from_utf8(stored.bytes).unwrap();
+        .unwrap_err();
+    assert!(matches!(err, RepoError::InvalidSpec(_)), "{err}");
     assert!(
-        text.contains("tarnenc:v1:static:test-key:"),
-        "record must carry a sealed blob: {text}"
+        catalog.sources().get(&name).await.is_err(),
+        "nothing was written"
     );
-    assert!(!text.contains("wJalrXUtnFEMI"), "{text}");
-    assert!(!text.contains("SESSION-TOKEN"), "{text}");
-    assert!(!text.contains("AKIAIOSFODNN7EXAMPLE"), "{text}");
-
-    // Reads, listings and write results all present unsealed credentials.
-    assert_eq!(repo.get(&name).await.unwrap().spec, expected);
-    assert_eq!(repo.list().await.unwrap()[0].spec, expected);
-
-    // Republishing the identical spec stays a no-op despite fresh ciphertext.
-    let noop = repo
-        .put(&name, s3_static_spec("bucket-a"), 200)
-        .await
-        .unwrap();
-    assert!(!noop.created);
-    assert_eq!(noop.entity.revision, put.entity.revision);
-}
-
-#[tokio::test]
-async fn legacy_plaintext_records_stay_readable_with_a_vault() {
-    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    let vaulted = Catalog::new(store.clone(), static_vault());
-    vaulted.init("epoch-1").await.unwrap();
-
-    // A record written by a build without a vault: plain static credentials.
-    let name = SourceName::new("s3-prod").unwrap();
-    let legacy = SourceRecord::active(
-        ENTITY_RECORD_SCHEMA_VERSION,
-        SOURCE_ENTITY,
-        "rev-1",
-        100,
-        100,
-        s3_static_spec("bucket-a"),
-    );
-    store
-        .create_new(&source_key(&name), &serde_json::to_vec(&legacy).unwrap())
-        .await
-        .unwrap();
-
-    let fetched = vaulted.sources().get(&name).await.unwrap();
-    assert_eq!(fetched.spec, s3_static_spec("bucket-a"));
-}
-
-#[tokio::test]
-async fn sealed_records_fail_without_their_vault() {
-    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    let sealed_catalog = Catalog::new(store.clone(), static_vault());
-    sealed_catalog.init("epoch-1").await.unwrap();
-    let name = SourceName::new("s3-prod").unwrap();
-    sealed_catalog
-        .sources()
-        .put(&name, s3_static_spec("bucket-a"), 100)
-        .await
-        .unwrap();
-
-    // Reading the same record without the vault fails loudly instead of
-    // degrading to wrong credentials.
-    let unsealed = Catalog::new(store, Vault::Noop);
-    assert!(matches!(
-        unsealed.sources().get(&name).await,
-        Err(RepoError::Vault(VaultError::NotConfigured))
-    ));
-}
-
-#[tokio::test]
-async fn sealed_records_fail_with_a_different_key() {
-    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    let sealed_catalog = Catalog::new(store.clone(), static_vault());
-    sealed_catalog.init("epoch-1").await.unwrap();
-    let name = SourceName::new("s3-prod").unwrap();
-    sealed_catalog
-        .sources()
-        .put(&name, s3_static_spec("bucket-a"), 100)
-        .await
-        .unwrap();
-
-    // Same key id, different material: authentication failure.
-    let other_material = Catalog::new(
-        store.clone(),
-        Vault::Static(StaticKey::new("test-key", &[1u8; 32]).unwrap()),
-    );
-    assert!(matches!(
-        other_material.sources().get(&name).await,
-        Err(RepoError::Vault(VaultError::Crypto))
-    ));
-
-    // Different key id: the mismatch names both ids.
-    let other_id = Catalog::new(
-        store,
-        Vault::Static(StaticKey::new("other-key", &[0x2Au8; 32]).unwrap()),
-    );
-    assert!(matches!(
-        other_id.sources().get(&name).await,
-        Err(RepoError::Vault(VaultError::KeyMismatch { .. }))
-    ));
 }

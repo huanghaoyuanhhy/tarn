@@ -3221,15 +3221,16 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
-            Self::with_config(DriverConfig::default())
+        async fn new() -> Self {
+            Self::with_config(DriverConfig::default()).await
         }
 
-        fn with_config(config: DriverConfig) -> Self {
+        async fn with_config(config: DriverConfig) -> Self {
             let catalog = Catalog::new(
                 ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
                 Vault::Noop,
             );
+            catalog.init("epoch-test").await.unwrap();
             let data_plane = DataPlane::new();
             let resolver = TestResolver {
                 catalog: catalog.clone(),
@@ -3248,7 +3249,7 @@ mod tests {
         /// filesystem: the crash-window and reconciliation tests delete
         /// individual objects (a result record, an intent) the way a real
         /// crash would leave them missing.
-        fn new_fs(root: &std::path::Path) -> Self {
+        async fn new_fs(root: &std::path::Path) -> Self {
             let catalog = Catalog::new(
                 ObjectStore::from_source_spec(&SourceSpec::Fs(
                     tarn_core::source::FsProviderConfig {
@@ -3258,6 +3259,7 @@ mod tests {
                 .unwrap(),
                 Vault::Noop,
             );
+            catalog.init("epoch-test").await.unwrap();
             let data_plane = DataPlane::new();
             let resolver = TestResolver {
                 catalog: catalog.clone(),
@@ -3843,7 +3845,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_closed_loop_freezes_the_accepted_manifest() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         // The sample Iceberg table pins record_count 3 for its data file;
         // the seeded parquet must carry exactly those rows.
         let rows: Vec<_> = (0..3).map(usable_row).collect();
@@ -4003,7 +4005,7 @@ mod tests {
     /// re-running anything: same manifest id, no new objects.
     #[tokio::test]
     async fn resume_reuses_a_frozen_manifest() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
@@ -4150,7 +4152,7 @@ mod tests {
     /// its ordinal: the record is the authority, and no new attempt runs.
     #[tokio::test]
     async fn a_persisted_reduce_record_recovers_without_a_new_attempt() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let (manifest, training) = complete_map_stage(&fixture, &plan).await;
         run_reduce_worker(
@@ -4214,7 +4216,7 @@ mod tests {
     /// orphan object stays for reclamation.
     #[tokio::test]
     async fn an_orphan_segment_without_a_record_retries_with_a_fresh_identity() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let (manifest, training) = complete_map_stage(&fixture, &plan).await;
         // Attempt 1 uploads and validates its segment but dies before the
@@ -4286,7 +4288,7 @@ mod tests {
     /// replaced.
     #[tokio::test]
     async fn a_frozen_output_list_is_reused_and_protected() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published {
@@ -4340,7 +4342,7 @@ mod tests {
     /// the resume still completes — a source read would fail the build.
     #[tokio::test]
     async fn resume_completes_reduce_without_reading_the_source() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let (manifest, _training) = complete_map_stage(&fixture, &plan).await;
         let _ = manifest;
@@ -4380,7 +4382,7 @@ mod tests {
     /// a completed training stage, and the chain continues into Map.
     #[tokio::test]
     async fn a_training_record_without_acceptance_recovers_into_map() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let attempt = fixture
             .driver
@@ -4411,7 +4413,7 @@ mod tests {
     /// attempt 1 persisted is never accepted afterwards.
     #[tokio::test]
     async fn invalidation_ends_the_build_and_refuses_its_record() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let rows: Vec<_> = (0..6).map(usable_row).collect();
         seed_searchable_table(&fixture, &rows, &[6]).await;
         let captured = capture(&fixture).await;
@@ -4452,7 +4454,7 @@ mod tests {
     /// checkpoint and stops the attempt before anything is persisted.
     #[tokio::test]
     async fn a_mid_stage_invalidation_stops_the_worker() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         // Two row groups so the sampling loop reaches its checkpoint twice.
         let rows: Vec<_> = (0..12).map(usable_row).collect();
         seed_searchable_table(&fixture, &rows, &[6, 6]).await;
@@ -4491,7 +4493,7 @@ mod tests {
     /// work runs.
     #[tokio::test]
     async fn cancellation_stops_the_build() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         fixture.driver.cancel();
@@ -4509,7 +4511,7 @@ mod tests {
     /// Budgeted sampling fails explicitly when no row group fits.
     #[tokio::test]
     async fn a_budget_that_fits_nothing_fails_explicitly() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let rows: Vec<_> = (0..6).map(usable_row).collect();
         seed_searchable_table(&fixture, &rows, &[6]).await;
         let captured = capture(&fixture).await;
@@ -4552,7 +4554,7 @@ mod tests {
     /// accepted manifest (design §5).
     #[tokio::test]
     async fn an_empty_input_declares_scan_only() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let table = sample_table_with_deletes_at("s3://fixture-bucket", DeleteShape::None).await;
         let mut metadata = table.metadata.clone();
         metadata["current-snapshot-id"] = serde_json::Value::Null;
@@ -4613,7 +4615,7 @@ mod tests {
     /// spent before the build reports failure.
     #[tokio::test]
     async fn null_only_inputs_fail_explicitly() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let rows = vec![None, None, None];
         seed_searchable_table(&fixture, &rows, &[3]).await;
         let outcome = fixture
@@ -4634,7 +4636,7 @@ mod tests {
     /// One process drives one build at a time.
     #[tokio::test]
     async fn a_second_concurrent_drive_is_refused() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let guard = acquire_drive_guard(INDEX, &plan.plan_id).unwrap();
@@ -4664,7 +4666,7 @@ mod tests {
     /// A record bound to another identity cannot be accepted.
     #[tokio::test]
     async fn records_bound_to_other_identities_cannot_be_accepted() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let rows: Vec<_> = (0..6).map(usable_row).collect();
         seed_searchable_table(&fixture, &rows, &[6]).await;
         let captured = capture(&fixture).await;
@@ -4722,7 +4724,7 @@ mod tests {
     /// correct physical row offsets across multiple row groups.
     #[tokio::test]
     async fn nulls_deletes_and_physical_rows_are_correct() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let mut rows: Vec<_> = (0..12).map(usable_row).collect();
         rows[3] = None;
         rows[10] = None;
@@ -4829,7 +4831,7 @@ mod tests {
             max_stage_concurrency: 2,
             ..DriverConfig::default()
         };
-        let fixture = Fixture::with_config(config);
+        let fixture = Fixture::with_config(config).await;
         // Files 0 and 1 (task 0) are fully position-deleted: the task
         // succeeds with two zero-row indexed decisions and both ordinals
         // explicitly empty.
@@ -4914,7 +4916,7 @@ mod tests {
             map_files_per_task: 2,
             ..DriverConfig::default()
         };
-        let fixture = Fixture::with_config(config);
+        let fixture = Fixture::with_config(config).await;
         // File 0: six usable rows, then a non-finite last row.
         let mut nan_rows: Vec<_> = (0..6).map(usable_row).collect();
         nan_rows.push(Some(vec![Some(f32::NAN), Some(1.0), Some(0.5)]));
@@ -5041,7 +5043,7 @@ mod tests {
     /// highest — completion record is accepted into the manifest.
     #[tokio::test]
     async fn duplicate_attempts_accept_the_highest_once() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let task = MapTaskAssignment {
@@ -5084,7 +5086,7 @@ mod tests {
     /// whose keys never collide with the orphans.
     #[tokio::test]
     async fn parts_uploaded_without_a_record_retry_with_a_fresh_attempt() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         // Worker call sequence for one file and one row group: the file
@@ -5152,7 +5154,7 @@ mod tests {
     /// as an accepted task: the record is the authority.
     #[tokio::test]
     async fn a_record_persisted_without_a_return_recovers() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         run_map_worker(
@@ -5193,7 +5195,7 @@ mod tests {
     /// structurally; both retry with a fresh attempt.
     #[tokio::test]
     async fn missing_spills_are_refused_and_retried() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let (training_id, routing) = {
@@ -5257,7 +5259,7 @@ mod tests {
     /// fresh attempt and the manifest binds only the new parts.
     #[tokio::test]
     async fn a_corrupt_part_refuses_its_record_and_retries() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let success = run_map_worker(
@@ -5304,7 +5306,7 @@ mod tests {
     /// nothing enters a manifest after invalidation.
     #[tokio::test]
     async fn revision_changes_stop_the_build_and_refuse_late_results() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         // A late, fully durable task result — persisted before the change.
@@ -5351,7 +5353,7 @@ mod tests {
     /// and stops the attempt before anything is persisted.
     #[tokio::test]
     async fn a_mid_map_invalidation_stops_the_worker() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let result = run_map_worker(
@@ -5385,7 +5387,7 @@ mod tests {
     /// being re-derived, and the manifest is never replaced.
     #[tokio::test]
     async fn a_frozen_manifest_is_reused_and_protected() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         let first = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
@@ -5439,7 +5441,7 @@ mod tests {
             map_files_per_task: 1,
             ..DriverConfig::default()
         };
-        let fixture = Fixture::with_config(config);
+        let fixture = Fixture::with_config(config).await;
         let plan = persist_plan(
             &fixture,
             &[
@@ -5519,7 +5521,7 @@ mod tests {
     /// parts still covers every eligible row exactly once.
     #[tokio::test]
     async fn over_budget_data_rotates_parts_and_stays_bounded() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(12, &[12])], &[]).await;
         capture_and_train(&fixture, &plan).await;
         // The smallest legal part budget: header + one record + trailer.
@@ -5581,7 +5583,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn the_full_chain_publishes_a_validated_index_meta() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         seed_searchable_table(
             &fixture,
             &[usable_row(0), usable_row(1), usable_row(2)],
@@ -5679,7 +5681,7 @@ mod tests {
     /// the second a compare-and-swap replace.
     #[tokio::test]
     async fn a_replacement_publication_uses_the_captured_token() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         seed_searchable_table(
             &fixture,
             &[usable_row(0), usable_row(1), usable_row(2)],
@@ -5762,7 +5764,7 @@ mod tests {
     /// refreshing anything.
     #[tokio::test]
     async fn a_conflicting_build_preserves_the_winner() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         // A pre-existing meta both plans capture as their replace condition.
         let seeded = b"{\"seeded\":true}".to_vec();
         fixture
@@ -5859,7 +5861,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published { manifest_id, .. } = outcome.state else {
@@ -5997,7 +5999,7 @@ mod tests {
     /// recheck on resume; the published meta stays exactly as it was.
     #[tokio::test]
     async fn a_corrupt_segment_fails_validation_and_preserves_the_meta() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published { segments, .. } = outcome.state else {
@@ -6052,7 +6054,7 @@ mod tests {
     /// before any identity comparison.
     #[tokio::test]
     async fn swapped_segment_bytes_fail_the_record_binding() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[4, 4])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published { segments, .. } = outcome.state else {
@@ -6096,7 +6098,7 @@ mod tests {
     /// the resume ends invalidated and never re-publishes.
     #[tokio::test]
     async fn a_revision_change_invalidates_the_resume() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published { .. } = outcome.state else {
@@ -6141,7 +6143,7 @@ mod tests {
     /// routing, no segments — with the coverage still explicit.
     #[tokio::test]
     async fn scan_only_publication_uses_the_null_contract() {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published {
@@ -6178,7 +6180,7 @@ mod tests {
             "tarn-publish-crash-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let fixture = Fixture::new_fs(&root);
+        let fixture = Fixture::new_fs(&root).await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture.driver.resume(INDEX, &plan.plan_id).await.unwrap();
         let BuildState::Published { created: true, .. } = outcome.state else {
@@ -6222,7 +6224,7 @@ mod tests {
             "tarn-publish-super-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let fixture = Fixture::new_fs(&root);
+        let fixture = Fixture::new_fs(&root).await;
         seed_searchable_table(
             &fixture,
             &[usable_row(0), usable_row(1), usable_row(2)],
@@ -6286,7 +6288,7 @@ mod tests {
             "tarn-publish-history-{}",
             uuid::Uuid::new_v4().simple()
         ));
-        let fixture = Fixture::new_fs(&root);
+        let fixture = Fixture::new_fs(&root).await;
         seed_searchable_table(
             &fixture,
             &[usable_row(0), usable_row(1), usable_row(2)],

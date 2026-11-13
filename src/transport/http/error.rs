@@ -80,6 +80,9 @@ impl From<RepoError> for ApiError {
                 Self::Internal(format!("credentials vault: {err}"))
             }
             RepoError::InvalidSpec(detail) => Self::InvalidInput(detail),
+            RepoError::LegacyLayout => Self::Internal(
+                "catalog uses the retired per-entity record layout; refusing to serve".into(),
+            ),
             RepoError::UnsupportedSchema(version) => Self::Internal(format!(
                 "catalog schema version {version} is not supported; refusing to serve"
             )),

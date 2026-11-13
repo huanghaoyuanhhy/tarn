@@ -132,10 +132,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let catalog = Catalog::new(store, vault);
     // The epoch is generated for a fresh catalog and only changes when the
     // whole catalog is deliberately reinitialized. `init` returns the stored
-    // descriptor, so an existing catalog reports its actual epoch.
+    // epoch, so an existing catalog reports its actual epoch.
     let epoch = uuid::Uuid::new_v4().to_string();
-    let descriptor = catalog.init(&epoch).await?;
-    info!(epoch = %descriptor.epoch, "catalog initialized");
+    let stored_epoch = catalog.init(&epoch).await?;
+    info!(epoch = %stored_epoch, "catalog initialized");
 
     // One data plane per process: every service that reads Source data is
     // composed over this handle, because a `ram` Source is process-local

@@ -863,11 +863,13 @@ mod tests {
         IndexBuildService::new(catalog, resolver, data_plane)
     }
 
-    fn ram_service() -> IndexBuildService<TestResolver> {
-        catalog_service(Catalog::new(
+    async fn ram_service() -> IndexBuildService<TestResolver> {
+        let catalog = Catalog::new(
             ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
             Vault::Noop,
-        ))
+        );
+        catalog.init("epoch-test").await.unwrap();
+        catalog_service(catalog)
     }
 
     fn build_config() -> IndexBuildConfig {
@@ -942,7 +944,7 @@ mod tests {
 
     #[tokio::test]
     async fn capture_persists_the_plan_and_recovery_round_trips() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
 
@@ -1037,7 +1039,7 @@ mod tests {
     /// invalidate the plan.
     #[tokio::test]
     async fn identical_spec_put_keeps_the_plan_valid() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1071,7 +1073,7 @@ mod tests {
     /// invalidates the plan.
     #[tokio::test]
     async fn mount_changes_delete_and_recreate_invalidate_the_plan() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1125,7 +1127,7 @@ mod tests {
     /// §4.1: source deletion and delete-and-recreate invalidate the plan.
     #[tokio::test]
     async fn source_changes_delete_and_recreate_invalidate_the_plan() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1167,7 +1169,7 @@ mod tests {
     /// the table's new current snapshot.
     #[tokio::test]
     async fn recovery_keeps_pinned_inputs_after_the_table_advances() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1227,7 +1229,7 @@ mod tests {
     /// instead of reporting a verdict.
     #[tokio::test]
     async fn catalog_read_failure_is_neither_valid_nor_invalidated() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1291,7 +1293,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1386,7 +1388,7 @@ mod tests {
     /// position deletes are pinned with their sequence information.
     #[tokio::test]
     async fn delete_semantics_are_preserved_in_capture() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.resolver.store();
         sample_table_with_deletes(DeleteShape::AliveEqualityDeletes)
             .await
@@ -1399,7 +1401,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, PlanError::Unsupported(_)), "{err}");
 
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.resolver.store();
         sample_table_with_deletes(DeleteShape::AlivePositionDeletes)
             .await
@@ -1430,7 +1432,7 @@ mod tests {
     /// storage configuration can hide inside it.
     #[tokio::test]
     async fn the_persisted_plan_carries_no_credentials() {
-        let service = ram_service();
+        let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
         let captured = service
@@ -1500,7 +1502,7 @@ mod tests {
     /// invalid budget fails as `InvalidConfig` even on a missing mount.
     #[tokio::test]
     async fn invalid_configurations_are_rejected_before_resolution() {
-        let service = ram_service();
+        let service = ram_service().await;
         let path = MountPath::new("/nowhere").unwrap();
 
         let mut config = build_config();

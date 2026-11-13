@@ -17,11 +17,12 @@ use tarn_core::vault::Vault;
 use tarn_format_iceberg::fixtures::sample_table;
 use tarn_storage::opendal::ObjectStore;
 
-fn state() -> Arc<AppState> {
+async fn state() -> Arc<AppState> {
     let catalog = Catalog::new(
         ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
         Vault::Noop,
     );
+    catalog.init("epoch-test").await.unwrap();
     // GET and search share one MountService — and therefore one data plane —
     // so both resolve through the same operators (a `ram` store is
     // per-instance memory).
@@ -36,8 +37,8 @@ fn state() -> Arc<AppState> {
     })
 }
 
-fn app() -> axum::Router {
-    router(state())
+async fn app() -> axum::Router {
+    router(state().await)
 }
 
 async fn send(
@@ -87,7 +88,7 @@ fn ram_body() -> Value {
 
 #[tokio::test]
 async fn source_crud_round_trip_over_http() {
-    let app = app();
+    let app = app().await;
 
     let (status, body) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -145,7 +146,7 @@ async fn source_crud_round_trip_over_http() {
 
 #[tokio::test]
 async fn invalid_requests_map_to_400_and_404() {
-    let app = app();
+    let app = app().await;
 
     // Non-ASCII names violate the SourceName contract.
     let (status, body) = send(
@@ -182,7 +183,7 @@ async fn invalid_requests_map_to_400_and_404() {
 /// not be able to plant one through the API.
 #[tokio::test]
 async fn sealed_credentials_are_rejected_as_input() {
-    let app = app();
+    let app = app().await;
     let mut body = s3_body("bucket-a");
     body["provider_config"]["cred"] = json!({
         "type": "sealed",
@@ -202,7 +203,7 @@ async fn sealed_credentials_are_rejected_as_input() {
 
 #[tokio::test]
 async fn get_connectivity_probe_reports_unreachable_backends() {
-    let app = app();
+    let app = app().await;
     // An s3 endpoint that does not exist: registration is control-plane only
     // and succeeds, but the connectivity check must report unreachable.
     let (status, _) = send(
@@ -250,7 +251,7 @@ fn mount_body(source: &str) -> Value {
 
 #[tokio::test]
 async fn list_endpoints_return_active_entities_in_order() {
-    let app = app();
+    let app = app().await;
 
     // Empty catalog: an empty JSON array, not 404.
     let (status, body) = send(&app, "GET", "/v1/sources", None).await;
@@ -327,7 +328,7 @@ async fn list_endpoints_return_active_entities_in_order() {
 
 #[tokio::test]
 async fn mount_crud_round_trip_over_http() {
-    let app = app();
+    let app = app().await;
 
     // The referenced Source must be registered before mounting.
     let (status, body) = send(
@@ -409,7 +410,7 @@ async fn mount_crud_round_trip_over_http() {
 
 #[tokio::test]
 async fn mount_paths_route_and_round_trip() {
-    let app = app();
+    let app = app().await;
     let (status, _) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
 
@@ -441,7 +442,7 @@ async fn mount_paths_route_and_round_trip() {
 
 #[tokio::test]
 async fn invalid_mount_requests_map_to_400() {
-    let app = app();
+    let app = app().await;
     let (status, _) = send(&app, "PUT", "/v1/sources/s3-prod", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
 
@@ -513,7 +514,7 @@ async fn invalid_mount_requests_map_to_400() {
 /// analogue), not just the published mapping.
 #[tokio::test]
 async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
@@ -553,7 +554,7 @@ async fn iceberg_mount_get_returns_snapshot_schema_and_stats() {
 
 #[tokio::test]
 async fn iceberg_mount_get_publishes_resolution_failures_under_status() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
     let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
     assert_eq!(status, StatusCode::CREATED);
@@ -675,7 +676,7 @@ async fn seed_searchable_data(store: &ObjectStore) {
 
 #[tokio::test]
 async fn search_returns_ranked_hits_with_payload_columns() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
@@ -786,7 +787,7 @@ async fn search_returns_ranked_hits_with_payload_columns() {
 
 #[tokio::test]
 async fn search_filters_rows_and_uses_the_id_column() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
@@ -844,7 +845,7 @@ async fn search_filters_rows_and_uses_the_id_column() {
 
 #[tokio::test]
 async fn search_errors_follow_the_design_categories() {
-    let app_state = state();
+    let app_state = state().await;
     let app = router(app_state.clone());
 
     send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;

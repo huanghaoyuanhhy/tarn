@@ -550,14 +550,13 @@ mod tests {
     use tarn_format_iceberg::fixtures::{DeleteShape, sample_table, sample_table_with_deletes};
     use tarn_storage::opendal::ObjectStore;
 
-    fn ram_service() -> MountService {
-        MountService::new(
-            Catalog::new(
-                ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-                Vault::Noop,
-            ),
-            DataPlane::new(),
-        )
+    async fn ram_service() -> MountService {
+        let catalog = Catalog::new(
+            ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+            Vault::Noop,
+        );
+        catalog.init("epoch-test").await.unwrap();
+        MountService::new(catalog, DataPlane::new())
     }
 
     async fn register_iceberg_mount(service: &MountService, column: &str) -> MountPath {
@@ -617,7 +616,7 @@ mod tests {
 
     #[tokio::test]
     async fn non_finite_query_vectors_fail_before_resolution() {
-        let service = SearchService::new(ram_service());
+        let service = SearchService::new(ram_service().await);
         let path = MountPath::new("/absent").unwrap();
         // No mount exists under this path, so the error can only be the
         // vector check: a move of the check below the catalog read would
@@ -641,7 +640,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolves_snapshot_schema_and_statistics() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.test_store(&SourceSpec::Ram).unwrap();
         sample_table().await.seed(&store).await;
         let path = register_iceberg_mount(&service, "embedding").await;
@@ -658,7 +657,7 @@ mod tests {
     /// of the pinned schema.
     #[tokio::test]
     async fn the_resolved_view_carries_the_binding_identity() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.test_store(&SourceSpec::Ram).unwrap();
         sample_table().await.seed(&store).await;
         let path = register_iceberg_mount(&service, "embedding").await;
@@ -701,7 +700,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_vector_columns_that_are_not_float_lists() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.test_store(&SourceSpec::Ram).unwrap();
         sample_table().await.seed(&store).await;
         let path = register_iceberg_mount(&service, "id").await;
@@ -712,7 +711,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_table_and_missing_source_map_to_distinct_errors() {
-        let service = ram_service();
+        let service = ram_service().await;
         // The mount references a table that was never seeded.
         let path = register_iceberg_mount(&service, "embedding").await;
         let error = service.view(&path).await.unwrap().observation.unwrap_err();
@@ -731,7 +730,7 @@ mod tests {
 
     #[tokio::test]
     async fn unknown_mounts_are_not_found() {
-        let service = ram_service();
+        let service = ram_service().await;
         let error = service
             .view(&MountPath::new("/nowhere").unwrap())
             .await
@@ -741,7 +740,7 @@ mod tests {
 
     #[tokio::test]
     async fn wrong_dimension_queries_fail_before_the_source_is_touched() {
-        let service = ram_service();
+        let service = ram_service().await;
         // The table is deliberately never seeded: a resolution that reached
         // the store would fail with TableNotFound first, so DimensionMismatch
         // proves the check runs right after the mount-record read.
@@ -784,7 +783,7 @@ mod tests {
 
     #[tokio::test]
     async fn tables_with_equality_deletes_fail_search_resolution() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.test_store(&SourceSpec::Ram).unwrap();
         sample_table_with_deletes(DeleteShape::AliveEqualityDeletes)
             .await
@@ -811,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn position_deletes_resolve_onto_the_search_view() {
-        let service = ram_service();
+        let service = ram_service().await;
         let store = service.test_store(&SourceSpec::Ram).unwrap();
         sample_table_with_deletes(DeleteShape::AlivePositionDeletes)
             .await
