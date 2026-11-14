@@ -1125,3 +1125,500 @@ fn duplicate(ordinal: u32, file: u32, row: u32, side: &str) -> std::io::Error {
         &format!("{side} stream repeats source row ({file}, {row})"),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::{
+        MAP_RECORD_SCHEMA_VERSION, MapFileDecision, MapRouting, MapTaskRecord, SpillDescriptor,
+    };
+    use crate::plan::{
+        PLAN_SCHEMA_VERSION, PlanBinding, PlanInputFile, PlanRouting, PublishCondition,
+    };
+    use tarn_core::mount::DistanceMetric;
+    use tarn_core::schema::{DataType, Field, FieldId, Schema};
+    use tarn_index::identity::{
+        GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId, SegmentOrdinal,
+        TrainingId,
+    };
+    use tarn_index::spill::{InputFile as SpillInputFile, SpillIdentity, SpillWriter};
+
+    /// A minimal validated plan fixture: one file, three dimensions, the
+    /// smallest two-segment routing.
+    fn plan() -> BuildPlanRecord {
+        let config = crate::plan::IndexBuildConfig {
+            num_clusters: 8,
+            num_segments: 2,
+            training_seed: 42,
+            segment_target_bytes: 256 * 1024 * 1024,
+            max_segments: 64,
+            chunk_payload_target_bytes: 2 * 1024 * 1024,
+        };
+        let plan = BuildPlanRecord {
+            schema_version: PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
+            plan_id: uuid::Uuid::new_v4().to_string(),
+            index_generation: uuid::Uuid::new_v4().to_string(),
+            index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),
+            binding: PlanBinding {
+                mount_path: "/x".to_owned(),
+                mount_revision: "m".to_owned(),
+                source_name: "s".to_owned(),
+                source_revision: "r".to_owned(),
+            },
+            table_root: "table".to_owned(),
+            metadata_location: "table/metadata/v1.metadata.json".to_owned(),
+            snapshot_id: Some(1),
+            schema: Schema {
+                fields: vec![Field {
+                    id: FieldId(3),
+                    name: "embedding".to_owned(),
+                    data_type: DataType::List {
+                        element: Box::new(DataType::Float32),
+                    },
+                    nullable: true,
+                }],
+            },
+            vector_column: "embedding".to_owned(),
+            vector_field_id: FieldId(3),
+            dimension: 3,
+            metric: DistanceMetric::L2,
+            bits_per_dim: 1,
+            routing: PlanRouting {
+                version: tarn_index::routing::ROUTING_VERSION,
+                strategy: tarn_index::routing::RANGE_UNIFORM.to_owned(),
+                num_clusters: config.num_clusters,
+                num_segments: config.num_segments,
+            },
+            config,
+            n_plan: 10,
+            input_files: vec![PlanInputFile {
+                input_file_id: 0,
+                uri: "s3://bucket/table/data/part-0.parquet".to_owned(),
+                path: "table/data/part-0.parquet".to_owned(),
+                file_size_in_bytes: 1024,
+                record_count: 10,
+                sequence_number: 0,
+            }],
+            position_deletes: Vec::new(),
+            publish_condition: PublishCondition::CreateNew,
+        };
+        plan.validate().expect("fixture plan validates");
+        plan
+    }
+
+    /// A test budget: a private temp root, records flushed every two rows,
+    /// a fan-in of two so three or more runs merge in multiple passes.
+    fn budget(max_run_bytes: u64) -> AuditBudget {
+        AuditBudget {
+            max_run_bytes,
+            run_buffer_bytes: 4 * AUDIT_RECORD_LEN,
+            max_fan_in: 2,
+            temp_dir: std::env::temp_dir()
+                .join(format!("tarn-audit-test-{}", uuid::Uuid::new_v4().simple())),
+            check_every_objects: 1,
+        }
+    }
+
+    fn row(file: u32, offset: u32, cluster: u32) -> AuditRow {
+        AuditRow {
+            input_file_id: file,
+            physical_row_offset: offset,
+            global_cluster_id: cluster,
+        }
+    }
+
+    /// Form a sorter over `rows` and finish it, ready for `merged_stream`.
+    fn sorter(rows: &[AuditRow], max_run_bytes: u64) -> AuditSorter {
+        let mut sorter = AuditSorter::new(&budget(max_run_bytes), "test").expect("temp dir");
+        for record in rows {
+            sorter.push(*record).expect("push");
+        }
+        sorter.finish().expect("finish");
+        sorter
+    }
+
+    /// Drain a sorter's merged stream and clean its temp directory.
+    fn drained(sorter: &mut AuditSorter) -> Vec<AuditRow> {
+        let mut stream = sorter.merged_stream().expect("merge");
+        let mut out = Vec::new();
+        while let Some(record) = stream.next().expect("stream read") {
+            out.push(record);
+        }
+        cleanup_dir(&sorter.dir);
+        out
+    }
+
+    /// One hand-built chunk payload: a 64-byte header carrying
+    /// `subsections`' directory (kind, offset, length per 32-byte entry)
+    /// plus `extra` zero bytes of payload space.
+    fn chunk_payload(subsections: &[(u16, u64, u64)], extra: usize) -> Vec<u8> {
+        let mut payload = vec![0u8; 64 + subsections.len() * 32 + extra];
+        let count = u16::try_from(subsections.len()).expect("few subsections");
+        payload[12..14].copy_from_slice(&count.to_le_bytes());
+        for (index, (kind, offset, length)) in subsections.iter().enumerate() {
+            let base = 64 + index * 32;
+            payload[base..base + 2].copy_from_slice(&kind.to_le_bytes());
+            payload[base + 8..base + 16].copy_from_slice(&offset.to_le_bytes());
+            payload[base + 16..base + 24].copy_from_slice(&length.to_le_bytes());
+        }
+        payload
+    }
+
+    /// The failure message `locator_subsection_offset` produces, or a panic
+    /// if it accepted the payload.
+    fn locator_failure(payload: &[u8]) -> String {
+        match locator_subsection_offset(payload, 0, "seg") {
+            Err(StageStop::Failed(message)) => message,
+            Ok(offset) => panic!("expected rejection, got offset {offset}"),
+            Err(other) => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn budget_validation_rejects_each_invalid_knob() {
+        let base = || AuditBudget {
+            max_run_bytes: AUDIT_RECORD_LEN as u64,
+            run_buffer_bytes: AUDIT_RECORD_LEN,
+            max_fan_in: 2,
+            temp_dir: std::env::temp_dir(),
+            check_every_objects: 1,
+        };
+        base()
+            .validate()
+            .expect("the floor of every knob validates");
+
+        let cannot_hold_one = AuditBudget {
+            max_run_bytes: AUDIT_RECORD_LEN as u64 - 1,
+            ..base()
+        };
+        assert_eq!(
+            cannot_hold_one.validate(),
+            Err("max_run_bytes (11) cannot hold one 12-byte audit record".to_owned())
+        );
+
+        let too_small = AuditBudget {
+            run_buffer_bytes: AUDIT_RECORD_LEN - 1,
+            ..base()
+        };
+        assert_eq!(
+            too_small.validate(),
+            Err("run_buffer_bytes (11) is smaller than one audit record (12 bytes)".to_owned())
+        );
+
+        let lonely_fan_in = AuditBudget {
+            max_fan_in: 1,
+            ..base()
+        };
+        assert_eq!(
+            lonely_fan_in.validate(),
+            Err("max_fan_in must be at least 2".to_owned())
+        );
+
+        let never_checks = AuditBudget {
+            check_every_objects: 0,
+            ..base()
+        };
+        assert_eq!(
+            never_checks.validate(),
+            Err("check_every_objects must be positive".to_owned())
+        );
+    }
+
+    #[test]
+    fn spill_body_len_pins_the_minimal_body() {
+        // The spill format's fixed trailer is 16 bytes and the minimal
+        // header 108, so 124 bytes is the smallest accepted part and
+        // everything above it keeps exactly its body.
+        assert_eq!(spill_body_len(123), None);
+        assert_eq!(spill_body_len(124), Some(108));
+        assert_eq!(spill_body_len(1000), Some(984));
+    }
+
+    #[test]
+    fn run_file_headers_are_rejected_on_open() {
+        let dir = budget(u64::MAX).temp_dir;
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let path = dir.join("run.bin");
+        write_run_file(&path, 64, 1, |writer| {
+            writer.write_all(&row(3, 7, 9).encode())
+        })
+        .expect("run write");
+
+        // The untampered run opens and reads back its one record.
+        let mut reader = AuditRunReader::open(&AuditRunMeta {
+            path: path.clone(),
+            count: 1,
+        })
+        .expect("valid header");
+        assert!(reader.advance().expect("record"));
+        let head = reader.head.expect("just advanced");
+        assert_eq!(
+            (
+                head.input_file_id,
+                head.physical_row_offset,
+                head.global_cluster_id
+            ),
+            (3, 7, 9)
+        );
+        assert!(!reader.advance().expect("eof"));
+
+        // Each header field is checked independently.
+        let tampered = |range: std::ops::Range<usize>, value: u16| {
+            let mut bytes = std::fs::read(&path).expect("run read");
+            bytes[range].copy_from_slice(&value.to_le_bytes());
+            std::fs::write(&path, bytes).expect("run rewrite");
+        };
+        let open_failure = || {
+            AuditRunReader::open(&AuditRunMeta {
+                path: path.clone(),
+                count: 1,
+            })
+            .err()
+            .unwrap_or_else(|| panic!("the tampered run must not open"))
+        };
+        tampered(0..2, 0);
+        assert_eq!(open_failure().to_string(), "audit run magic mismatch");
+
+        tampered(
+            0..2,
+            u16::from(AUDIT_RUN_MAGIC[0]) | (u16::from(AUDIT_RUN_MAGIC[1]) << 8),
+        );
+        tampered(4..6, 2);
+        assert_eq!(open_failure().to_string(), "unsupported audit run version");
+
+        tampered(4..6, 1);
+        tampered(6..8, 13);
+        assert_eq!(
+            open_failure().to_string(),
+            "audit run record length mismatch"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn locator_subsection_offset_bounds_are_enforced() {
+        // Truncated before the fixed 64-byte chunk header.
+        let payload = vec![0u8; 63];
+        assert!(locator_failure(&payload).contains("chunk 0 payload is truncated"));
+
+        // Zero declared subsections.
+        let payload = chunk_payload(&[], 0);
+        assert!(
+            locator_failure(&payload).contains("chunk 0 subsection directory is out of bounds")
+        );
+
+        // Directory declares two entries but the payload holds one.
+        let mut payload = chunk_payload(&[(SubsectionKind::Codes.code(), 96, 8)], 0);
+        payload[12..14].copy_from_slice(&2u16.to_le_bytes());
+        assert!(
+            locator_failure(&payload).contains("chunk 0 subsection directory is out of bounds")
+        );
+
+        let locators = SubsectionKind::Locators.code();
+
+        // Locators subsection reaching past the payload.
+        let payload = chunk_payload(&[(locators, 96, 1000)], 0);
+        assert!(
+            locator_failure(&payload).contains("chunk 0 locators are out of bounds or misaligned")
+        );
+
+        // A length that is not a whole number of 8-byte locators.
+        let payload = chunk_payload(&[(locators, 96, 12)], 64);
+        assert!(
+            locator_failure(&payload).contains("chunk 0 locators are out of bounds or misaligned")
+        );
+
+        // A directory without any Locators entry.
+        let payload = chunk_payload(&[(SubsectionKind::Codes.code(), 96, 8)], 8);
+        assert!(locator_failure(&payload).contains("chunk 0 declares no locators subsection"));
+
+        // A walk past a non-locators entry finds the second entry's offset.
+        let payload = chunk_payload(
+            &[(SubsectionKind::Codes.code(), 96, 8), (locators, 128, 32)],
+            64,
+        );
+        assert_eq!(
+            locator_subsection_offset(&payload, 0, "seg").expect("valid directory"),
+            128
+        );
+    }
+
+    #[test]
+    fn compare_streams_rejects_a_misrouted_cluster() {
+        // Same identity, different cluster: the misrouting a count-only
+        // comparison would miss.
+        let mut expected = sorter(&[row(1, 1, 5)], u64::MAX);
+        let mut actual = sorter(&[row(1, 1, 6)], u64::MAX);
+        let err = {
+            let mut left = expected.merged_stream().expect("merge");
+            let mut right = actual.merged_stream().expect("merge");
+            compare_streams(&mut left, &mut right, 0)
+        }
+        .expect_err("cluster mismatch must fail");
+        assert_eq!(
+            err.to_string(),
+            "ordinal 0: source row (1, 1) is expected in cluster 5 but the segment places it in 6"
+        );
+        cleanup_dir(&expected.dir);
+        cleanup_dir(&actual.dir);
+
+        // Agreement passes with the compared count.
+        let mut expected = sorter(&[row(1, 1, 5), row(2, 0, 7)], u64::MAX);
+        let mut actual = sorter(&[row(2, 0, 7), row(1, 1, 5)], u64::MAX);
+        let compared = {
+            let mut left = expected.merged_stream().expect("merge");
+            let mut right = actual.merged_stream().expect("merge");
+            compare_streams(&mut left, &mut right, 3)
+        }
+        .expect("equal streams compare");
+        assert_eq!(compared, 2);
+        cleanup_dir(&expected.dir);
+        cleanup_dir(&actual.dir);
+    }
+
+    #[test]
+    fn merged_stream_sorts_across_multi_pass_merges() {
+        // Seven rows with a two-record run budget form four runs, so a
+        // fan-in of two needs two merge passes before the final stream.
+        let input = [
+            row(2, 0, 0),
+            row(0, 1, 0),
+            row(1, 2, 0),
+            row(0, 0, 0),
+            row(3, 1, 0),
+            row(2, 2, 0),
+            row(1, 0, 0),
+        ];
+        let mut sorter = sorter(&input, AUDIT_RECORD_LEN as u64);
+        assert!(sorter.runs.len() > sorter.max_fan_in, "multi-pass shape");
+        let merged = drained(&mut sorter);
+        let keys: Vec<(u32, u32)> = merged
+            .iter()
+            .map(|record| (record.input_file_id, record.physical_row_offset))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![(0, 0), (0, 1), (1, 0), (1, 2), (2, 0), (2, 2), (3, 1)]
+        );
+    }
+
+    /// A synchronous checkpoint shim: the worker is async but these tests
+    /// run it directly.
+    struct PassCheckpoint;
+
+    #[allow(clippy::unused_async_trait_impl)] // the trait's contract is async
+    impl StageCheckpoint for PassCheckpoint {
+        async fn checkpoint(&self) -> Result<(), StageStop> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn an_explicit_empty_output_with_indexed_spills_is_refused() {
+        let plan = plan();
+        let training_id = uuid::Uuid::new_v4().to_string();
+        let routing = MapRouting {
+            num_clusters: plan.config.num_clusters,
+            num_segments: plan.config.num_segments,
+        };
+        let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
+
+        // One spill part with two indexed records for ordinal 0.
+        let identity = SpillIdentity {
+            index_generation: IndexGeneration::from_uuid(
+                uuid::Uuid::parse_str(&plan.index_generation).unwrap(),
+            ),
+            training_id: TrainingId::from_uuid(uuid::Uuid::parse_str(&training_id).unwrap()),
+            plan_id: PlanId::from_uuid(uuid::Uuid::parse_str(&plan.plan_id).unwrap()),
+            task_id: 0,
+            attempt_id: 1,
+            part_id: 0,
+            target_ordinal: SegmentOrdinal::new(0),
+            dimension: plan.dimension,
+            num_clusters: routing.num_clusters,
+            num_segments: routing.num_segments,
+        };
+        let input_files = vec![SpillInputFile {
+            id: InputFileId::new(0),
+            identity: plan.input_files[0].uri.clone(),
+        }];
+        let mut writer = SpillWriter::new(Vec::new(), identity, &input_files).unwrap();
+        for offset in 0..2u32 {
+            writer
+                .push(&tarn_index::spill::SpillRecord {
+                    global_cluster_id: GlobalClusterId::new(0),
+                    input_file_id: InputFileId::new(0),
+                    physical_row_offset: PhysicalRowOffset::new(offset),
+                    bias: 1.5,
+                    multiplier: 2.5,
+                    code: vec![0u8; 1],
+                })
+                .unwrap();
+        }
+        let (bytes, summary) = writer.finish().unwrap();
+        let key =
+            crate::map::spill_part_key(&plan.tenant, &plan.index_id, &plan.plan_id, 0, 1, 0, 0);
+        store.create_new(&key, &bytes).await.unwrap();
+
+        let record = MapTaskRecord {
+            schema_version: MAP_RECORD_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            task_id: 0,
+            attempt: 1,
+            training_id: training_id.clone(),
+            routing,
+            files: vec![MapFileDecision {
+                input_file_id: 0,
+                indexed: true,
+                indexed_rows: 2,
+                fallback_reason: None,
+            }],
+            spills: vec![SpillDescriptor {
+                key: key.clone(),
+                target_ordinal: 0,
+                part_id: 0,
+                record_count: summary.record_count,
+                crc32c: summary.crc32c,
+                length: u64::try_from(bytes.len()).unwrap(),
+            }],
+            empty_ordinals: vec![1],
+            rows_deleted: 0,
+            rows_null: 0,
+            rows_unencodable: 0,
+            completed_at_unix: 0,
+        };
+        let manifest = Arc::new(
+            AcceptedManifest::derive(&plan, Some(&training_id), Some(routing), &[(0, 1, &record)])
+                .expect("fixture manifest derives"),
+        );
+        assert_eq!(manifest.spills.len(), 1, "the spill is accepted");
+
+        let worker = AuditWorker {
+            plan,
+            state: store,
+            manifest,
+            training_id,
+            ordinal: 0,
+            output: Some(AcceptedOutput {
+                ordinal: 0,
+                attempt: 1,
+                outcome: ReduceOutcome::Empty {
+                    reason: "fixture".to_owned(),
+                },
+            }),
+            budget: budget(u64::MAX),
+            checkpoint: Arc::new(PassCheckpoint),
+        };
+        let Err(StageStop::Failed(message)) = worker.run().await else {
+            panic!("an empty output over indexed spills must fail the audit");
+        };
+        assert_eq!(
+            message,
+            "ordinal 0 declares an empty output but its accepted spills carry 2 indexed records"
+        );
+    }
+}
