@@ -37,6 +37,7 @@ use tarn_core::mount::{DistanceMetric, MountPath};
 use tarn_core::schema::{FieldId, Schema};
 use tarn_format_iceberg::TableSnapshot;
 use tarn_index::identity::{IndexGeneration, PlanId};
+use tarn_index::meta::{index_meta_head_from_keys, index_meta_versions_prefix, staging_root};
 use tarn_index::plan::{BITS_PER_DIM, sum_plan_rows};
 use tarn_index::routing::{ClusterRouting, RANGE_UNIFORM, ROUTING_VERSION};
 use tarn_storage::data_plane::DataPlane;
@@ -46,14 +47,6 @@ use crate::resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 
 /// Plan record schema version. Changing the layout changes the version.
 pub const PLAN_SCHEMA_VERSION: u32 = 3;
-
-/// The index plane's per-tenant prefixes in the shared Tarn-owned storage,
-/// and the published-meta key the plan's CAS condition targets (TIDX design
-/// §9.4). Both live in `tarn-index::meta` so the query side derives the same
-/// key; the build workspace composes from [`staging_prefix`].
-pub use tarn_index::meta::{
-    index_meta_head_from_keys, index_meta_versions_prefix, indexes_prefix, staging_root,
-};
 
 /// Root of one build's staging workspace: every intermediate artifact of the
 /// build — the plan, the stage records and the spill parts — lives under it.

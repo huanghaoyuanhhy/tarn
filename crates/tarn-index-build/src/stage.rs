@@ -30,7 +30,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{BuildPlanRecord, indexes_prefix, staging_prefix};
+use crate::plan::{BuildPlanRecord, staging_prefix};
+use tarn_index::meta::indexes_prefix;
 
 /// Completion-record schema version. Changing the layout changes the
 /// version.

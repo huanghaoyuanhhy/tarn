@@ -14,7 +14,7 @@ use crate::meta::{
 };
 use crate::plan::{
     PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanInputFile, PlanRouting, PublishCondition,
-    indexes_prefix, plan_key, staging_root,
+    plan_key,
 };
 use crate::reduce::read_segment_whole;
 use crate::resolve::ResolvedBuild;
@@ -34,7 +34,8 @@ use tarn_index::identity::{
     SegmentOrdinal, TrainingId,
 };
 use tarn_index::meta::{
-    index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
+    index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix, indexes_prefix,
+    staging_root,
 };
 use tarn_index::plan::BITS_PER_DIM;
 use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};

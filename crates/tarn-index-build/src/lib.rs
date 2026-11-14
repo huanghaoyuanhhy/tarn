@@ -58,8 +58,7 @@ pub use meta::{
 pub use plan::{
     BuildPlanRecord, CapturedPlan, IndexBuildConfig, IndexBuildService, InvalidationReason,
     PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile, PlanRouting,
-    PlanValidity, PublishCondition, RecoveredBuild, Recovery, index_meta_head_from_keys,
-    index_meta_versions_prefix, indexes_prefix, plan_key, staging_prefix, staging_root,
+    PlanValidity, PublishCondition, RecoveredBuild, Recovery, plan_key, staging_prefix,
 };
 pub use publish::{PublicationOutcome, attempt_publication};
 pub use reduce::{
@@ -73,5 +72,8 @@ pub use stage::{
     BuildStatus, SampleSummary, StageCheckpoint, StageStop, TrainingAttemptSuccess,
     TrainingOutcome, TrainingRecord, status_key, training_artifact_key, training_record_key,
     training_results_prefix,
+};
+pub use tarn_index::meta::{
+    index_meta_head_from_keys, index_meta_versions_prefix, indexes_prefix, staging_root,
 };
 pub use train::{TrainError, TrainedParameters, floor_power_of_two, rotate, train};

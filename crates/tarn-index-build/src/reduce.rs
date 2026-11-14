@@ -60,8 +60,9 @@ use tarn_storage::opendal::ObjectStore;
 
 use crate::manifest::{AcceptedManifest, AcceptedSpill};
 use crate::map::MapRouting;
-use crate::plan::{BuildPlanRecord, indexes_prefix, staging_prefix};
+use crate::plan::{BuildPlanRecord, staging_prefix};
 use crate::stage::{StageCheckpoint, StageStop, unix_now};
+use tarn_index::meta::indexes_prefix;
 
 /// Reduce completion-record schema version. Changing the layout changes the
 /// version.
@@ -2016,7 +2017,6 @@ pub(crate) fn read_segment_whole(
 mod tests {
     use super::*;
     use crate::map::{MapFileDecision, SpillDescriptor};
-    use crate::plan::indexes_prefix;
     use crate::sampling::SampleOutcome;
     use crate::train::train;
     use tarn_core::mount::DistanceMetric;
