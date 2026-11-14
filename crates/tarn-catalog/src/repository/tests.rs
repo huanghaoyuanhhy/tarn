@@ -87,22 +87,6 @@ async fn init_is_idempotent_and_reports_the_stored_epoch() {
 }
 
 #[tokio::test]
-async fn a_retired_per_entity_layout_is_rejected_loudly() {
-    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    store
-        .create_new("_tarn/v1/catalog/catalog.json", b"{\"epoch\":\"old\"}")
-        .await
-        .unwrap();
-    store
-        .create_new("_tarn/v1/catalog/sources/lake.json", b"{}")
-        .await
-        .unwrap();
-    let catalog = Catalog::new(store, Vault::Noop);
-    let err = catalog.init("epoch-1").await.unwrap_err();
-    assert!(matches!(err, RepoError::LegacyLayout), "{err}");
-}
-
-#[tokio::test]
 async fn put_get_round_trip_preserves_created_at() {
     let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();

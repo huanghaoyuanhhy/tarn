@@ -32,10 +32,7 @@ use tarn_storage::opendal::{ObjectStore, StoreError};
 use tokio::sync::Mutex;
 
 use crate::head;
-use crate::layout::{
-    CATALOG_DESCRIPTOR_KEY, SOURCES_PREFIX, TenantId, parse_key, parse_version, version_key,
-    versions_prefix,
-};
+use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
 use crate::snapshot::{CatalogSnapshot, EntityEntry};
 
 /// Re-read/re-submit attempts before giving up with [`RepoError::Conflict`].
@@ -94,10 +91,6 @@ pub enum RepoError {
     Corrupt { key: String, detail: String },
     #[error("catalog record could not be encoded: {0}")]
     Encode(String),
-    #[error(
-        "catalog uses the retired per-entity record layout; no automatic migration is provided"
-    )]
-    LegacyLayout,
     #[error("credentials vault: {0}")]
     Vault(#[from] VaultError),
     #[error("entity spec is invalid: {0}")]
@@ -329,24 +322,6 @@ impl CatalogState {
                 );
             }
         }
-    }
-
-    /// Whether the store still holds the retired per-entity layout.
-    async fn legacy_layout_present(&self) -> Result<bool, StoreError> {
-        if self
-            .store
-            .read_plain(CATALOG_DESCRIPTOR_KEY)
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        Ok(self
-            .store
-            .list(SOURCES_PREFIX)
-            .await?
-            .iter()
-            .any(|key| parse_key(SOURCES_PREFIX, key).is_some()))
     }
 }
 
@@ -648,26 +623,21 @@ impl Catalog {
         self.state.current(&request_tenant()).await
     }
 
-    /// Initialize the default tenant's chain: reject a retired per-entity
-    /// layout loudly, then atomically create the genesis snapshot. A racing
-    /// or repeated init resolves the existing head instead, so every caller
-    /// ends on the same catalog.
+    /// Initialize the default tenant's chain: atomically create the genesis
+    /// snapshot. A racing or repeated init resolves the existing head
+    /// instead, so every caller ends on the same catalog.
     ///
     /// Returns the epoch actually in effect — the caller's value for a fresh
     /// catalog, the stored one otherwise.
     ///
     /// # Errors
-    /// Returns [`RepoError::LegacyLayout`] when per-entity records are
-    /// present, and store errors otherwise.
+    /// Returns store errors.
     ///
     /// # Panics
     /// Never: the genesis version is the constant 1, which [`version_key`]
     /// always accepts.
     pub async fn init(&self, epoch: &str) -> Result<String, RepoError> {
         let tenant = request_tenant();
-        if self.state.legacy_layout_present().await? {
-            return Err(RepoError::LegacyLayout);
-        }
         let snapshot = CatalogSnapshot::genesis(1, epoch);
         let bytes = snapshot.encode(&self.state.vault, &tenant)?;
         let key = version_key(&tenant, 1).expect("the genesis version is 1");

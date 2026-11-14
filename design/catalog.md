@@ -184,10 +184,9 @@ loop:
 - After a successful commit the writer admits its snapshot into the
   process-local cache: read-your-writes is exact within the process.
 
-`init` bootstraps a tenant: it rejects a store that still holds the retired
-per-entity layout loudly (`LegacyLayout`), then creates the genesis version
-1. A racing or repeated init resolves the existing head and reports its
-epoch, so every caller converges on the same catalog.
+`init` bootstraps a tenant: it creates the genesis version 1. A racing or
+repeated init resolves the existing head and reports its epoch, so every
+caller converges on the same catalog.
 
 ## 6. Deletes are absence
 
@@ -379,7 +378,7 @@ races are decided by the store, not by lock timing:
   specs race to a last-writer-wins state;
 - compaction retains exactly the newest window while every entity stays
   readable;
-- legacy-layout rejection at init; head probe behavior (fresh cache served
+- head probe behavior (fresh cache served
   without re-decode, stale cache refreshed, trimmed window rediscovered).
 
 The live suite (`crates/tarn-catalog/tests/s3_live.rs`) runs the same
@@ -401,8 +400,9 @@ and `get` returns the state of one committed snapshot.
 
 ## 14. Compatibility
 
-There is no production data and no migration: a store holding the retired
-per-entity layout (`catalog.json`, `sources/`, `mounts/`) is rejected with
-`LegacyLayout` at init. Wipe the store or use a fresh base path. The `_tarn/v1`
+There is no production data and no migration: the format changed before any
+deployment, so no legacy-layout detection remains either — a store still
+holding the retired per-entity layout (`catalog.json`, `sources/`, `mounts/`)
+is simply not recognized; wipe it or use a fresh base path. The `_tarn/v1`
 namespace is unchanged; the index plane is unaffected and keeps its own
 prefix.

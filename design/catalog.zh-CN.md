@@ -151,9 +151,8 @@ loop:
   陈旧的数据——有界陈旧，永不不一致。
 - 提交成功后写者把自己的快照放进进程内缓存：进程内 read-your-writes 是精确的。
 
-`init` 引导一个租户：对仍持有旧单实体布局的存储响亮拒绝（`LegacyLayout`），然后
-创建 genesis 版本 1。竞争或重复的 init 解析现有 head 并报告其 epoch，所有调用方
-收敛到同一个 catalog。
+`init` 引导一个租户：创建 genesis 版本 1。竞争或重复的 init 解析现有 head 并报告
+其 epoch，所有调用方收敛到同一个 catalog。
 
 ## 6. 删除即缺席
 
@@ -291,7 +290,7 @@ compaction/defrag 的同构——而不是改 schema。
 - 竞争性质：N 个并发写者连续落地、每个版本号恰一次提交；相同 spec 的并发 PUT
   折叠成一个版本；不同 spec 竞争收敛到 last-writer-wins；
 - compaction 恰好保留最新窗口且所有实体仍可读；
-- init 时的旧布局拒绝；head probe 行为（新鲜缓存不重解码、陈旧缓存刷新、窗口被
+- head probe 行为（新鲜缓存不重解码、陈旧缓存刷新、窗口被
   裁后重新发现）。
 
 live 套件（`crates/tarn-catalog/tests/s3_live.rs`）在真实 S3 兼容端点上运行同样
@@ -310,6 +309,7 @@ cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
 
 ## 14. 兼容性
 
-没有生产数据、没有迁移：持有旧单实体布局（`catalog.json`、`sources/`、`mounts/`）
-的存储在 init 时被 `LegacyLayout` 拒绝。清空存储或换新的 base path。`_tarn/v1`
+没有生产数据、没有迁移：格式在任何部署之前就已更换，因此也不再保留旧布局检测——
+仍持有旧单实体布局（`catalog.json`、`sources/`、`mounts/`）的存储不被识别，需清空
+存储或换新的 base path。`_tarn/v1`
 命名空间不变；index 平面不受影响，保持自己的前缀。

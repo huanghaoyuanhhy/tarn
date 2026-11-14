@@ -6,14 +6,8 @@
 //! snapshot per tenant version under `tenants/<tenant>/versions/`, named
 //! `{u64::MAX - version:020}.json` after Lance V2 so the lexicographically
 //! first key of an ascending listing is the newest version.
-//!
-//! The retired per-entity keys (`catalog.json`, `sources/`) are kept only
-//! for legacy-layout detection: a store that still holds them is rejected
-//! loudly instead of silently served.
 
 pub const CATALOG_PREFIX: &str = "_tarn/v1";
-pub const CATALOG_DESCRIPTOR_KEY: &str = "_tarn/v1/catalog/catalog.json";
-pub const SOURCES_PREFIX: &str = "_tarn/v1/catalog/sources/";
 
 /// Root of the per-tenant version chains.
 pub const TENANTS_PREFIX: &str = "_tarn/v1/catalog/tenants/";
@@ -100,18 +94,6 @@ pub fn parse_version(key: &str) -> Option<u64> {
     tarn_core::chain::parse_version_object("", name)
 }
 
-/// Rebuild the encoded key component of a retired per-entity record under
-/// `entity_prefix`. Only direct `<encoded>.json` objects count; nested keys
-/// from older layouts are not records.
-#[must_use]
-pub fn parse_key(entity_prefix: &str, key: &str) -> Option<String> {
-    let component = key.strip_prefix(entity_prefix)?.strip_suffix(".json")?;
-    if component.is_empty() || component.contains('/') {
-        return None;
-    }
-    Some(component.to_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,33 +167,8 @@ mod tests {
             "_tarn/v1/catalog/tenants/default/versions/184467440737095516140.json",
             "_tarn/v1/catalog/tenants/default/versions/1844674407370955161x.json",
             "_tarn/v1/catalog/tenants/default/versions/current.json",
-            "_tarn/v1/catalog/sources/s3-prod.json",
         ] {
             assert_eq!(parse_version(rejected), None, "{rejected}");
         }
-    }
-
-    #[test]
-    fn legacy_record_keys_are_still_recognized_for_rejection() {
-        // The retired per-entity layout is detected, not served: init turns
-        // any of these objects into a loud LegacyLayout error.
-        assert_eq!(CATALOG_DESCRIPTOR_KEY, "_tarn/v1/catalog/catalog.json");
-        assert_eq!(
-            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/s3-prod.json"),
-            Some("s3-prod".to_owned())
-        );
-        assert_eq!(
-            parse_key(
-                SOURCES_PREFIX,
-                "_tarn/v1/catalog/sources/s3-prod/current.json"
-            ),
-            None,
-            "nested keys were never records"
-        );
-        assert_eq!(parse_key(SOURCES_PREFIX, CATALOG_DESCRIPTOR_KEY), None);
-        assert_eq!(
-            parse_key(SOURCES_PREFIX, "_tarn/v1/catalog/sources/.json"),
-            None
-        );
     }
 }
