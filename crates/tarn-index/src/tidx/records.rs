@@ -226,14 +226,15 @@ fn decode_component_codes(bytes: &[u8], u16_at: &impl Fn(usize) -> u16) -> Resul
     CodeLayout::from_code(bytes[30])?;
     FactorCodec::from_code(u16_at(34))?;
     LocatorCodec::from_code(u16_at(36))?;
-    for (offset, what) in [(28, "quantizer"), (32, "code_layout"), (40, "transform")] {
+    // Component versions at their fixed offsets; the kind code beside each
+    // version travels in the error, so no per-component label is needed.
+    for offset in [28, 32, 40] {
         if u16_at(offset) != VectorConfig::VERSION {
             return Err(TidxError::UnsupportedComponent {
                 kind: u32::from(u16_at(offset)),
                 version: u16_at(offset),
             });
         }
-        let _ = what;
     }
     Ok(())
 }
