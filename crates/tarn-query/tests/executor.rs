@@ -20,7 +20,7 @@ use tarn_query::batch::{
 };
 use tarn_query::error::{ScanError, SearchError};
 use tarn_query::scan::{FileLayout, FileScanner, FileScannerFactory, RowGroupLayout, SearchLimits};
-use tarn_query::{ScanSource, SearchExecutor};
+use tarn_query::{PublishedIndex, ScanSource, SearchExecutor};
 
 // ---- fake data ----
 
@@ -436,10 +436,51 @@ fn source(store: &FakeStore, metric: DistanceMetric) -> ScanSource {
                 metadata_ttl_seconds: 0,
             },
         },
+        tenant: "default".into(),
+        index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".into(),
+        mount_path: "/m".into(),
+        mount_revision: "m1".into(),
+        source_name: "lake".into(),
+        source_revision: "s1".into(),
+        table_identity: "table".into(),
+        schema_identity: "abc123".into(),
+        vector_field_id: 3,
         snapshot_id: Some(1),
         schema: schema(),
         files: store.file_info(),
         position_deletes: Vec::new(),
+    }
+}
+
+/// These tests exercise the scan path only; the seam is never called
+/// because every request arrives as `PublishedIndex::NotConsulted`.
+#[derive(Clone)]
+struct NoIndex;
+
+impl tarn_query::IndexSource for NoIndex {
+    fn read(&self, key: &str) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "no index in this test".into(),
+            })
+        }
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        _start: u64,
+        _end: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "no index in this test".into(),
+            })
+        }
     }
 }
 
@@ -510,8 +551,14 @@ async fn run(
     let factory = FakeFactory {
         store: Arc::clone(store),
     };
-    let executor = SearchExecutor::with_limits(factory, SearchLimits::default());
-    executor.search(&source(store, metric), &query).await
+    let executor = SearchExecutor::with_limits(factory, NoIndex, SearchLimits::default());
+    executor
+        .search(
+            &source(store, metric),
+            &query,
+            &PublishedIndex::NotConsulted,
+        )
+        .await
 }
 
 // ---- tests ----
@@ -583,10 +630,15 @@ async fn locator_ids_without_payload_skip_the_projection_reads() {
         FakeFactory {
             store: Arc::clone(&store),
         },
+        NoIndex,
         SearchLimits::default(),
     );
     let response = executor
-        .search(&source, &query(vec![1.0, 0.0, 0.0], 3, None, &[]))
+        .search(
+            &source,
+            &query(vec![1.0, 0.0, 0.0], 3, None, &[]),
+            &PublishedIndex::NotConsulted,
+        )
         .await
         .unwrap();
 
@@ -934,14 +986,21 @@ async fn position_deletes_remove_their_rows() {
         record_count: 2,
         sequence_number: 3,
     }];
-    let executor = SearchExecutor::new(FakeFactory {
-        store: Arc::clone(&store),
-    });
+    let executor = SearchExecutor::new(
+        FakeFactory {
+            store: Arc::clone(&store),
+        },
+        NoIndex,
+    );
 
     // The delete file's sequence number is above the data file's, so it
     // applies: rows 1 (`b`) and 3 (`d`) never reach the Top-K.
     let response = executor
-        .search(&source, &query(vec![1.0, 0.0, 0.0], 5, None, &[]))
+        .search(
+            &source,
+            &query(vec![1.0, 0.0, 0.0], 5, None, &[]),
+            &PublishedIndex::NotConsulted,
+        )
         .await
         .unwrap();
     let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();
@@ -952,7 +1011,11 @@ async fn position_deletes_remove_their_rows() {
     // zero; the locator tie-break keeps `b` first.
     source.position_deletes[0].sequence_number = 2;
     let response = executor
-        .search(&source, &query(vec![1.0, 0.0, 0.0], 5, None, &[]))
+        .search(
+            &source,
+            &query(vec![1.0, 0.0, 0.0], 5, None, &[]),
+            &PublishedIndex::NotConsulted,
+        )
         .await
         .unwrap();
     let ids: Vec<&str> = response.hits.iter().map(|hit| hit.id.as_str()).collect();

@@ -7,6 +7,9 @@ mod index_build;
 mod service;
 mod transport;
 
+#[cfg(test)]
+mod ann_e2e;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -146,7 +149,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         ),
         other => info!(vault = other.provider_name(), "credential vault configured"),
     }
-    let catalog = Catalog::new(store, vault);
+    let catalog = Catalog::new(store.clone(), vault);
     // The epoch is generated for a fresh catalog and only changes when the
     // whole catalog is deliberately reinitialized. `init` returns the stored
     // epoch, so an existing catalog reports its actual epoch.
@@ -161,7 +164,7 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let mount_service = crate::service::MountService::new(catalog.clone(), data_plane);
     let app = router(Arc::new(AppState {
         service: mount_service.clone(),
-        search: crate::service::SearchService::new(mount_service),
+        search: crate::service::SearchService::new(mount_service, store),
         catalog,
     }));
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;

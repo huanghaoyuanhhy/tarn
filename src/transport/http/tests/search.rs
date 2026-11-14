@@ -363,3 +363,110 @@ async fn search_errors_follow_the_design_categories() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
     assert_eq!(body["error"], "unavailable");
 }
+
+/// The mode and ann vocabulary over HTTP: an auto request reports its
+/// execution and plan reason, exact reports a scan without index reads,
+/// and an exact request carrying ann parameters is a 400 — even though no
+/// index is published in this fixture at all.
+#[tokio::test]
+async fn search_reports_execution_and_enforces_the_mode_rules() {
+    let app_state = state().await;
+    let app = router(app_state.clone());
+
+    send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
+    sample_table().await.seed(&store).await;
+    seed_searchable_data(&store).await;
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+
+    // Omitted mode == explicit auto, and both accept ann parameters; with
+    // nothing published the request scans and says why.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "mode": "auto",
+        "ann": { "nprobe": 2 }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["execution"], "scan");
+    assert_eq!(body["plan_reason"], "no index is published for this mount");
+    assert!(body["index_generation"].is_null());
+    assert_eq!(body["index_io"]["object_gets"], 0);
+
+    let query = json!({ "vector": [1.0, 0.0, 0.0], "top_k": 2 });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["execution"], "scan");
+    assert_eq!(body["plan_reason"], "no index is published for this mount");
+
+    // Exact scans without consulting the index plane.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "mode": "exact"
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["execution"], "scan");
+    assert_eq!(
+        body["plan_reason"],
+        "exact mode requested a full snapshot scan"
+    );
+
+    // exact + ann → 400, before any index or store read.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "mode": "exact",
+        "ann": { "nprobe": 2 }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap()
+            .contains("does not accept"),
+        "{body}"
+    );
+
+    // R below top_k → 400 even with no index available.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 8,
+        "ann": { "candidate_limit": 4 }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["message"].as_str().unwrap().contains("at least top_k"),
+        "{body}"
+    );
+
+    // A nprobe over the service bound → 400.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "ann": { "nprobe": 5000 }
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    // Unknown mode spellings are rejected by the request decode.
+    let query = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "mode": "fast"
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+}

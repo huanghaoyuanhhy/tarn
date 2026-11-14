@@ -1,0 +1,516 @@
+//! The ANN request-path end to end (search design §14, acceptance §15.3):
+//! a real index build published through the meta version chain, queried
+//! through the composition seam (`SearchService`), with the exact scan as
+//! the oracle. Correctness and recall are deliberately separated: this
+//! suite pins identity, scoring, coverage and fallback behavior on small
+//! fixtures where probing every cluster keeps every indexed row, so the
+//! ANN result must *equal* the exact scan — recall quality against larger
+//! datasets belongs to the offline harness.
+
+use tarn_catalog::repository::{Catalog, MountEntity};
+use tarn_core::clock::unix_now;
+use tarn_core::mount::{
+    CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
+};
+use tarn_core::query::{SearchMode, SearchQuery};
+use tarn_core::source::{SourceName, SourceSpec};
+use tarn_format_iceberg::fixtures::{DeleteShape, sample_table_with_deletes};
+use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
+use tarn_index_build::{
+    BuildDriver, BuildState, DriverConfig, IndexBuildConfig, IndexBuildService,
+};
+use tarn_storage::data_plane::DataPlane;
+use tarn_storage::opendal::ObjectStore;
+
+use crate::service::{MountService, SearchService, SearchServiceError};
+
+/// The ram catalog + data plane + mount service the whole chain composes
+/// over. Two ram stores back the fixture: the catalog store (which is the
+/// index plane — the driver publishes the meta chain through the catalog's
+/// store) and the Source data plane, whose `ram` operator is per-operator
+/// isolated memory, so every party that reads Source data must share one
+/// `DataPlane`.
+async fn compose() -> (Catalog, MountService, DataPlane, ObjectStore) {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let catalog = Catalog::new(store.clone(), tarn_core::vault::Vault::Noop);
+    catalog.init("ann-e2e").await.unwrap();
+    let data_plane = DataPlane::new();
+    let mounts = MountService::new(catalog.clone(), data_plane.clone());
+    (catalog, mounts, data_plane, store)
+}
+
+async fn register_mount(catalog: &Catalog, path: &str, metric: DistanceMetric) -> MountPath {
+    catalog
+        .sources()
+        .put(
+            &SourceName::new("lake").unwrap(),
+            SourceSpec::Ram,
+            unix_now(),
+        )
+        .await
+        .unwrap();
+    let spec = MountSpec {
+        source: SourceName::new("lake").unwrap(),
+        subpath: "table".into(),
+        format: TableFormat::Iceberg,
+        vector_schema: VectorSchema {
+            column: "embedding".into(),
+            metric,
+            dimension: 3,
+        },
+        id_column: Some("label".into()),
+        cache_policy: CachePolicy {
+            metadata_ttl_seconds: 300,
+        },
+    };
+    let path = MountPath::new(path).unwrap();
+    catalog.mounts().put(&path, spec, unix_now()).await.unwrap();
+    path
+}
+
+async fn mount_entity(catalog: &Catalog, path: &MountPath) -> MountEntity {
+    catalog.mounts().get(path).await.unwrap()
+}
+
+/// Seed the fixture table's metadata and its real data file: three rows —
+/// `apple` [1,0,0], a null label [0.6,0.8,0], `zebra` [0,1,0] — matching
+/// the manifest's declared bounds (ids 5..=9, one null label).
+async fn seed_table(store: &ObjectStore, deletes: DeleteShape) {
+    let table = sample_table_with_deletes(deletes).await;
+    table.seed(store).await;
+    let fixture = ParquetFixture {
+        columns: vec![
+            FixtureColumn {
+                id: 1,
+                name: "id".into(),
+                values: ScalarValues::Int64(vec![Some(5), Some(6), Some(7)]),
+                nullable: true,
+            },
+            FixtureColumn {
+                id: 2,
+                name: "label".into(),
+                values: ScalarValues::String(vec![
+                    Some("apple".into()),
+                    None,
+                    Some("zebra".into()),
+                ]),
+                nullable: true,
+            },
+        ],
+        vector: Some(FixtureVector {
+            id: 3,
+            name: "embedding".into(),
+            rows: vec![
+                Some(vec![Some(1.0), Some(0.0), Some(0.0)]),
+                Some(vec![Some(0.6), Some(0.8), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0), Some(0.0)]),
+            ],
+        }),
+        row_groups: vec![3],
+        ..ParquetFixture::default()
+    };
+    store
+        .create_new("table/data/part-a.parquet", &fixture.write())
+        .await
+        .unwrap();
+}
+
+/// Build one generation over the mount: two clusters, one partition, a
+/// seed-fixed trainer. Returns the published generation's id.
+async fn build_index(
+    catalog: &Catalog,
+    mounts: &MountService,
+    data_plane: &DataPlane,
+    path: &MountPath,
+) -> String {
+    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), data_plane.clone());
+    let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
+    let outcome = driver
+        .run(
+            path,
+            IndexBuildConfig {
+                num_clusters: 2,
+                num_segments: 1,
+                training_seed: 0,
+                segment_target_bytes: 1024 * 1024,
+                max_segments: 4,
+                chunk_payload_target_bytes: 1024 * 1024,
+            },
+        )
+        .await
+        .expect("the build completes");
+    match outcome.state {
+        BuildState::Published { .. } => outcome.index_generation,
+        other => panic!("expected a published build, got {other:?}"),
+    }
+}
+
+/// The published generation's declared indexed-row total, read straight
+/// from the meta chain head.
+async fn published_indexed_rows(store: &ObjectStore, catalog: &Catalog, path: &MountPath) -> u64 {
+    let index_id = mount_entity(catalog, path).await.index_id;
+    let tenant = catalog.tenant();
+    let prefix = tarn_index::meta::index_meta_versions_prefix(tenant.as_str(), &index_id);
+    let keys = store.list(&prefix).await.unwrap();
+    let head =
+        tarn_index::meta::index_meta_head_from_keys(tenant.as_str(), &index_id, &keys).unwrap();
+    let head_key =
+        tarn_index::meta::index_meta_version_key(tenant.as_str(), &index_id, head).unwrap();
+    let meta: tarn_index::meta::IndexMeta =
+        serde_json::from_slice(&store.read_plain(&head_key).await.unwrap().unwrap()).unwrap();
+    meta.indexed_files
+        .iter()
+        .map(|file| file.indexed_row_count.parse::<u64>().unwrap())
+        .sum()
+}
+
+fn query(vector: &[f32], top_k: usize, mode: Option<SearchMode>) -> SearchQuery {
+    SearchQuery {
+        vector: vector.to_vec(),
+        top_k: std::num::NonZeroUsize::new(top_k).unwrap(),
+        filter: None,
+        columns: Vec::new(),
+        mode,
+        ann: None,
+    }
+}
+
+fn ids_and_scores(response: &tarn_query::SearchResponse) -> Vec<(&str, f32)> {
+    response
+        .hits
+        .iter()
+        .map(|hit| (hit.id.as_str(), hit.score))
+        .collect()
+}
+
+fn hit_ids(response: &tarn_query::SearchResponse) -> Vec<String> {
+    response
+        .hits
+        .iter()
+        .map(|hit| hit.id.clone())
+        .collect::<Vec<_>>()
+}
+
+/// The full happy path: auto goes ANN over the published chain, exact
+/// scans, and — because every cluster is probed and the candidate budget
+/// covers every indexed row — both agree on ids and scores.
+#[tokio::test]
+async fn ann_equals_exact_when_every_cluster_is_probed() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+    let request = query(&[1.0, 0.0, 0.0], 3, None);
+
+    let ann = service.search(&path, &request).await.unwrap();
+    assert_eq!(ann.execution, tarn_query::Execution::Ann);
+    assert_eq!(ann.plan_reason, tarn_query::PlanReason::AnnSelected);
+    assert_eq!(ann.index_generation.as_deref(), Some(generation.as_str()));
+    let ann_counters = ann.ann.as_ref().expect("an ann run reports counters");
+    assert_eq!(ann_counters.segments_opened, 1, "one nonempty partition");
+    assert_eq!(ann_counters.candidates_kept, 3, "every row is a candidate");
+    assert_eq!(ann_counters.rerank_rows, 3, "every candidate is reranked");
+    assert_eq!(ann_counters.supplement_files, 0, "full file coverage");
+    assert_eq!(ann.returned_hits, 3);
+
+    let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
+    exact_request.mode = Some(SearchMode::Exact);
+    let exact = service.search(&path, &exact_request).await.unwrap();
+    assert_eq!(exact.execution, tarn_query::Execution::Scan);
+    assert_eq!(exact.plan_reason, tarn_query::PlanReason::ExactRequested);
+    assert_eq!(exact.index_generation, None);
+    assert_eq!(
+        exact.index_io.object_gets, 0,
+        "exact never reads the index plane"
+    );
+    assert_eq!(exact.index_io.bytes_read, 0);
+
+    // The oracle: same ids in the same order, same native scores.
+    assert_eq!(ids_and_scores(&ann), ids_and_scores(&exact));
+    // Top hit is `apple`; the null label row falls back to its locator id.
+    assert_eq!(ann.hits[0].id, "apple");
+    assert!(
+        ann.hits[1].id.contains('#'),
+        "a null id column value uses the locator"
+    );
+    assert_eq!(ann.hits[2].id, "zebra");
+    assert!((ann.hits[0].score - 1.0).abs() < 1e-6, "self similarity");
+}
+
+/// An explicit `nprobe = 1` probes one of the two clusters; a candidate
+/// budget of `R = 1` truncates the generation phase, so the response may
+/// legitimately return fewer than `top_k` hits — never silently widened.
+#[tokio::test]
+async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    build_index(&catalog, &mounts, &data_plane, &path).await;
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+    let mut request = query(&[1.0, 0.0, 0.0], 3, None);
+    // One probe of the two frozen clusters, with the default candidate
+    // budget: the probed cluster's rows are the entire candidate set, and
+    // no widening fills top_k beyond them.
+    request.ann = Some(tarn_core::query::AnnParams {
+        nprobe: Some(std::num::NonZeroUsize::new(1).unwrap()),
+        candidate_limit: None,
+    });
+    let response = service.search(&path, &request).await.unwrap();
+    assert_eq!(response.execution, tarn_query::Execution::Ann);
+    let ann = response.ann.as_ref().unwrap();
+    assert_eq!(ann.probed_clusters, 1, "exactly the requested probe budget");
+    assert!(
+        ann.candidates_kept < 3,
+        "one probe cannot cover both clusters: {} candidates",
+        ann.candidates_kept
+    );
+    assert_eq!(
+        ann.rerank_rows, ann.candidates_kept,
+        "every candidate is reranked"
+    );
+    assert_eq!(
+        response.returned_hits, ann.candidates_kept,
+        "no widening to fill top_k"
+    );
+
+    // Every returned hit is a true hit: the same id appears in the exact
+    // oracle's result with the same score (rerank recomputes exactly).
+    let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
+    exact_request.mode = Some(SearchMode::Exact);
+    let exact = service.search(&path, &exact_request).await.unwrap();
+    let exact_hits = exact
+        .hits
+        .iter()
+        .map(|hit| (hit.id.as_str(), hit.score))
+        .collect::<Vec<_>>();
+    for hit in &response.hits {
+        assert!(
+            exact_hits.contains(&(hit.id.as_str(), hit.score)),
+            "{} with {} is not an exact hit",
+            hit.id,
+            hit.score
+        );
+    }
+}
+
+/// A missing segment object aborts the attempt once: every candidate and
+/// rerank result is dropped, the full snapshot is scanned with the same
+/// bound query, counters keep accumulating, and the response reports a
+/// scan — never an ANN success.
+#[tokio::test]
+async fn a_missing_segment_falls_back_to_a_full_scan() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+
+    // Publish a second head version whose segment object is missing. The
+    // meta is otherwise the real published record, so binding checks pass
+    // and the failure lands inside execution.
+    let index_id = mount_entity(&catalog, &path).await.index_id;
+    let tenant = catalog.tenant().as_str().to_owned();
+    let prefix = tarn_index::meta::index_meta_versions_prefix(&tenant, &index_id);
+    let keys = store.list(&prefix).await.unwrap();
+    let head = tarn_index::meta::index_meta_head_from_keys(&tenant, &index_id, &keys).unwrap();
+    let head_key = tarn_index::meta::index_meta_version_key(&tenant, &index_id, head).unwrap();
+    let mut meta: tarn_index::meta::IndexMeta =
+        serde_json::from_slice(&store.read_plain(&head_key).await.unwrap().unwrap()).unwrap();
+    meta.segments[0].object_key = format!(
+        "{}{index_id}/generations/{generation}/segments/missing.tidx",
+        tarn_index::meta::indexes_prefix(&tenant)
+    );
+    let next_key = tarn_index::meta::index_meta_version_key(&tenant, &index_id, head + 1).unwrap();
+    store
+        .create_new(&next_key, &serde_json::to_vec(&meta).unwrap())
+        .await
+        .unwrap();
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+    let request = query(&[1.0, 0.0, 0.0], 3, None);
+    let response = service.search(&path, &request).await.unwrap();
+
+    // The fallback completed as a scan that still answers the query.
+    assert_eq!(response.execution, tarn_query::Execution::Scan);
+    assert!(matches!(
+        response.plan_reason,
+        tarn_query::PlanReason::AnnFallback(_)
+    ));
+    assert!(
+        response.plan_reason.to_string().contains("missing.tidx"),
+        "the abort reason names the fault: {}",
+        response.plan_reason
+    );
+    let ann = response
+        .ann
+        .as_ref()
+        .expect("the aborted attempt is recorded");
+    assert_eq!(
+        ann.attempted_generation.as_deref(),
+        Some(generation.as_str()),
+        "a failed attempt records its generation"
+    );
+    assert_eq!(response.returned_hits, 3, "the fallback scan is complete");
+    assert!(
+        response.index_io.bytes_read > 0,
+        "the failed attempt's reads stay counted"
+    );
+
+    // Same hits as exact: the fallback is the oracle path itself.
+    let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
+    exact_request.mode = Some(SearchMode::Exact);
+    let exact = service.search(&path, &exact_request).await.unwrap();
+    assert_eq!(hit_ids(&response), hit_ids(&exact));
+}
+
+/// Parameter validation runs before anything else: `exact` rejects `ann`
+/// parameters, and an invalid candidate budget is a 400 even when no index
+/// is published at all.
+#[tokio::test]
+async fn parameter_validation_precedes_the_index_plane() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    build_index(&catalog, &mounts, &data_plane, &path).await;
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+
+    let mut request = query(&[1.0, 0.0, 0.0], 3, None);
+    request.mode = Some(SearchMode::Exact);
+    request.ann = Some(tarn_core::query::AnnParams {
+        nprobe: None,
+        candidate_limit: Some(std::num::NonZeroUsize::new(8).unwrap()),
+    });
+    let err = service.search(&path, &request).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SearchServiceError::Query(tarn_query::SearchError::InvalidInput(_))
+        ),
+        "{err}"
+    );
+
+    // A valid table with no published chain cannot bypass validation
+    // either: a second mount over the same table has its own empty chain.
+    let plain = register_mount(&catalog, "/plain", DistanceMetric::Cosine).await;
+    let mut request = query(&[1.0, 0.0, 0.0], 3, None);
+    request.ann = Some(tarn_core::query::AnnParams {
+        nprobe: None,
+        candidate_limit: Some(std::num::NonZeroUsize::new(2).unwrap()),
+    });
+    let err = service.search(&plain, &request).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            SearchServiceError::Query(tarn_query::SearchError::InvalidInput(_))
+        ),
+        "{err}"
+    );
+
+    // The same mount without parameters simply scans: absent is not an
+    // error.
+    let response = service
+        .search(&plain, &query(&[1.0, 0.0, 0.0], 3, None))
+        .await
+        .unwrap();
+    assert_eq!(response.execution, tarn_query::Execution::Scan);
+    assert_eq!(response.plan_reason, tarn_query::PlanReason::IndexAbsent);
+}
+
+/// Deleting and recreating a mount mints a new index identity: the old
+/// generation stays published but no longer binds the fresh view, so the
+/// request scans its own snapshot instead of mixing generations.
+#[tokio::test]
+async fn a_recreated_mount_does_not_inherit_the_old_generation() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    build_index(&catalog, &mounts, &data_plane, &path).await;
+    let first_index_id = mount_entity(&catalog, &path).await.index_id;
+
+    // Delete and recreate: same path, same spec, new revision and index id.
+    catalog.mounts().delete(&path, unix_now()).await.unwrap();
+    let recreated = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    assert_eq!(recreated, path);
+    let second_index_id = mount_entity(&catalog, &path).await.index_id;
+    assert_ne!(
+        first_index_id, second_index_id,
+        "recreate mints a new identity"
+    );
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+    let response = service
+        .search(&path, &query(&[1.0, 0.0, 0.0], 3, None))
+        .await
+        .unwrap();
+    assert_eq!(response.execution, tarn_query::Execution::Scan);
+    // The old chain is keyed by the old index id; the new mount's chain is
+    // empty. Either way the request scans rather than mixing generations.
+    assert_eq!(response.plan_reason, tarn_query::PlanReason::IndexAbsent);
+    assert_eq!(response.returned_hits, 3);
+}
+
+/// Position-deleted rows never reach the ANN response when the generation
+/// declares them indexed away: the response matches the published meta's
+/// declared coverage and the exact oracle's visibility.
+#[tokio::test]
+async fn the_ann_response_matches_the_published_coverage() {
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::AlivePositionDeletes).await;
+    // The fixture's delete manifest names `deletes-1.parquet`; the delete
+    // file's rows decide what is deleted. One alive entry: physical row 1.
+    let fixture = ParquetFixture {
+        columns: vec![
+            FixtureColumn {
+                id: 1,
+                name: "file_path".into(),
+                values: ScalarValues::String(vec![Some(
+                    "s3://fixture-bucket/table/data/part-a.parquet".into(),
+                )]),
+                nullable: false,
+            },
+            FixtureColumn {
+                id: 2,
+                name: "pos".into(),
+                values: ScalarValues::Int64(vec![Some(1)]),
+                nullable: false,
+            },
+        ],
+        vector: None,
+        row_groups: vec![1],
+        ..ParquetFixture::default()
+    };
+    source_store
+        .create_new("table/data/deletes-1.parquet", &fixture.write())
+        .await
+        .unwrap();
+
+    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+    let indexed_rows = published_indexed_rows(&store, &catalog, &path).await;
+
+    let service = SearchService::new(mounts.clone(), store.clone());
+    let request = query(&[1.0, 0.0, 0.0], 3, None);
+    let ann = service.search(&path, &request).await.unwrap();
+    assert_eq!(ann.execution, tarn_query::Execution::Ann);
+    assert_eq!(ann.index_generation.as_deref(), Some(generation.as_str()));
+    assert_eq!(
+        ann.returned_hits as u64, indexed_rows,
+        "the response covers exactly the generation's declared rows"
+    );
+
+    // The exact oracle agrees.
+    let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
+    exact_request.mode = Some(SearchMode::Exact);
+    let exact = service.search(&path, &exact_request).await.unwrap();
+    assert_eq!(exact.returned_hits as u64, indexed_rows);
+    assert_eq!(hit_ids(&ann), hit_ids(&exact));
+}

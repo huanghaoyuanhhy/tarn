@@ -30,7 +30,8 @@ use crate::prune::{self, PruneDecision};
 use crate::topk::{Candidate, TopK};
 
 /// MVP execution limits (search design §15.4: internal constants, knobs are a
-/// measured follow-up).
+/// measured follow-up). The ANN bounds are the documented first-version
+/// defaults and service caps of search design §10.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchLimits {
     /// Concurrent per-file tasks across one query.
@@ -39,6 +40,15 @@ pub struct SearchLimits {
     pub inflight_bytes: usize,
     /// Row-range slice size for the distance kernel phase.
     pub morsel_rows: usize,
+    /// The global probe budget an omitted `ann.nprobe` takes.
+    pub ann_default_nprobe: usize,
+    /// The largest `ann.nprobe` a request may carry (400 above it).
+    pub ann_max_nprobe: usize,
+    /// The per-segment candidate budget an omitted `ann.candidate_limit`
+    /// takes, raised to the request's `top_k` when that is larger.
+    pub ann_default_candidate_limit: usize,
+    /// The largest `ann.candidate_limit` a request may carry (400 above it).
+    pub ann_max_candidate_limit: usize,
 }
 
 impl Default for SearchLimits {
@@ -47,6 +57,12 @@ impl Default for SearchLimits {
             max_file_tasks: 8,
             inflight_bytes: 64 * 1024 * 1024,
             morsel_rows: 8192,
+            // First-version defaults, documented in search design §10 and
+            // to be re-measured against recall/latency before tuning.
+            ann_default_nprobe: 16,
+            ann_max_nprobe: 4096,
+            ann_default_candidate_limit: 256,
+            ann_max_candidate_limit: 65_536,
         }
     }
 }

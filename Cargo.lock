@@ -3732,9 +3732,11 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tarn-core",
+ "tarn-index",
  "thiserror",
  "tokio",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

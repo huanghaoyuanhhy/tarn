@@ -230,17 +230,52 @@ pub struct TableStatsResponse {
 
 /// The search response (MVP design §3.3): native-metric scores, hits ordered
 /// best first. `returned_hits` is the length of `hits` (at most `top_k`), not
-/// the number of matching rows. `counters` and `io` are the request's loss
-/// vector (search design §11) — pruning and scan work on one side, the
-/// object-store reads the scan cost on the other — for load analysis today
-/// and a cost-based optimizer later.
+/// the number of matching rows. `counters`, `ann`, `io` and `index_io` are the request's loss
+/// vector (search design §11) — pruning and scan work, the ANN pipeline's
+/// work, and the object-store reads both planes cost — for load analysis
+/// today and a cost-based optimizer later.
 #[derive(Debug, Serialize)]
 pub struct SearchResponse {
     pub took_ms: u64,
     pub returned_hits: usize,
+    /// The access path that produced the response: `scan` or `ann`. A request
+    /// that planned ANN and fell back reports `scan` with the fallback reason,
+    /// never an ANN success.
+    pub execution: &'static str,
+    /// Why that path was chosen (or why an ANN attempt aborted).
+    pub plan_reason: String,
+    /// The published generation a completed ANN ran on, or a valid zero-row
+    /// generation proved coverage with; absent for plain scans.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub index_generation: Option<String>,
+    /// The ANN pipeline's counters; present when the index plane was
+    /// consulted (including aborted attempts).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ann: Option<AnnCountersResponse>,
+    /// Source-plane object-store reads.
     pub io: ObjectReads,
+    /// Index-plane object-store reads; zero unless the request used the
+    /// published index.
+    pub index_io: ObjectReads,
     pub counters: CountersResponse,
     pub hits: Vec<SearchHitResponse>,
+}
+
+/// The ANN pipeline's observability counters (search design §11).
+#[derive(Debug, Serialize)]
+pub struct AnnCountersResponse {
+    pub probed_clusters: usize,
+    pub empty_clusters: usize,
+    pub segments_opened: usize,
+    pub chunks_read: usize,
+    pub rows_scored: usize,
+    pub candidates_kept: usize,
+    pub rerank_rows: usize,
+    pub rerank_row_groups: usize,
+    pub supplement_files: usize,
+    /// The generation an aborted attempt ran under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted_generation: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -268,7 +303,26 @@ impl SearchResponse {
         Self {
             took_ms: response.took_ms,
             returned_hits: response.returned_hits,
+            execution: match response.execution {
+                tarn_query::Execution::Scan => "scan",
+                tarn_query::Execution::Ann => "ann",
+            },
+            plan_reason: response.plan_reason.to_string(),
+            index_generation: response.index_generation,
+            ann: response.ann.map(|ann| AnnCountersResponse {
+                probed_clusters: ann.probed_clusters,
+                empty_clusters: ann.empty_clusters,
+                segments_opened: ann.segments_opened,
+                chunks_read: ann.chunks_read,
+                rows_scored: ann.rows_scored,
+                candidates_kept: ann.candidates_kept,
+                rerank_rows: ann.rerank_rows,
+                rerank_row_groups: ann.rerank_row_groups,
+                supplement_files: ann.supplement_files,
+                attempted_generation: ann.attempted_generation,
+            }),
             io: response.io,
+            index_io: response.index_io,
             counters: CountersResponse {
                 files_total: response.counters.files_total,
                 files_scanned: response.counters.files_scanned,

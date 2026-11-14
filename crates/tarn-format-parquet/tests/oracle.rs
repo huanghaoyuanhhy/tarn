@@ -17,9 +17,10 @@ use tarn_core::schema::{DataType, Field, FieldId};
 use tarn_core::source::SourceSpec;
 use tarn_format_parquet::ParquetScannerFactory;
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
+use tarn_query::error::ScanError;
 use tarn_query::error::SearchError;
 use tarn_query::scan::{ByteLimiter, FileScanner, FileScannerFactory, SearchLimits};
-use tarn_query::{ScanSource, SearchExecutor};
+use tarn_query::{PublishedIndex, ScanSource, SearchExecutor};
 use tarn_storage::opendal::ObjectStore;
 
 /// A tiny deterministic LCG so the property test needs no rand dependency.
@@ -368,6 +369,15 @@ async fn engine_top_k(
         .collect();
     let source = ScanSource {
         spec: spec(metric, query.vector.len() as u32),
+        tenant: "default".into(),
+        index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".into(),
+        mount_path: "/m".into(),
+        mount_revision: "m1".into(),
+        source_name: "lake".into(),
+        source_revision: "s1".into(),
+        table_identity: "table".into(),
+        schema_identity: "abc123".into(),
+        vector_field_id: 3,
         snapshot_id: Some(1),
         schema: schema(),
         files,
@@ -385,11 +395,42 @@ async fn engine_top_k(
             nullable: true,
         },
     );
-    let executor = SearchExecutor::with_limits(factory, SearchLimits::default());
+    let executor = SearchExecutor::with_limits(factory, NoIndex, SearchLimits::default());
     executor
-        .search(&source, query)
+        .search(&source, query, &PublishedIndex::NotConsulted)
         .await
         .map(|response| response.hits)
+}
+
+/// The oracle runs the scan path only; the index seam is never consulted.
+#[derive(Clone)]
+struct NoIndex;
+
+impl tarn_query::IndexSource for NoIndex {
+    fn read(&self, key: &str) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "no index in this test".into(),
+            })
+        }
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        _start: u64,
+        _end: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "no index in this test".into(),
+            })
+        }
+    }
 }
 
 fn spec(metric: DistanceMetric, dimension: u32) -> tarn_core::mount::MountSpec {

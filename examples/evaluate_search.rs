@@ -9,6 +9,7 @@
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fs::{File, OpenOptions};
+use std::future::Future;
 use std::io::{BufReader, BufWriter, Write};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
@@ -22,7 +23,11 @@ use tarn_core::query::SearchQuery;
 use tarn_core::schema::Schema;
 use tarn_core::source::{FsProviderConfig, SourceName, SourceSpec};
 use tarn_format_parquet::ParquetScannerFactory;
-use tarn_query::{ByteLimiter, ScanSource, SearchExecutor, SearchLimits, SearchResponse};
+use tarn_query::error::ScanError;
+use tarn_query::{
+    ByteLimiter, IndexSource, PublishedIndex, ScanSource, SearchExecutor, SearchLimits,
+    SearchResponse,
+};
 use tarn_storage::opendal::ObjectStore;
 
 #[derive(Parser)]
@@ -67,6 +72,38 @@ struct Case {
     query: SearchQuery,
 }
 
+/// The evaluation harness runs exact scans only; the index seam is never
+/// consulted because every request arrives as `PublishedIndex::NotConsulted`.
+#[derive(Clone)]
+struct NoIndex;
+
+impl IndexSource for NoIndex {
+    fn read(&self, key: &str) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "the evaluation harness runs exact scans only".into(),
+            })
+        }
+    }
+
+    fn read_range(
+        &self,
+        key: &str,
+        _start: u64,
+        _end: u64,
+    ) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+        let key = key.to_owned();
+        async move {
+            Err(ScanError::Store {
+                key,
+                detail: "the evaluation harness runs exact scans only".into(),
+            })
+        }
+    }
+}
+
 impl Suite {
     fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.version != 1 {
@@ -101,6 +138,15 @@ impl Suite {
 
     fn scan_source(&self) -> Result<ScanSource, Box<dyn Error>> {
         Ok(ScanSource {
+            tenant: "evaluation".into(),
+            index_id: String::new(),
+            mount_path: String::new(),
+            mount_revision: String::new(),
+            source_name: String::new(),
+            source_revision: String::new(),
+            table_identity: String::new(),
+            schema_identity: String::new(),
+            vector_field_id: 3,
             spec: MountSpec {
                 source: SourceName::new("evaluation")?,
                 subpath: String::new(),
@@ -175,7 +221,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     };
     let factory =
         ParquetScannerFactory::new(store, ByteLimiter::new(limits.inflight_bytes), vector);
-    let executor = SearchExecutor::with_limits(factory, limits);
+    let executor = SearchExecutor::with_limits(factory, NoIndex, limits);
     // create_new also protects the suite, Parquet inputs and previous results
     // from accidental truncation, including paths reached through symlinks.
     let output = OpenOptions::new()
@@ -186,7 +232,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut failures = 0;
     for (index, case) in suite.cases.iter().enumerate() {
         source.spec.vector_schema.metric = case.metric;
-        let record = match executor.search(&source, &case.query).await {
+        let record = match executor
+            .search(&source, &case.query, &PublishedIndex::NotConsulted)
+            .await
+        {
             Ok(response) => {
                 println!(
                     "[{}/{}] {}: {} hits in {} ms",

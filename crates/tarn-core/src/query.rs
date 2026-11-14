@@ -238,8 +238,8 @@ mod tests {
         let base = |body: &str| {
             serde_json::from_str::<SearchQuery>(body).map(|query| (query.mode, query.ann))
         };
-        let bare = r#"{"vector":[0.1],"top_k":2}"#;
-        assert_eq!(base(bare).unwrap(), (None, None));
+        let plain = r#"{"vector":[0.1],"top_k":2}"#;
+        assert_eq!(base(plain).unwrap(), (None, None));
         let auto = r#"{"vector":[0.1],"top_k":2,"mode":"auto","ann":{"nprobe":4}}"#;
         let (mode, ann) = base(auto).unwrap();
         assert_eq!(mode, Some(SearchMode::Auto));

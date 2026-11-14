@@ -25,10 +25,8 @@ use tarn_core::vault::Vault;
 use tarn_storage::opendal::ObjectStore;
 
 pub(crate) async fn state() -> Arc<AppState> {
-    let catalog = Catalog::new(
-        ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
-        Vault::Noop,
-    );
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let catalog = Catalog::new(store.clone(), Vault::Noop);
     catalog.init("epoch-test").await.unwrap();
     // GET and search share one MountService — and therefore one data plane —
     // so both resolve through the same operators (a `ram` store is
@@ -39,7 +37,7 @@ pub(crate) async fn state() -> Arc<AppState> {
     );
     Arc::new(AppState {
         service: service.clone(),
-        search: crate::service::SearchService::new(service),
+        search: crate::service::SearchService::new(service, store),
         catalog,
     })
 }

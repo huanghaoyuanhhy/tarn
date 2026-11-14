@@ -301,14 +301,30 @@ impl MountService {
         // nothing to search under the path either way.
         let snapshot = self.observe(&entity, &source, store.clone()).await?;
         let schema_identity = tarn_index::meta::schema_identity(&snapshot.schema);
+        let vector_field_id = snapshot
+            .schema
+            .field_by_name(&entity.spec.vector_schema.column)
+            .map(|field| field.id.0)
+            .ok_or_else(|| {
+                MountError::InvalidMount(format!(
+                    "vector column `{}` is not in the table schema",
+                    entity.spec.vector_schema.column
+                ))
+            })?;
         Ok(ResolvedMount {
             spec: entity.spec.clone(),
+            // The index plane keys the published meta chain by the mount's
+            // engine-minted identity inside this tenant's subtree; both come
+            // from the same resolved record, never a second catalog read.
+            tenant: entity.tenant.clone(),
+            index_id: entity.index_id.clone(),
             mount_path: entity.path.to_string(),
             mount_revision: entity.revision.clone(),
             source_name: source.name.to_string(),
             source_revision: source.revision.clone(),
             table_identity: entity.spec.subpath.clone(),
             schema_identity,
+            vector_field_id,
             snapshot_id: snapshot.snapshot_id,
             schema: snapshot.schema,
             files: snapshot.data_files,
@@ -420,6 +436,11 @@ fn resolve_source_from(
 #[allow(dead_code)]
 pub struct ResolvedMount {
     pub spec: MountSpec,
+    /// The tenant scope and the mount's write-once index identity: the
+    /// published meta chain is `_tarn/v1/tenants/{tenant}/indexes/{index_id}/
+    /// meta/versions/`, resolved from this same record.
+    pub tenant: String,
+    pub index_id: String,
     /// The binding identities a published index generation is checked
     /// against (search design §14.1): the mount and source records this
     /// request resolved, the table location inside the source, and the
@@ -432,6 +453,9 @@ pub struct ResolvedMount {
     pub source_revision: String,
     pub table_identity: String,
     pub schema_identity: String,
+    /// The vector column's stable field id, resolved against the pinned
+    /// schema during resolution.
+    pub vector_field_id: i32,
     pub snapshot_id: Option<i64>,
     pub schema: Schema,
     pub files: Vec<DataFileInfo>,
@@ -442,16 +466,89 @@ pub struct ResolvedMount {
 }
 
 impl ResolvedMount {
-    /// The execution view the query engine consumes (the store stays here,
-    /// with the scanner factory).
+    /// The execution view the query engine consumes (the stores stay here
+    /// and with the index-plane adapter).
     fn scan_source(&self) -> ScanSource {
         ScanSource {
             spec: self.spec.clone(),
+            tenant: self.tenant.clone(),
+            index_id: self.index_id.clone(),
+            mount_path: self.mount_path.clone(),
+            mount_revision: self.mount_revision.clone(),
+            source_name: self.source_name.clone(),
+            source_revision: self.source_revision.clone(),
+            table_identity: self.table_identity.clone(),
+            schema_identity: self.schema_identity.clone(),
+            vector_field_id: self.vector_field_id,
             snapshot_id: self.snapshot_id,
             schema: self.schema.clone(),
             files: self.files.clone(),
             position_deletes: self.position_deletes.clone(),
         }
+    }
+}
+
+/// The published meta chain's answer for this request (search design
+/// §14.1): the head version is read once and fixed for the whole request.
+/// Reading failures degrade to `Unreadable` — the planner scans the full
+/// snapshot with a reason — because a missing or unreadable meta is an
+/// index-plane fact, not a request error (search design §10).
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)] // the parsed head rides in the value; one per request
+enum PublishedMeta {
+    /// `exact` mode: the index plane was never consulted.
+    NotConsulted,
+    /// No head version has ever been published.
+    Absent,
+    /// A head version exists but its bytes could not be read or parsed.
+    Unreadable { detail: String },
+    /// The head version's parsed meta.
+    Parsed(tarn_index::meta::IndexMeta),
+}
+
+/// The index-plane read seam (search design §14.3): byte reads of the
+/// immutable published artifacts through the shared Tarn-owned storage,
+/// bounded by the index byte limiter and counted into the request's index
+/// meter — separate from the source store's totals.
+#[derive(Clone)]
+struct IndexPlaneStore {
+    store: ObjectStore,
+    limiter: ByteLimiter,
+}
+
+impl tarn_query::IndexSource for IndexPlaneStore {
+    async fn read(&self, key: &str) -> Result<Vec<u8>, tarn_query::ScanError> {
+        let _permit = self.limiter.acquire(u64::MAX).await?;
+        match self.store.read_plain(key).await {
+            Ok(Some(bytes)) => Ok(bytes),
+            // A published artifact missing at read time is an index fault,
+            // not a store outage: the planner reports it as the fallback
+            // reason instead of failing the request.
+            Ok(None) => Err(tarn_query::ScanError::Store {
+                key: key.to_owned(),
+                detail: "the published artifact is missing".to_owned(),
+            }),
+            Err(err) => Err(tarn_query::ScanError::Store {
+                key: key.to_owned(),
+                detail: err.to_string(),
+            }),
+        }
+    }
+
+    async fn read_range(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, tarn_query::ScanError> {
+        let _permit = self.limiter.acquire(end.saturating_sub(start)).await?;
+        self.store
+            .read_range(key, start, end)
+            .await
+            .map_err(|err| tarn_query::ScanError::Store {
+                key: key.to_owned(),
+                detail: err.to_string(),
+            })
     }
 }
 
@@ -469,19 +566,72 @@ pub enum SearchServiceError {
 
 /// Executes searches against resolved mounts: composition beside
 /// [`MountService`] (search design §3). One process-wide byte limiter bounds
-/// the column-chunk bytes in flight across all concurrent queries.
+/// the column-chunk bytes in flight across all concurrent queries, and a
+/// second one bounds the index plane's reads.
 #[derive(Clone)]
 pub struct SearchService {
     mounts: MountService,
     limiter: ByteLimiter,
+    /// The Tarn-owned storage the index plane publishes into: the same
+    /// store the catalog records live in, scoped by the meta key helpers.
+    index_store: ObjectStore,
+    index_limiter: ByteLimiter,
 }
 
 impl SearchService {
     #[must_use]
-    pub fn new(mounts: MountService) -> Self {
+    pub fn new(mounts: MountService, index_store: ObjectStore) -> Self {
         Self {
             mounts,
             limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
+            index_store,
+            index_limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
+        }
+    }
+
+    /// Read the head version of one index's meta chain (search design
+    /// §14.1): one listing, one key derivation through the shared helpers,
+    /// one object GET — fixed for the whole request. Chain reads count into
+    /// `meter`.
+    async fn read_published_meta(
+        &self,
+        store: &ObjectStore,
+        tenant: &str,
+        index_id: &str,
+    ) -> PublishedMeta {
+        let prefix = tarn_index::meta::index_meta_versions_prefix(tenant, index_id);
+        let keys = match store.list(&prefix).await {
+            Ok(keys) => keys,
+            Err(err) => {
+                return PublishedMeta::Unreadable {
+                    detail: err.to_string(),
+                };
+            }
+        };
+        let Some(version) = tarn_index::meta::index_meta_head_from_keys(tenant, index_id, &keys)
+        else {
+            return PublishedMeta::Absent;
+        };
+        let Some(key) = tarn_index::meta::index_meta_version_key(tenant, index_id, version) else {
+            return PublishedMeta::Unreadable {
+                detail: format!("chain head version {version} has no object key"),
+            };
+        };
+        match store.read_plain(&key).await {
+            Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+                Ok(meta) => PublishedMeta::Parsed(meta),
+                Err(err) => PublishedMeta::Unreadable {
+                    detail: format!("head version {version} is not a valid index meta: {err}"),
+                },
+            },
+            // The head is never a compaction candidate; a vanished head is
+            // tampering or a listing/read race, never an empty index.
+            Ok(None) => PublishedMeta::Unreadable {
+                detail: format!("head version {version} vanished between listing and read"),
+            },
+            Err(err) => PublishedMeta::Unreadable {
+                detail: err.to_string(),
+            },
         }
     }
 
@@ -507,10 +657,14 @@ impl SearchService {
         if let Some(index) = tarn_core::query::validate_finite(&query.vector) {
             return Err(SearchServiceError::NonFiniteVector { index });
         }
-        // One meter per request: the table-metadata reads during resolution
-        // and the data reads during execution both count into it, and the
-        // response publishes the totals (search design §11).
+        // One meter per plane per request: the source meter covers the
+        // table-metadata reads during resolution and the data reads during
+        // execution; the index meter covers the published chain, training
+        // artifact and segment reads. The response publishes both (search
+        // design §11: the two planes are metered separately, the total is
+        // their sum).
         let meter = Arc::new(ReadMeter::default());
+        let index_meter = Arc::new(ReadMeter::default());
         let mount = self
             .mounts
             .resolve_search(path, query, Arc::clone(&meter))
@@ -530,12 +684,34 @@ impl SearchService {
             })?
             .clone();
         let scan_source = mount.scan_source();
-        // Resolution already metered its metadata reads through the same
-        // handle; execution's data reads land in the same totals.
         let factory = ParquetScannerFactory::new(mount.store, self.limiter.clone(), vector_field);
-        let executor = SearchExecutor::with_limits(factory, limits);
-        let mut response = executor.search(&scan_source, query).await?;
+
+        // `exact` never consults the index plane (search design §5.3 rule 2);
+        // `auto` fixes the chain's head version once, before execution.
+        let published = if query.mode.unwrap_or_default() == tarn_core::query::SearchMode::Exact {
+            PublishedMeta::NotConsulted
+        } else {
+            let store = self.index_store.with_meter(Arc::clone(&index_meter));
+            self.read_published_meta(&store, &mount.tenant, &mount.index_id)
+                .await
+        };
+        let published_ref = match &published {
+            PublishedMeta::NotConsulted => tarn_query::PublishedIndex::NotConsulted,
+            PublishedMeta::Absent => tarn_query::PublishedIndex::Absent,
+            PublishedMeta::Unreadable { detail } => tarn_query::PublishedIndex::Unreadable {
+                detail: detail.clone(),
+            },
+            PublishedMeta::Parsed(meta) => tarn_query::PublishedIndex::Parsed(meta),
+        };
+
+        let index_source = IndexPlaneStore {
+            store: self.index_store.with_meter(Arc::clone(&index_meter)),
+            limiter: self.index_limiter.clone(),
+        };
+        let executor = SearchExecutor::with_limits(factory, index_source, limits);
+        let mut response = executor.search(&scan_source, query, &published_ref).await?;
         response.io = meter.snapshot();
+        response.index_io = index_meter.snapshot();
         Ok(response)
     }
 }
@@ -627,7 +803,10 @@ mod tests {
 
     #[tokio::test]
     async fn non_finite_query_vectors_fail_before_resolution() {
-        let service = SearchService::new(ram_service().await);
+        let service = SearchService::new(
+            ram_service().await,
+            ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+        );
         let path = MountPath::new("/absent").unwrap();
         // No mount exists under this path, so the error can only be the
         // vector check: a move of the check below the catalog read would
