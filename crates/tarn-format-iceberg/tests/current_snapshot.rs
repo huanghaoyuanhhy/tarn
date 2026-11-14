@@ -154,7 +154,7 @@ async fn discovers_metadata_versions_and_hint_files() {
     for (key, bytes) in &sample.objects {
         store.create_new(key, bytes).await.unwrap();
     }
-    let mut v1 = sample.metadata.clone();
+    let v1 = sample.metadata.clone();
     let mut v2 = sample.metadata.clone();
     v2["current-snapshot-id"] = serde_json::json!(777);
     v2["snapshots"][0]["snapshot-id"] = serde_json::json!(777);
