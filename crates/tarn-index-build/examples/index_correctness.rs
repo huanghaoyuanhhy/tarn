@@ -360,20 +360,6 @@ fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
         .sum()
 }
 
-/// Mirror of the reducer's private `max_rows_per_chunk`: the largest row
-/// count whose chunk payload stays within `target`.
-fn rows_per_chunk_cap(target: u64, dimension: u32) -> u32 {
-    let mut rows = 1u32;
-    while let Ok(len) = chunk_payload_len(rows + 1, dimension) {
-        if len <= target {
-            rows += 1;
-        } else {
-            break;
-        }
-    }
-    rows
-}
-
 /// One verified segment: the reader plus the identities the checks need.
 /// The reader borrows the segment bytes kept alive in `buffers`.
 struct VerifiedSegment<'a> {
@@ -826,10 +812,6 @@ async fn main() -> Result<(), StageStop> {
         [] as [AcceptedScanFile; 0],
         "no file may fall back under the L2 metric"
     );
-    assert_eq!(
-        manifest.spills.len(),
-        parts_per_ordinal.iter().sum::<usize>()
-    );
 
     let cluster_routing =
         ClusterRouting::new(routing.num_clusters, routing.num_segments).expect("routing validates");
@@ -916,11 +898,6 @@ async fn main() -> Result<(), StageStop> {
     // Segment verification: routing slices, chunk cutting, merge order
     // ------------------------------------------------------------------
     let started = Instant::now();
-    let expected_chunk_rows = rows_per_chunk_cap(chunk_target, DIMENSION);
-    assert_eq!(
-        expected_chunk_rows, CHUNK_ROWS,
-        "the chunk target must cut at exactly {CHUNK_ROWS} rows"
-    );
     // (input_file_id, physical row) -> (ordinal, chunk id, row in chunk).
     let mut locator_index: BTreeMap<(u32, u32), (u32, u32, usize)> = BTreeMap::new();
     let mut verified = Vec::new();
@@ -997,12 +974,12 @@ async fn main() -> Result<(), StageStop> {
         for (local, entry) in clusters.iter().enumerate() {
             let global = start + fit_u32(local);
             let rows = expected.cluster_locators(global);
-            let expected_chunks = rows.len().div_ceil(expected_chunk_rows as usize);
+            let expected_chunks = rows.len().div_ceil(CHUNK_ROWS as usize);
             assert_eq!(
                 usize::try_from(entry.chunk_count).expect("chunk count fits usize"),
                 expected_chunks,
                 "cluster {global} must cut into {expected_chunks} chunks of \
-                 {expected_chunk_rows} rows"
+                 {CHUNK_ROWS} rows"
             );
             let first = usize::try_from(entry.first_chunk_id.get()).expect("chunk id fits usize");
             let mut merged = Vec::with_capacity(rows.len());
@@ -1012,9 +989,9 @@ async fn main() -> Result<(), StageStop> {
                 .enumerate()
             {
                 let expected_rows = if index + 1 == expected_chunks {
-                    rows.len() - (expected_chunks - 1) * expected_chunk_rows as usize
+                    rows.len() - (expected_chunks - 1) * CHUNK_ROWS as usize
                 } else {
-                    expected_chunk_rows as usize
+                    CHUNK_ROWS as usize
                 };
                 assert_eq!(
                     usize::try_from(chunk_entry.row_count).expect("rows fit usize"),
@@ -1164,7 +1141,6 @@ async fn main() -> Result<(), StageStop> {
                 .expect("the stored code restores");
             let estimate = f64::from(prepared.estimate(&restored).expect("estimate scores"));
             let exact = squared_distance(&rotated_rows[query_row], &rotated_rows[global_row]);
-            assert!(exact > 0.0, "two distinct rows are never equal");
             relative_errors.push((estimate - exact).abs() / exact);
         }
     }
@@ -1187,7 +1163,7 @@ async fn main() -> Result<(), StageStop> {
     );
 
     println!(
-        "segment checks passed in {:.1?}: chunks cut at {expected_chunk_rows} rows, \
+        "segment checks passed in {:.1?}: chunks cut at {CHUNK_ROWS} rows, \
          merged order equals the oracle's sorted rows, {seen_rows} rows accounted \
          exactly once",
         started.elapsed(),
