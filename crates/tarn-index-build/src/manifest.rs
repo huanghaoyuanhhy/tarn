@@ -603,4 +603,37 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("index_id"), "{err}");
     }
+
+    /// The version gate is validate's first check: a manifest written by a
+    /// different schema generation is refused before any field is read.
+    #[test]
+    fn a_manifest_with_a_wrong_schema_version_is_refused() {
+        let plan = plan(1);
+        let training_id = uuid::Uuid::new_v4().to_string();
+        let task0 = task_record(
+            &plan,
+            0,
+            &training_id,
+            vec![indexed_decision(0, 6)],
+            vec![descriptor(&plan, 0, 0, 0, 6)],
+            vec![1],
+        );
+        let mut manifest = AcceptedManifest::derive(
+            &plan,
+            Some(&training_id),
+            Some(routing()),
+            &[(0, 1, &task0)],
+        )
+        .unwrap();
+        manifest.schema_version = 99;
+        assert_eq!(
+            manifest.validate(
+                &plan,
+                Some(&training_id),
+                Some(routing()),
+                &[(0, 1, &task0)],
+            ),
+            Err("manifest schema version 99 is not supported".to_owned())
+        );
+    }
 }

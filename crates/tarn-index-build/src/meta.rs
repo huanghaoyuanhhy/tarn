@@ -825,4 +825,94 @@ mod tests {
                 .contains("training key"),
         );
     }
+
+    /// The intent fixture the publish tests share: a real plan binding and
+    /// a nonzero candidate.
+    fn intent_fixture(plan: &BuildPlanRecord) -> PublishIntent {
+        PublishIntent {
+            schema_version: PUBLISH_INTENT_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            candidate_len: 512,
+            candidate_crc32c: 0x1234_5678,
+            condition: PublishCondition::CreateNew,
+            created_at_unix: 1,
+        }
+    }
+
+    #[test]
+    fn publish_intent_validation_rejects_each_violation() {
+        let plan = plan_fixture();
+        let intent = intent_fixture(&plan);
+        intent
+            .validate(&plan)
+            .expect("the fixture intent validates");
+
+        // A record from a different schema generation is refused before any
+        // field is read.
+        let mut wrong_version = intent.clone();
+        wrong_version.schema_version = 99;
+        assert_eq!(
+            wrong_version.validate(&plan),
+            Err("publish intent schema version 99 is not supported".to_owned())
+        );
+
+        // Identity drift against the plan it names.
+        let mut other_plan_id = intent.clone();
+        other_plan_id.plan_id = "other".to_owned();
+        let err = other_plan_id.validate(&plan).unwrap_err();
+        assert!(err.contains("claims plan_id `other`"), "{err}");
+
+        // An intent without a candidate bytes binding reconciles against
+        // nothing.
+        let mut no_candidate = intent;
+        no_candidate.candidate_len = 0;
+        assert_eq!(
+            no_candidate.validate(&plan),
+            Err("a publish intent must bind a candidate".to_owned())
+        );
+    }
+
+    #[test]
+    fn publish_result_validation_rejects_each_violation() {
+        let plan = plan_fixture();
+        let intent = intent_fixture(&plan);
+        let result = PublishResult {
+            schema_version: PUBLISH_RESULT_SCHEMA_VERSION,
+            index_id: intent.index_id.clone(),
+            plan_id: intent.plan_id.clone(),
+            index_generation: intent.index_generation.clone(),
+            candidate_len: intent.candidate_len,
+            candidate_crc32c: intent.candidate_crc32c,
+            condition: intent.condition.clone(),
+            published_at_unix: 2,
+        };
+        result
+            .validate(&plan, &intent)
+            .expect("the fixture result validates");
+
+        let mut wrong_version = result.clone();
+        wrong_version.schema_version = 99;
+        assert_eq!(
+            wrong_version.validate(&plan, &intent),
+            Err("publish result schema version 99 is not supported".to_owned())
+        );
+
+        // The result must confirm exactly the candidate the intent bound.
+        let mut other_candidate = result.clone();
+        other_candidate.candidate_crc32c ^= 1;
+        assert_eq!(
+            other_candidate.validate(&plan, &intent),
+            Err("publish result confirms a different candidate than the intent bound".to_owned())
+        );
+
+        // And under the condition the CAS actually used, verbatim.
+        let mut other_condition = result;
+        other_condition.condition = PublishCondition::Replace { base_version: 3 };
+        assert_eq!(
+            other_condition.validate(&plan, &intent),
+            Err("publish result condition differs from the intent".to_owned())
+        );
+    }
 }

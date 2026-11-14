@@ -1079,6 +1079,25 @@ mod tests {
         assert_eq!(data, b"pinned-data");
     }
 
+    /// The version gate is validate's first check: a record written by a
+    /// different schema generation is refused before any field is read.
+    #[tokio::test]
+    async fn a_plan_with_a_wrong_schema_version_is_refused() {
+        let service = ram_service().await;
+        seed_sample_table(&service).await;
+        register_mount(&service).await;
+        let captured = service
+            .capture_plan(&mount_path(), build_config())
+            .await
+            .unwrap();
+        let mut plan = captured.record.clone();
+        plan.schema_version = 99;
+        assert_eq!(
+            plan.validate(),
+            Err("plan schema version 99 is not supported".to_owned())
+        );
+    }
+
     /// §4.1: re-publishing the identical spec is a no-op and does not
     /// invalidate the plan.
     #[tokio::test]

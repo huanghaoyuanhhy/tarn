@@ -3179,4 +3179,136 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("rows"), "{err}");
     }
+
+    /// The version gates on the reduce record and the frozen output list:
+    /// records or lists from a different schema generation are refused
+    /// before any field is read.
+    #[test]
+    #[allow(clippy::too_many_lines)] // two fixtures in one proof
+    fn wrong_schema_versions_are_refused_on_records_and_output_lists() {
+        let plan = plan(2, 3);
+        let (_, training_id, routing) = trained(&plan, 8);
+        let spill = SpillDescriptor {
+            key: crate::map::spill_part_key(
+                &plan.tenant,
+                &plan.index_id,
+                &plan.plan_id,
+                0,
+                1,
+                0,
+                0,
+            ),
+            target_ordinal: 0,
+            part_id: 0,
+            record_count: 4,
+            crc32c: 7,
+            length: 128,
+        };
+        let map_record = crate::map::MapTaskRecord {
+            schema_version: crate::map::MAP_RECORD_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            task_id: 0,
+            attempt: 1,
+            training_id: training_id.clone(),
+            routing,
+            files: vec![indexed_decision(0, 2), indexed_decision(1, 2)],
+            spills: vec![spill],
+            empty_ordinals: (0..routing.num_segments).filter(|&o| o != 0).collect(),
+            rows_deleted: 0,
+            rows_null: 0,
+            rows_unencodable: 0,
+            completed_at_unix: 1,
+        };
+        let manifest = freeze_manifest(&plan, &training_id, routing, &map_record);
+        // Ordinal 0 produces the segment carrying both indexed files' rows;
+        // ordinal 1 is the manifest's declared empty.
+        let segment_id = uuid::Uuid::new_v4().to_string();
+        let record = ReduceTaskRecord {
+            schema_version: REDUCE_RECORD_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            manifest_id: manifest.manifest_id.clone(),
+            training_id: training_id.clone(),
+            routing,
+            ordinal: 0,
+            attempt: 1,
+            outcome: ReduceOutcome::Segment {
+                key: segment_object_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.index_generation,
+                    &segment_id,
+                ),
+                segment_id,
+                length: MIN_FILE_LEN + 1024,
+                total_vectors: 4,
+                chunk_count: 1,
+                nonempty_clusters: 1,
+                footer_crc32c: 7,
+                object_crc32c: 8,
+                files: vec![
+                    ReduceFileCount {
+                        input_file_id: 0,
+                        rows: 2,
+                    },
+                    ReduceFileCount {
+                        input_file_id: 1,
+                        rows: 2,
+                    },
+                ],
+            },
+            completed_at_unix: 1,
+        };
+        record
+            .validate(&plan, &manifest, &training_id, routing)
+            .expect("the fixture record validates");
+        let mut wrong_record = record.clone();
+        wrong_record.schema_version = 99;
+        assert_eq!(
+            wrong_record.validate(&plan, &manifest, &training_id, routing),
+            Err("reduce record schema version 99 is not supported".to_owned())
+        );
+
+        // One accepted record per segment ordinal freezes an output list.
+        let ordinal_one = ReduceTaskRecord {
+            ordinal: 1,
+            outcome: ReduceOutcome::Empty {
+                reason: "declared empty".to_owned(),
+            },
+            ..record.clone()
+        };
+        let accepted = [(0, 1, &record), (1, 1, &ordinal_one)];
+        let outputs = OutputsManifest::derive(
+            &plan,
+            &manifest,
+            Some(&training_id),
+            Some(routing),
+            &accepted,
+        )
+        .expect("the fixture output list derives");
+        outputs
+            .validate(
+                &plan,
+                &manifest,
+                Some(&training_id),
+                Some(routing),
+                &accepted,
+            )
+            .expect("the fixture output list validates");
+        let mut wrong_outputs = outputs.clone();
+        wrong_outputs.schema_version = 99;
+        assert_eq!(
+            wrong_outputs.validate(
+                &plan,
+                &manifest,
+                Some(&training_id),
+                Some(routing),
+                &accepted,
+            ),
+            Err("output list schema version 99 is not supported".to_owned())
+        );
+    }
 }

@@ -1633,6 +1633,43 @@ mod tests {
         assert!(assignment.validate(&plan).unwrap_err().contains("0..m"));
     }
 
+    /// The version gate is validate's first check: an assignment written by
+    /// a different schema generation is refused before any field is read.
+    #[test]
+    fn an_assignment_with_a_wrong_schema_version_is_refused() {
+        let plan = plan(2);
+        let mut assignment = MapAssignment::compute(&plan, 2);
+        assignment.validate(&plan).unwrap();
+        assignment.schema_version = 99;
+        assert_eq!(
+            assignment.validate(&plan),
+            Err("assignment schema version 99 is not supported".to_owned())
+        );
+    }
+
+    #[test]
+    fn a_map_record_with_a_wrong_schema_version_is_refused() {
+        let plan = plan(1);
+        let training_id = uuid::Uuid::new_v4().to_string();
+        let mut record = record(
+            &plan,
+            0,
+            1,
+            &training_id,
+            vec![indexed_decision(0, 4)],
+            vec![descriptor(&plan, 0, 1, 0, 0, 4)],
+            vec![1],
+        );
+        record
+            .validate(&plan, &[0], &training_id, routing())
+            .unwrap();
+        record.schema_version = 99;
+        assert_eq!(
+            record.validate(&plan, &[0], &training_id, routing()),
+            Err("map record schema version 99 is not supported".to_owned())
+        );
+    }
+
     // ---- task records ----------------------------------------------------
 
     #[test]
