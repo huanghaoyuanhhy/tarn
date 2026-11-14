@@ -357,6 +357,50 @@ async fn mounts_round_trip_like_sources() {
     ));
 }
 
+/// The system binding's lifecycle: minted once as a canonical UUID at
+/// creation, preserved verbatim across no-op puts and spec updates, and
+/// re-minted — different from the old one — by a re-created incarnation.
+#[tokio::test]
+async fn the_index_id_is_write_once_and_recreated_mounts_get_a_fresh_one() {
+    let catalog = ram_catalog(Vault::Noop);
+    catalog.init("epoch-1").await.unwrap();
+    let path = MountPath::new("/finance/reports").unwrap();
+
+    let first = catalog
+        .mounts()
+        .put(&path, mount_spec(), 100)
+        .await
+        .unwrap();
+    assert!(first.created);
+    let minted = &first.entity.index_id;
+    let parsed = uuid::Uuid::parse_str(minted)
+        .unwrap_or_else(|err| panic!("the minted index id is a UUID: {err}"));
+    assert_eq!(parsed.to_string(), *minted, "the canonical spelling");
+
+    // A no-op put and a spec update both keep the id: only creation mints.
+    let again = catalog
+        .mounts()
+        .put(&path, mount_spec(), 150)
+        .await
+        .unwrap();
+    assert!(!again.created);
+    assert_eq!(again.entity.index_id, *minted);
+    let mut changed = mount_spec();
+    changed.cache_policy.metadata_ttl_seconds = 600;
+    let updated = catalog.mounts().put(&path, changed, 200).await.unwrap();
+    assert_eq!(updated.entity.index_id, *minted);
+
+    // Delete-and-recreate is a fresh incarnation with a fresh id.
+    catalog.mounts().delete(&path, 300).await.unwrap();
+    let second = catalog
+        .mounts()
+        .put(&path, mount_spec(), 400)
+        .await
+        .unwrap();
+    assert!(second.created);
+    assert_ne!(second.entity.index_id, *minted);
+}
+
 #[tokio::test]
 async fn an_invalid_spec_fails_before_any_write() {
     let catalog = ram_catalog(Vault::Noop);

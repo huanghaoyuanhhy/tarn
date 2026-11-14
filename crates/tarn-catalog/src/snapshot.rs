@@ -19,7 +19,7 @@ use crate::layout::TenantId;
 use crate::repository::RepoError;
 
 /// Snapshot envelope schema version. An unknown value must fail closed.
-pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
 /// One entity's state inside a snapshot. Always active: deletion removes the
 /// entry instead of marking it.
@@ -30,6 +30,28 @@ pub struct EntityEntry<S> {
     pub created_at: u64,
     pub updated_at: u64,
     pub spec: S,
+}
+
+/// The engine-maintained binding of a mount to its index-plane identity. The
+/// id is minted once at the mount's first creation and is write-once: no
+/// input path can supply one, updates carry the incumbent forward, and a
+/// re-created path starts a fresh incarnation with a freshly minted id.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountSystem {
+    pub index_id: String,
+}
+
+/// One mount's state inside a snapshot: the same envelope as a Source plus
+/// the write-once [`MountSystem`] binding.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MountEntry {
+    pub revision: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub spec: MountSpec,
+    pub system: MountSystem,
 }
 
 /// The complete current state of one tenant's catalog, as committed in one
@@ -46,7 +68,7 @@ pub struct CatalogSnapshot {
     /// Changes only when the entire catalog is deliberately reinitialized.
     pub epoch: String,
     pub sources: BTreeMap<String, EntityEntry<SourceSpec>>,
-    pub mounts: BTreeMap<String, EntityEntry<MountSpec>>,
+    pub mounts: BTreeMap<String, MountEntry>,
 }
 
 impl CatalogSnapshot {
@@ -161,9 +183,21 @@ impl CatalogSnapshot {
                 .spec
                 .validate()
                 .map_err(|err| corrupt(format!("stored mount {path:?} is invalid: {err}")))?;
+            if !is_canonical_uuid(&entry.system.index_id) {
+                return Err(corrupt(format!(
+                    "mount {path:?} carries a non-canonical index id {:?}",
+                    entry.system.index_id
+                )));
+            }
         }
         Ok(snapshot)
     }
+}
+
+/// Whether the value is a canonical hyphenated lowercase UUID — the one
+/// spelling index-plane keys and records share with entity revisions.
+fn is_canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
 }
 
 /// Rebuild the version object key from the tenant and version — for error
@@ -239,6 +273,7 @@ fn unseal_source_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarn_core::mount::{CachePolicy, DistanceMetric, TableFormat, VectorSchema};
     use tarn_core::source::S3ProviderConfig;
     use tarn_core::vault::StaticKey;
 
@@ -272,11 +307,97 @@ mod tests {
         assert_eq!(checksum[64], b'\n');
         assert_eq!(
             std::str::from_utf8(body).unwrap(),
-            r#"{"schema_version":1,"version":1,"epoch":"epoch-1","sources":{},"mounts":{}}"#
+            r#"{"schema_version":2,"version":1,"epoch":"epoch-1","sources":{},"mounts":{}}"#
         );
         assert_eq!(checksum.len(), 65);
         // The checksum line is 64 lowercase hex characters.
         assert!(checksum[..64].iter().all(u8::is_ascii_hexdigit));
+    }
+
+    fn mount_fixture() -> MountSpec {
+        MountSpec {
+            source: SourceName::new("lake").unwrap(),
+            subpath: "table".into(),
+            format: TableFormat::Iceberg,
+            vector_schema: VectorSchema {
+                column: "embedding".into(),
+                metric: DistanceMetric::Cosine,
+                dimension: 3,
+            },
+            id_column: None,
+            cache_policy: CachePolicy {
+                metadata_ttl_seconds: 300,
+            },
+        }
+    }
+
+    #[test]
+    fn a_mount_entry_serializes_with_the_system_binding() {
+        // Hand-derived envelope: the Source's field order, then the spec,
+        // then the closed write-once binding last. Any schema drift changes
+        // these bytes. (The spec's own nested shape is pinned by the HTTP
+        // tests; `to_value` sorts keys, so the order is asserted on bytes.)
+        let entry = MountEntry {
+            revision: "rev-1".into(),
+            created_at: 10,
+            updated_at: 20,
+            spec: mount_fixture(),
+            system: MountSystem {
+                index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".into(),
+            },
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(
+            json.starts_with(r#"{"revision":"rev-1","created_at":10,"updated_at":20,"spec":"#),
+            "envelope field order drifted: {json}"
+        );
+        assert!(
+            json.ends_with(r#","system":{"index_id":"01927441-8ea5-7f47-a2b5-6f42a2f79c1f"}}"#,),
+            "the binding must come last and stay closed: {json}"
+        );
+
+        // The entry survives the envelope's encode/decode round trip.
+        let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
+        snapshot.mounts.insert("/finance/reports".into(), entry);
+        let bytes = snapshot.encode(&Vault::Noop, &tenant()).unwrap();
+        let decoded = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant(), 1).unwrap();
+        assert_eq!(
+            decoded.mounts["/finance/reports"].system.index_id,
+            "01927441-8ea5-7f47-a2b5-6f42a2f79c1f"
+        );
+    }
+
+    #[test]
+    fn a_non_canonical_index_id_fails_decode() {
+        let tenant = tenant();
+        for bad in [
+            "",
+            "not-a-uuid",
+            // Parses, but uppercase and unhyphenated spellings are not the
+            // canonical form the index plane keys share.
+            "01927441-8EA5-7F47-A2B5-6F42A2F79C1F",
+            "019274418ea57f47a2b56f42a2f79c1f",
+        ] {
+            let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
+            snapshot.mounts.insert(
+                "/finance/reports".into(),
+                MountEntry {
+                    revision: "rev-1".into(),
+                    created_at: 10,
+                    updated_at: 10,
+                    spec: mount_fixture(),
+                    system: MountSystem {
+                        index_id: bad.into(),
+                    },
+                },
+            );
+            let bytes = snapshot.encode(&Vault::Noop, &tenant).unwrap();
+            let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 1).unwrap_err();
+            let RepoError::Corrupt { detail, .. } = err else {
+                panic!("expected corruption for {bad:?}");
+            };
+            assert!(detail.contains("index id"), "{bad:?}: {detail}");
+        }
     }
 
     #[test]

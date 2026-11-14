@@ -33,7 +33,7 @@ use tokio::sync::Mutex;
 
 use crate::head;
 use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
-use crate::snapshot::{CatalogSnapshot, EntityEntry};
+use crate::snapshot::{CatalogSnapshot, EntityEntry, MountEntry, MountSystem};
 
 /// Re-read/re-submit attempts before giving up with [`RepoError::Conflict`].
 const MAX_SUBMIT_ATTEMPTS: usize = 32;
@@ -77,6 +77,9 @@ pub struct MountEntity {
     pub revision: String,
     pub created_at: u64,
     pub updated_at: u64,
+    /// The engine-minted index-plane identity, frozen at the mount's first
+    /// creation and never changed by updates.
+    pub index_id: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -163,6 +166,57 @@ fn upsert_entry<S: PartialEq>(
     }
 }
 
+/// Insert or replace one mount in a snapshot (`PUT` semantics): identical
+/// spec is a no-op, an update keeps the entity's birthday and carries the
+/// system binding forward, a create starts one. Returns `(changed, created)`.
+///
+/// The system binding is write-once by construction: it only enters at
+/// creation, minted here, and no intent or API input can carry one. An
+/// update never rewrites it, so an incarnation keeps its index id across
+/// spec changes, while delete-and-recreate mints a fresh one.
+fn upsert_mount(
+    map: &mut std::collections::BTreeMap<String, MountEntry>,
+    key: &str,
+    spec: MountSpec,
+    now: u64,
+) -> Result<(bool, bool), RepoError> {
+    spec.validate()
+        .map_err(|err| RepoError::InvalidSpec(err.to_string()))?;
+    match map.get(key) {
+        Some(entry) if entry.spec == spec => Ok((false, false)),
+        Some(entry) => {
+            let created_at = entry.created_at;
+            let system = entry.system.clone();
+            map.insert(
+                key.to_owned(),
+                MountEntry {
+                    revision: new_revision(),
+                    created_at,
+                    updated_at: now,
+                    spec,
+                    system,
+                },
+            );
+            Ok((true, false))
+        }
+        None => {
+            map.insert(
+                key.to_owned(),
+                MountEntry {
+                    revision: new_revision(),
+                    created_at: now,
+                    updated_at: now,
+                    spec,
+                    system: MountSystem {
+                        index_id: new_index_id(),
+                    },
+                },
+            );
+            Ok((true, true))
+        }
+    }
+}
+
 /// Apply one intent onto a snapshot. Validation and existence errors are
 /// terminal — the submit loop must not retry them, because rebasing can only
 /// change them by racing reality. A changed snapshot commits as the next
@@ -184,9 +238,7 @@ fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<App
             })?
         }
         Intent::UpsertMount { path, spec } => {
-            upsert_entry(&mut snapshot.mounts, path, spec.clone(), now, |spec| {
-                spec.validate().map_err(|err| err.to_string())
-            })?
+            upsert_mount(&mut snapshot.mounts, path, spec.clone(), now)?
         }
         Intent::DeleteSource { name } => {
             if snapshot.sources.remove(name.as_str()).is_none() {
@@ -511,10 +563,7 @@ impl MountRepository {
     }
 }
 
-fn snapshot_entry<'a, S>(
-    entry: Option<&'a EntityEntry<S>>,
-    key: &str,
-) -> Result<&'a EntityEntry<S>, RepoError> {
+fn snapshot_entry<'a, E>(entry: Option<&'a E>, key: &str) -> Result<&'a E, RepoError> {
     entry.ok_or_else(|| RepoError::Corrupt {
         key: key.to_owned(),
         detail: "applied snapshot is missing the entity it just wrote".into(),
@@ -531,13 +580,14 @@ fn source_entity(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEn
     }
 }
 
-fn mount_entity(path: &MountPath, entry: &EntityEntry<MountSpec>) -> MountEntity {
+fn mount_entity(path: &MountPath, entry: &MountEntry) -> MountEntity {
     MountEntity {
         path: path.clone(),
         spec: entry.spec.clone(),
         revision: entry.revision.clone(),
         created_at: entry.created_at,
         updated_at: entry.updated_at,
+        index_id: entry.system.index_id.clone(),
     }
 }
 
@@ -551,7 +601,7 @@ pub fn source_from_snapshot(name: &SourceName, entry: &EntityEntry<SourceSpec>) 
 
 /// Rebuild a Mount view from an entry of a resolved snapshot.
 #[must_use]
-pub fn mount_from_snapshot(path: &MountPath, entry: &EntityEntry<MountSpec>) -> MountEntity {
+pub fn mount_from_snapshot(path: &MountPath, entry: &MountEntry) -> MountEntity {
     mount_entity(path, entry)
 }
 
@@ -560,6 +610,13 @@ pub fn mount_from_snapshot(path: &MountPath, entry: &EntityEntry<MountSpec>) -> 
 /// so catalog records, build plans and index identities share one spelling.
 fn new_revision() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// Mint an index id for a mount's first incarnation. `UUIDv7` so the index
+/// plane's object-store listings sort by creation time — unlike the opaque
+/// entity revisions, which stay `UUIDv4`.
+fn new_index_id() -> String {
+    uuid::Uuid::now_v7().to_string()
 }
 
 /// A catalog over one object store: one tenant's version chain, a shared

@@ -363,6 +363,11 @@ async fn mount_crud_round_trip_over_http() {
             .as_str()
             .is_some_and(|revision| !revision.is_empty())
     );
+    // The engine minted the index id at creation; the response publishes it
+    // in its canonical spelling.
+    let index_id = body["index_id"].as_str().unwrap().to_owned();
+    let parsed = uuid::Uuid::parse_str(&index_id).expect("the index id is a UUID");
+    assert_eq!(parsed.to_string(), index_id);
     assert_eq!(body["vector_schema"]["column"], "embedding");
     assert_eq!(body["vector_schema"]["metric"], "cosine");
     assert_eq!(body["vector_schema"]["dimension"], 3);
@@ -372,12 +377,13 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["path"], "/finance/reports");
     assert_eq!(body["source"], "s3-prod");
+    assert_eq!(body["index_id"], index_id);
     // No reader for `parquet`: nothing observed, so the phase stays
     // `published` and the observed fields are absent.
     assert_eq!(body["status"]["phase"], "published");
     assert!(body["status"].get("snapshot_id").is_none());
 
-    // Updating replaces the single record with 200.
+    // Updating replaces the single record with 200, keeping the binding.
     let update = json!({
         "source": "s3-prod",
         "subpath": "finance/other",
@@ -389,6 +395,7 @@ async fn mount_crud_round_trip_over_http() {
     assert_eq!(body["subpath"], "finance/other");
     assert_eq!(body["vector_schema"]["metric"], "l2");
     assert_eq!(body["cache_policy"]["metadata_ttl_seconds"], -1);
+    assert_eq!(body["index_id"], index_id);
 
     let (status, _) = send(&app, "DELETE", "/v1/mounts/finance/reports", None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
@@ -397,8 +404,9 @@ async fn mount_crud_round_trip_over_http() {
     let (status, _) = send(&app, "DELETE", "/v1/mounts/finance/reports", None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Re-mounting a deleted path recreates it with 201.
-    let (status, _) = send(
+    // Re-mounting a deleted path recreates it with 201 — and mints a fresh
+    // index id, so no state from the old incarnation can be reached.
+    let (status, body) = send(
         &app,
         "PUT",
         "/v1/mounts/finance/reports",
@@ -406,6 +414,7 @@ async fn mount_crud_round_trip_over_http() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
+    assert_ne!(body["index_id"], index_id);
 }
 
 #[tokio::test]

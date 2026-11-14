@@ -93,6 +93,8 @@ pub struct MountResponse {
     pub vector_schema: VectorSchema,
     pub cache_policy: CachePolicy,
     pub revision: String,
+    /// The engine-minted, write-once index-plane identity of this mount.
+    pub index_id: String,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -135,6 +137,7 @@ impl MountResponse {
             vector_schema: entity.spec.vector_schema.clone(),
             cache_policy: entity.spec.cache_policy,
             revision: entity.revision.clone(),
+            index_id: entity.index_id.clone(),
             created_at: entity.created_at,
             updated_at: entity.updated_at,
         }
