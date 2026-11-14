@@ -1445,7 +1445,9 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                     set.abort_all();
                     return Err(stop);
                 }
-                let count = used.entry(ordinal).and_modify(|c| *c += 1).or_insert(1);
+                // The per-ordinal attempt count feeds the retry-cap check
+                // when a worker reports Failed below.
+                used.entry(ordinal).and_modify(|c| *c += 1).or_insert(1);
                 let worker = AuditWorker {
                     plan: plan.clone(),
                     state: state.clone(),
@@ -1468,7 +1470,6 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 });
                 running += 1;
                 attempts_used += 1;
-                let _ = count;
             }
             if running == 0 {
                 break;
