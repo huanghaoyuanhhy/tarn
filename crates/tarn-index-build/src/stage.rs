@@ -417,6 +417,41 @@ mod tests {
                 plan.plan_id
             )
         );
+        // The remaining identity fields drift the same way.
+        let mut record = trained_record(&plan, 1);
+        record.index_id = "other".to_owned();
+        assert!(
+            record
+                .validate(&plan)
+                .unwrap_err()
+                .contains("claims index_id"),
+        );
+        let mut record = trained_record(&plan, 1);
+        record.index_generation = "other".to_owned();
+        assert!(
+            record
+                .validate(&plan)
+                .unwrap_err()
+                .contains("claims index_generation"),
+        );
+        // A record from a different schema generation is refused before any
+        // field is read.
+        let mut record = trained_record(&plan, 1);
+        record.schema_version = 99;
+        assert_eq!(
+            record.validate(&plan).unwrap_err(),
+            "record schema version 99 is not supported"
+        );
+        // A trained outcome carries the artifact's identity: it must parse.
+        let mut record = trained_record(&plan, 1);
+        let TrainingOutcome::Trained { training_id, .. } = &mut record.outcome else {
+            unreachable!()
+        };
+        *training_id = "not-a-uuid".to_owned();
+        assert_eq!(
+            record.validate(&plan).unwrap_err(),
+            "training_id is not a UUID"
+        );
         let mut record = trained_record(&plan, 1);
         record.attempt = 0;
         assert_eq!(

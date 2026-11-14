@@ -604,6 +604,24 @@ mod tests {
         assert!(err.contains("index_id"), "{err}");
     }
 
+    /// A scan-only generation pins no routing, so it cannot carry spill
+    /// parts: records with spills are refused at derivation.
+    #[test]
+    fn a_scan_only_manifest_cannot_carry_spill_parts() {
+        let plan = plan(1);
+        let training_id = uuid::Uuid::new_v4().to_string();
+        let task0 = task_record(
+            &plan,
+            0,
+            &training_id,
+            vec![indexed_decision(0, 6)],
+            vec![descriptor(&plan, 0, 0, 0, 6)],
+            vec![1],
+        );
+        let err = AcceptedManifest::derive(&plan, None, None, &[(0, 1, &task0)]).unwrap_err();
+        assert_eq!(err, "a scan-only manifest cannot carry spill parts");
+    }
+
     /// The version gate is validate's first check: a manifest written by a
     /// different schema generation is refused before any field is read.
     #[test]

@@ -92,6 +92,45 @@ mod tests {
         assert_eq!(read, b"1");
     }
 
+    /// The cache evicts its oldest entry once `MAX_CACHED_OPERATORS` is
+    /// exceeded. `ram` makes the eviction observable: an evicted spec
+    /// rebuilds as fresh per-instance memory, so the object written before
+    /// the eviction is gone — without eviction it would still be readable.
+    #[tokio::test]
+    async fn the_oldest_operator_is_evicted_at_capacity() {
+        let data_plane = DataPlane::new();
+        let ram = data_plane.store(&SourceSpec::Ram).unwrap();
+        ram.create_new("probe", b"1").await.unwrap();
+
+        // 64 distinct fs specs fill the cache past the ram entry; fs
+        // operators are cheap to construct and never touch the network.
+        for index in 0..MAX_CACHED_OPERATORS {
+            data_plane
+                .store(&SourceSpec::Fs(tarn_core::source::FsProviderConfig {
+                    root: format!("/tmp/tarn-evict-test-{index}"),
+                }))
+                .unwrap();
+        }
+
+        // The ram entry was the oldest: a fresh operator sees an empty
+        // store, where a never-evicting cache would return the object.
+        let rebuilt = data_plane.store(&SourceSpec::Ram).unwrap();
+        let read = rebuilt.read_plain("probe").await.unwrap();
+        assert!(read.is_none(), "the entry was evicted and rebuilt");
+
+        // And the fs entries survive: one more distinct spec evicts the
+        // oldest fs spec instead of growing unbounded.
+        data_plane
+            .store(&SourceSpec::Fs(tarn_core::source::FsProviderConfig {
+                root: "/tmp/tarn-evict-test-final".to_owned(),
+            }))
+            .unwrap();
+        assert_eq!(
+            data_plane.operators.lock().unwrap().len(),
+            MAX_CACHED_OPERATORS
+        );
+    }
+
     #[tokio::test]
     async fn changed_specs_rebuild_the_operator() {
         let data_plane = DataPlane::new();

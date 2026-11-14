@@ -227,6 +227,15 @@ mod tests {
         assert!(SourceName::new("../secrets").is_err());
         assert!(SourceName::new("a/b").is_err());
         assert!(SourceName::new("财务").is_err());
+        // Dot-only names are path segments with no content: rejecting them
+        // keeps every name a distinct, non-relative path component.
+        assert!(SourceName::new(".").is_err());
+        assert!(SourceName::new("..").is_err());
+        // The 128-byte boundary: exactly 128 passes, 129 does not.
+        let full = "a".repeat(128);
+        assert!(SourceName::new(&full).is_ok());
+        let over = "a".repeat(129);
+        assert!(SourceName::new(&over).is_err());
     }
 
     fn s3_spec() -> SourceSpec {

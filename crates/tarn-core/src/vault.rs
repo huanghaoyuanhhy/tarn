@@ -330,6 +330,19 @@ mod tests {
             StaticKey::new("k:1", &[0u8; KEY_LEN]),
             Err(VaultError::KeyId("k:1".into()))
         );
+        // The id length boundary: 64 ASCII bytes pass, 65 do not, and the
+        // empty id is rejected like any other invalid shape.
+        let boundary = "a".repeat(64);
+        assert!(StaticKey::new(&boundary, &[0u8; KEY_LEN]).is_ok());
+        let over = "a".repeat(65);
+        assert_eq!(
+            StaticKey::new(&over, &[0u8; KEY_LEN]),
+            Err(VaultError::KeyId(over))
+        );
+        assert_eq!(
+            StaticKey::new("", &[0u8; KEY_LEN]),
+            Err(VaultError::KeyId(String::new()))
+        );
         assert_eq!(
             StaticKey::new("k1", &[0u8; 31]),
             Err(VaultError::KeyLength(31))
@@ -347,5 +360,11 @@ mod tests {
         let debug = format!("{:?}", static_vault());
         assert!(debug.contains("k1"), "{debug}");
         assert!(!debug.contains(&material), "{debug}");
+        // A derived Debug over the raw bytes would leak the material in its
+        // decimal ([7, 7, ...]) or hex (0707...) renderings; neither may
+        // appear even when the base64 form does not.
+        assert!(!debug.contains("7, 7"), "{debug}");
+        assert!(!debug.contains("[7"), "{debug}");
+        assert!(!debug.contains("070707"), "{debug}");
     }
 }

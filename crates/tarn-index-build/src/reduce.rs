@@ -3171,6 +3171,108 @@ mod tests {
         assert!(err.contains("rows"), "{err}");
     }
 
+    /// The segment outcome's identity and accounting checks: the object key
+    /// must be the one the record's identities derive, the segment id must
+    /// parse, and the per-file rows must sum to the claimed total.
+    #[test]
+    fn segment_outcome_identity_and_accounting_are_enforced() {
+        let plan = plan(2, 3);
+        let (_, training_id, routing) = trained(&plan, 8);
+        let spill = SpillDescriptor {
+            key: crate::map::spill_part_key(
+                &plan.tenant,
+                &plan.index_id,
+                &plan.plan_id,
+                0,
+                1,
+                0,
+                0,
+            ),
+            target_ordinal: 0,
+            part_id: 0,
+            record_count: 4,
+            crc32c: 7,
+            length: 128,
+        };
+        let map_record = crate::map::MapTaskRecord {
+            schema_version: crate::map::MAP_RECORD_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            task_id: 0,
+            attempt: 1,
+            training_id: training_id.clone(),
+            routing,
+            files: vec![indexed_decision(0, 2), indexed_decision(1, 2)],
+            spills: vec![spill],
+            empty_ordinals: (0..routing.num_segments).filter(|&o| o != 0).collect(),
+            rows_deleted: 0,
+            rows_null: 0,
+            rows_unencodable: 0,
+            completed_at_unix: 1,
+        };
+        let manifest = freeze_manifest(&plan, &training_id, routing, &map_record);
+        let record_for = |segment_id: &str, total: u64| ReduceTaskRecord {
+            schema_version: REDUCE_RECORD_SCHEMA_VERSION,
+            index_id: plan.index_id.clone(),
+            plan_id: plan.plan_id.clone(),
+            index_generation: plan.index_generation.clone(),
+            manifest_id: manifest.manifest_id.clone(),
+            training_id: training_id.clone(),
+            routing,
+            ordinal: 0,
+            attempt: 1,
+            outcome: ReduceOutcome::Segment {
+                segment_id: segment_id.to_owned(),
+                key: segment_object_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.index_generation,
+                    segment_id,
+                ),
+                length: MIN_FILE_LEN + 1024,
+                total_vectors: total,
+                chunk_count: 1,
+                nonempty_clusters: 1,
+                footer_crc32c: 7,
+                object_crc32c: 8,
+                files: vec![ReduceFileCount {
+                    input_file_id: 0,
+                    rows: 2,
+                }],
+            },
+            completed_at_unix: 1,
+        };
+
+        // A non-UUID segment id is refused before the key is derived.
+        let record = record_for("not-a-uuid", 2);
+        assert_eq!(
+            record
+                .validate(&plan, &manifest, &training_id, routing)
+                .unwrap_err(),
+            "segment_id is not a UUID"
+        );
+
+        // A key the record's identities do not derive is refused.
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut record = record_for(&id, 2);
+        let ReduceOutcome::Segment { key, .. } = &mut record.outcome else {
+            unreachable!()
+        };
+        *key = "_tarn/v1/tenants/default/indexes/x/segments/y.tidx".to_owned();
+        let err = record
+            .validate(&plan, &manifest, &training_id, routing)
+            .unwrap_err();
+        assert!(err.contains("does not match the derived key"), "{err}");
+
+        // The per-file rows must sum to the claimed total.
+        let record = record_for(&id, 5);
+        let err = record
+            .validate(&plan, &manifest, &training_id, routing)
+            .unwrap_err();
+        assert!(err.contains("carry 2 rows but total_vectors is 5"), "{err}");
+    }
+
     /// The version gates on the reduce record and the frozen output list:
     /// records or lists from a different schema generation are refused
     /// before any field is read.

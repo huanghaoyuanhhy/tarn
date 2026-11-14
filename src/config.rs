@@ -212,7 +212,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tarn_core::source::{Credentials, S3ProviderConfig};
+    use tarn_core::source::Credentials;
 
     #[test]
     fn parses_minimal_iam_config() {
@@ -638,16 +638,55 @@ mod tests {
         assert!(matches!(err, ConfigError::Invalid(_)));
     }
 
+    /// The storage section parses to a `SourceSpec`, serializes back to TOML,
+    /// and re-parses to an equal spec: what the config file promises is what
+    /// the build's object access carries.
     #[test]
-    fn s3_provider_config_round_trips_through_validation() {
-        let spec = SourceSpec::S3(S3ProviderConfig {
-            bucket: "corp-lakehouse".into(),
-            base_path: String::new(),
-            region: None,
-            endpoint: None,
-            force_path_style: false,
-            cred: Credentials::Iam,
-        });
-        assert!(spec.validate().is_ok());
+    fn s3_provider_config_round_trips_through_toml() {
+        let config = Config::parse(
+            r#"
+            [storage]
+            provider = "s3"
+
+            [storage.provider_config]
+            bucket = "corp-lakehouse"
+            region = "us-west-2"
+
+            [storage.provider_config.cred]
+            type = "iam"
+            "#,
+        )
+        .unwrap();
+
+        let mut root = toml::map::Map::new();
+        root.insert(
+            "storage".into(),
+            toml::Value::try_from(&config.storage).expect("storage spec serializes"),
+        );
+        let document = toml::to_string(&root).unwrap();
+        let reparsed = Config::parse(&document).unwrap();
+        assert_eq!(reparsed.storage, config.storage);
+    }
+
+    /// A static vault section without a key id uses the documented default.
+    #[test]
+    fn the_static_vault_key_id_defaults() {
+        let config = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [vault]
+            provider = "static"
+
+            [vault.provider_config]
+            key = "AAECAwQFBgcICQ=="
+            "#,
+        )
+        .unwrap();
+        let VaultConfig::Static(static_config) = &config.vault else {
+            panic!("expected the static vault, found {:?}", config.vault);
+        };
+        assert_eq!(static_config.key_id, "default");
     }
 }

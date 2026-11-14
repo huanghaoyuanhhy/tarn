@@ -850,6 +850,17 @@ async fn search_filters_rows_and_uses_the_id_column() {
     assert_eq!(scores.len(), 2);
     assert!(scores[0] <= scores[1], "distances ascending: {scores:?}");
     assert!(scores[0] >= 0.0, "native L2 distances: {scores:?}");
+    // The fixture rows are [1,0,0], [0,1,0], [1,1,0] and the query is
+    // [1,0,0], so the best two distances are 0 (the query row itself) and
+    // 1 (the [1,1,0] row) — exact values, not merely an ordering.
+    assert_eq!(
+        scores[0], 0.0,
+        "the query row is a perfect match: {scores:?}"
+    );
+    assert!(
+        (scores[1] - 1.0).abs() < 1e-6,
+        "the [1,1,0] row is at distance 1: {scores:?}"
+    );
 }
 
 #[tokio::test]

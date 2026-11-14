@@ -500,6 +500,24 @@ mod tests {
             budget.validate(3).unwrap_err(),
             "check_every_row_groups must be positive"
         );
+        // Zero read or in-flight budgets strand the scanner before a byte
+        // moves; both must be refused by name.
+        let budget = SampleBudget {
+            max_read_bytes: 0,
+            ..SampleBudget::default()
+        };
+        assert_eq!(
+            budget.validate(3).unwrap_err(),
+            "read and in-flight byte budgets must be positive"
+        );
+        let budget = SampleBudget {
+            max_inflight_bytes: 0,
+            ..SampleBudget::default()
+        };
+        assert_eq!(
+            budget.validate(3).unwrap_err(),
+            "read and in-flight byte budgets must be positive"
+        );
     }
 
     #[test]
@@ -528,5 +546,13 @@ mod tests {
         assert_eq!(rows, vec![1, 5]);
         // The URI was consumed; a second lookup misses.
         assert!(deleted_rows_for(&mut deleted, &file).is_none());
+
+        // A delete recorded at exactly the file's sequence number is part
+        // of that file's snapshot content, not a later deletion: the strict
+        // `>` excludes it.
+        let mut deleted: BTreeMap<String, Vec<(i64, usize)>> =
+            BTreeMap::from([(file.uri.clone(), vec![(2, 3), (2, 7), (3, 1)])]);
+        let rows = deleted_rows_for(&mut deleted, &file).unwrap();
+        assert_eq!(rows, vec![1], "sequence 2 entries are the file's own rows");
     }
 }

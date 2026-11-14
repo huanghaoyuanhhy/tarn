@@ -300,6 +300,14 @@ async fn concurrent_different_specs_race_to_a_last_writer_wins_state() {
         winner,
         "the final spec must be one writer's: {final_entity:?}"
     );
+    // Every writer committed exactly once, rebasing onto whichever head it
+    // saw: the chain grew by one version per writer, contiguously after the
+    // genesis version.
+    assert_eq!(
+        chain_versions(&catalog).await,
+        (1..=7).collect::<Vec<_>>(),
+        "genesis plus one commit per writer, no gaps"
+    );
 }
 
 #[tokio::test]

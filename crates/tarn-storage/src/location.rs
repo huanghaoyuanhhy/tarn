@@ -261,6 +261,28 @@ mod tests {
         );
     }
 
+    /// The object-key entry point strips a full `s3://` URI down to its key,
+    /// so callers may hand back URIs the catalog printed; a bucket with no
+    /// key has nothing to strip and a non-S3 scheme is an absolute path the
+    /// key namespace cannot take.
+    #[test]
+    fn object_keys_strip_their_s3_uri_prefix() {
+        assert_eq!(
+            ObjectLocation::new("s3://lakehouse/warehouse/data/part.parquet")
+                .unwrap()
+                .as_str(),
+            "warehouse/data/part.parquet"
+        );
+        assert_eq!(
+            ObjectLocation::new("s3://lakehouse"),
+            Err(InvalidObjectPath::InvalidSegment)
+        );
+        assert_eq!(
+            ObjectLocation::new("ftp://host/data/part.parquet"),
+            Err(InvalidObjectPath::Absolute)
+        );
+    }
+
     #[test]
     fn object_keys_cannot_change_the_base_path() {
         let root = location("warehouse/finance");

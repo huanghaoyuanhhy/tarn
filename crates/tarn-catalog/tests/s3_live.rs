@@ -49,16 +49,18 @@ fn live_spec() -> Option<SourceSpec> {
     }))
 }
 
-/// Skip the test (rather than fail) when the live endpoint is not configured.
-fn spec_or_skip() -> Option<SourceSpec> {
-    let spec = live_spec();
-    if spec.is_none() {
-        eprintln!(
-            "skipping live S3 test: set TARN_TEST_S3_ENDPOINT, TARN_TEST_S3_BUCKET, \
-             TARN_TEST_S3_ACCESS_KEY and TARN_TEST_S3_SECRET_KEY"
-        );
-    }
-    spec
+/// The bodies of these `#[ignore]`d tests only run when the run explicitly
+/// requests them (`--ignored` / `--include-ignored`), so a missing endpoint
+/// there is a misconfigured run, not a reason to skip silently: fail naming
+/// the setup. Plain `cargo test` never reaches the body and still skips.
+fn expect_live() -> SourceSpec {
+    live_spec().unwrap_or_else(|| {
+        panic!(
+            "live S3 tests were explicitly requested but no endpoint is configured: \
+             set TARN_TEST_S3_ENDPOINT, TARN_TEST_S3_BUCKET, TARN_TEST_S3_ACCESS_KEY \
+             and TARN_TEST_S3_SECRET_KEY"
+        )
+    })
 }
 
 fn source_spec(bucket: &str) -> SourceSpec {
@@ -75,9 +77,7 @@ fn source_spec(bucket: &str) -> SourceSpec {
 #[tokio::test]
 #[ignore = "requires a live S3-compatible endpoint"]
 async fn create_new_is_mutually_exclusive_over_s3() {
-    let Some(spec) = spec_or_skip() else {
-        return;
-    };
+    let spec = expect_live();
     let store = Arc::new(ObjectStore::from_source_spec(&spec).unwrap());
     let key = format!(
         "_tarn/v1/live/create-{}.json",
@@ -105,9 +105,7 @@ async fn create_new_is_mutually_exclusive_over_s3() {
 #[tokio::test]
 #[ignore = "requires a live S3-compatible endpoint"]
 async fn repository_lifecycle_over_s3() {
-    let Some(spec) = spec_or_skip() else {
-        return;
-    };
+    let spec = expect_live();
     let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap(), Vault::Noop);
     catalog.init("epoch-live").await.unwrap();
 
@@ -154,9 +152,7 @@ async fn repository_lifecycle_over_s3() {
 #[tokio::test]
 #[ignore = "requires a live S3-compatible endpoint"]
 async fn recreate_after_delete_gets_a_fresh_revision() {
-    let Some(spec) = spec_or_skip() else {
-        return;
-    };
+    let spec = expect_live();
     let catalog = Catalog::new(ObjectStore::from_source_spec(&spec).unwrap(), Vault::Noop);
     catalog.init("epoch-live").await.unwrap();
 
