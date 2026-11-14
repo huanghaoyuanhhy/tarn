@@ -366,13 +366,8 @@ impl<W: std::io::Write> SpillWriter<W> {
         }
         // The reader rejects set tail bits, so the writer must too: both
         // sides of the format agree on what a stored code may contain.
-        let used = self.identity.dimension % 8;
-        if used != 0 {
-            let keep = (1u16 << used) - 1;
-            let last = record.code[record.code.len() - 1];
-            if (u16::from(last) & !keep) != 0 {
-                return Err(SpillError::Invalid("record code tail bits are set"));
-            }
+        if crate::bitset::code_tail_bits_set(&record.code, u64::from(self.identity.dimension % 8)) {
+            return Err(SpillError::Invalid("record code tail bits are set"));
         }
         if !record.bias.is_finite() || !record.multiplier.is_finite() {
             return Err(SpillError::Invalid("record factors must be finite"));
@@ -825,13 +820,8 @@ fn validate_record(
         ));
     }
     // Code tail bits must be clear.
-    let used = reader.identity.dimension % 8;
-    if used != 0 {
-        let keep = (1u16 << used) - 1;
-        let last = record.code[record.code.len() - 1];
-        if (u16::from(last) & !keep) != 0 {
-            return Err(SpillError::Invalid("record code tail bits are set"));
-        }
+    if crate::bitset::code_tail_bits_set(record.code, u64::from(reader.identity.dimension % 8)) {
+        return Err(SpillError::Invalid("record code tail bits are set"));
     }
     Ok(())
 }

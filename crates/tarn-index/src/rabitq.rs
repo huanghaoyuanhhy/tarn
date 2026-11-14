@@ -158,12 +158,11 @@ impl RaBitQ {
         if sign_bits.len() != code_len {
             return Err(Error::InvalidCode);
         }
-        let used = self.dimension() % 8;
-        if used != 0 {
-            let keep = (1u16 << used) - 1;
-            if u16::from(sign_bits[code_len - 1]) & !keep != 0 {
-                return Err(Error::InvalidCode);
-            }
+        if crate::bitset::code_tail_bits_set(
+            sign_bits,
+            u64::try_from(self.dimension() % 8).unwrap_or(0),
+        ) {
+            return Err(Error::InvalidCode);
         }
         if !bias.is_finite() || !multiplier.is_finite() || multiplier < 0.0 {
             return Err(Error::InvalidCode);

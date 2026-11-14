@@ -1073,14 +1073,10 @@ pub fn validate_row(
             row.code.len()
         )));
     }
-    let used = dimension % 8;
-    if used != 0 {
-        let keep = (1u16 << used) - 1;
-        if (u16::from(row.code[code_len - 1]) & !keep) != 0 {
-            return Err(TidxError::Corrupt(
-                "row code tail bits must be clear".to_owned(),
-            ));
-        }
+    if crate::bitset::code_tail_bits_set(row.code, u64::from(dimension % 8)) {
+        return Err(TidxError::Corrupt(
+            "row code tail bits must be clear".to_owned(),
+        ));
     }
     if !row.bias.is_finite() {
         return Err(TidxError::Corrupt("row bias must be finite".to_owned()));

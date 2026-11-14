@@ -9,6 +9,20 @@
 //! the feasibility experiment; the scalar index itself is *not* built by
 //! the first release (index build design §15, phase 4).
 
+/// Whether `code`'s last byte carries any bit beyond `used` — the tail of
+/// the LSB-first sign-bit layout, which every stored code must keep clear.
+/// `used == 0` (a whole number of bytes) accepts any last byte.
+pub(crate) fn code_tail_bits_set(code: &[u8], used: u64) -> bool {
+    if used == 0 {
+        return false;
+    }
+    let Some(&last) = code.last() else {
+        return false;
+    };
+    let keep = (1u16 << used) - 1;
+    (u16::from(last) & !keep) != 0
+}
+
 /// Bytes one dense bitmap occupies for `row_count` rows.
 #[must_use]
 pub fn dense_bitmap_bytes(row_count: u64) -> u64 {
@@ -84,15 +98,8 @@ impl DenseBitset {
             });
         }
         let used = row_count % 8;
-        if used != 0 {
-            let keep = (1u16 << used) - 1;
-            match bytes.last() {
-                // A nonzero length is guaranteed by the check above.
-                Some(&last) if (u16::from(last) & !keep) != 0 => {
-                    return Err(BitsetError::TailBitsSet);
-                }
-                Some(_) | None => {}
-            }
+        if code_tail_bits_set(&bytes, used) {
+            return Err(BitsetError::TailBitsSet);
         }
         Ok(Self { row_count, bytes })
     }
