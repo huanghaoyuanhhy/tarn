@@ -75,19 +75,13 @@ pub fn training_artifact_key(
 }
 
 /// Object key of one build's informational status document.
+/// Seconds since the Unix epoch: every record's completion timestamp comes
+/// from the shared helper so call sites share the same clock convention.
+pub(crate) use tarn_core::clock::unix_now;
+
 #[must_use]
 pub fn status_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
     format!("{}status.json", staging_prefix(tenant, index_id, plan_id))
-}
-
-/// The current unix time. Every record's completion timestamp comes from
-/// this one helper so call sites share the same clock convention.
-#[must_use]
-pub(crate) fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_secs()
 }
 
 /// Why a running stage stopped before completing. Cancelled and

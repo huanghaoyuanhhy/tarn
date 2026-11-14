@@ -110,6 +110,7 @@ pub async fn delete_mount(
 
 /// Map repository failures onto the Mount resource naming; source handlers
 /// keep the `From<RepoError>` mapping that names the Source.
+use tarn_core::clock::unix_now;
 fn mount_error(err: RepoError) -> ApiError {
     match err {
         RepoError::NotFound => ApiError::NotFound("mount not found".into()),
@@ -142,11 +143,4 @@ pub(crate) fn valid_path(raw: &str) -> Result<MountPath, ApiError> {
                 .into(),
         )
     })
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
 }

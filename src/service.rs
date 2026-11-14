@@ -559,6 +559,7 @@ fn validate_vector_column(spec: &MountSpec, snapshot: &TableSnapshot) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarn_core::clock::unix_now;
     use tarn_core::mount::{CachePolicy, DistanceMetric, VectorSchema};
     use tarn_core::source::SourceSpec;
     use tarn_core::vault::Vault;
@@ -611,13 +612,6 @@ mod tests {
             .await
             .unwrap();
         MountPath::new("/finance/reports").unwrap()
-    }
-
-    fn unix_now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|duration| duration.as_secs())
-            .unwrap_or_default()
     }
 
     fn query(vector: &[f32]) -> SearchQuery {

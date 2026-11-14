@@ -808,6 +808,7 @@ fn map_resolution_error(err: BuildResolveError, path: &MountPath) -> PlanError {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use tarn_core::clock::unix_now;
     use tarn_core::mount::{CachePolicy, MountSpec, TableFormat, VectorSchema};
     use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
     use tarn_core::vault::Vault;
@@ -934,13 +935,6 @@ mod tests {
                 metadata_ttl_seconds: 300,
             },
         }
-    }
-
-    fn unix_now() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_secs()
     }
 
     fn mount_path() -> MountPath {

@@ -112,17 +112,11 @@ pub async fn delete_source(
     Ok(StatusCode::NO_CONTENT)
 }
 
+use tarn_core::clock::unix_now;
 fn valid_name(raw: &str) -> Result<SourceName, ApiError> {
     SourceName::new(raw).map_err(|_| {
         ApiError::InvalidInput(
             "source names require 1-128 ASCII letters, digits, '.', '_' or '-'".into(),
         )
     })
-}
-
-fn unix_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or_default()
 }
