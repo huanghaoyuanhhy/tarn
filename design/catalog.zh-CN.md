@@ -306,10 +306,3 @@ cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
 
 测试已在 RustFS 1.0.4 上运行。决定性不变量：两个写者创建同一 key 恰有一个提交；
 并发下链保持连续；recreate 的实体携带新 revision；`get` 返回的是一次提交的快照。
-
-## 14. 兼容性
-
-没有生产数据、没有迁移：格式在任何部署之前就已更换，因此也不再保留旧布局检测——
-仍持有旧单实体布局（`catalog.json`、`sources/`、`mounts/`）的存储不被识别，需清空
-存储或换新的 base path。`_tarn/v1`
-命名空间不变；index 平面不受影响，保持自己的前缀。

@@ -397,12 +397,3 @@ The tests were run against RustFS 1.0.4. The decisive invariants: two
 writers creating the same key admit exactly one commit; the chain stays
 contiguous under concurrency; a recreated entity carries a fresh revision;
 and `get` returns the state of one committed snapshot.
-
-## 14. Compatibility
-
-There is no production data and no migration: the format changed before any
-deployment, so no legacy-layout detection remains either — a store still
-holding the retired per-entity layout (`catalog.json`, `sources/`, `mounts/`)
-is simply not recognized; wipe it or use a fresh base path. The `_tarn/v1`
-namespace is unchanged; the index plane is unaffected and keeps its own
-prefix.
