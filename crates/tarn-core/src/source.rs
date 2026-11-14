@@ -1,18 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
-
-/// Bytes escaped in control-plane object-key components.
-///
-/// Escaping every non-alphanumeric byte makes keys deterministic and prevents a
-/// Source name or Mount path from introducing extra object-key segments.
-const KEY_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(
@@ -178,26 +167,7 @@ impl SourceName {
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
-    #[must_use]
-    pub fn key_component(&self) -> String {
-        utf8_percent_encode(self.as_str(), KEY_COMPONENT).to_string()
-    }
-
-    /// Rebuild a validated name from its percent-encoded key component, the
-    /// inverse of [`SourceName::key_component`].
-    ///
-    /// # Errors
-    /// Returns `InvalidName::Source` when the component is not valid UTF-8 or
-    /// does not decode to a valid Source name.
-    pub fn from_key_component(component: &str) -> Result<Self, InvalidName> {
-        let decoded = percent_decode_str(component)
-            .decode_utf8()
-            .map_err(|_| InvalidName::Source)?;
-        Self::new(decoded.into_owned())
-    }
 }
-
 impl fmt::Display for SourceName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -257,26 +227,6 @@ mod tests {
         assert!(SourceName::new("../secrets").is_err());
         assert!(SourceName::new("a/b").is_err());
         assert!(SourceName::new("财务").is_err());
-    }
-
-    #[test]
-    fn key_components_round_trip_through_encoding() {
-        for name in ["s3-prod", "s3-prod_01.backup"] {
-            let name = SourceName::new(name).unwrap();
-            assert_eq!(
-                SourceName::from_key_component(&name.key_component()).as_ref(),
-                Ok(&name)
-            );
-        }
-        // A component that decodes to an invalid name is rejected.
-        assert_eq!(
-            SourceName::from_key_component("%E8%B4%A2%E5%8A%A1"),
-            Err(InvalidName::Source)
-        );
-        assert_eq!(
-            SourceName::from_key_component("a%2Fb"),
-            Err(InvalidName::Source)
-        );
     }
 
     fn s3_spec() -> SourceSpec {
