@@ -366,6 +366,8 @@ mod tests {
             top_k: std::num::NonZeroUsize::new(5).unwrap(),
             filter,
             columns: columns.into_iter().map(str::to_owned).collect(),
+            mode: None,
+            ann: None,
         }
     }
 

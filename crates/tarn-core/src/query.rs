@@ -12,6 +12,45 @@ pub struct SearchQuery {
     pub filter: Option<Filter>,
     #[serde(default)]
     pub columns: Vec<String>,
+    /// `auto` (the default when omitted) consults the published index and
+    /// falls back to a full snapshot scan; `exact` demands the globally
+    /// exact Top-K over the fixed snapshot and never reads the index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<SearchMode>,
+    /// Approximate-search parameters, allowed for `auto` (explicit or
+    /// implied); an `exact` request carrying them is rejected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ann: Option<AnnParams>,
+}
+
+/// The access mode a search request asks for (search design §10). Omitted
+/// and explicit `auto` behave identically.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    /// Use the published index when it applies to the request's fixed
+    /// snapshot; otherwise scan. Approximate recall is acceptable.
+    #[default]
+    Auto,
+    /// Globally exact Top-K over the fixed snapshot; the index plane is
+    /// never consulted.
+    Exact,
+}
+
+/// The ANN parameters of an `auto` request (search design §10). Both
+/// fields are optional: omitted values take the service's documented,
+/// bounded defaults. Zero values are unrepresentable (`NonZeroUsize`), and
+/// further validation (upper bounds, `R >= top_k`) happens at planning.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnnParams {
+    /// Global probe budget: the number of clusters selected before
+    /// routing. Clamped to the index's cluster count `K` at execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nprobe: Option<NonZeroUsize>,
+    /// Per-participating-segment candidate cap `R`; must be `>= top_k`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_limit: Option<NonZeroUsize>,
 }
 
 /// The first non-finite coordinate of a query vector: `Some(index)` when a
@@ -189,5 +228,34 @@ mod tests {
             validate_finite(&[0.1, f32::NEG_INFINITY, f32::NAN]),
             Some(1)
         );
+    }
+
+    /// `mode` and `ann` are optional: omitted fields read as `None` (so
+    /// omitted mode == explicit auto), unknown shapes are rejected, and a
+    /// zero nprobe is unrepresentable at the parse boundary.
+    #[test]
+    fn mode_and_ann_parse_as_optional_fields() {
+        let base = |body: &str| {
+            serde_json::from_str::<SearchQuery>(body).map(|query| (query.mode, query.ann))
+        };
+        let bare = r#"{"vector":[0.1],"top_k":2}"#;
+        assert_eq!(base(bare).unwrap(), (None, None));
+        let auto = r#"{"vector":[0.1],"top_k":2,"mode":"auto","ann":{"nprobe":4}}"#;
+        let (mode, ann) = base(auto).unwrap();
+        assert_eq!(mode, Some(SearchMode::Auto));
+        assert_eq!(
+            ann,
+            Some(AnnParams {
+                nprobe: Some(std::num::NonZeroUsize::new(4).unwrap()),
+                candidate_limit: None,
+            })
+        );
+        let exact = r#"{"vector":[0.1],"top_k":2,"mode":"exact"}"#;
+        assert_eq!(base(exact).unwrap().0, Some(SearchMode::Exact));
+        // Unknown mode spellings and ann fields are loud rejections.
+        assert!(base(r#"{"vector":[0.1],"top_k":2,"mode":"fast"}"#).is_err());
+        assert!(base(r#"{"vector":[0.1],"top_k":2,"ann":{"budget":3}}"#).is_err());
+        // Zero probes are rejected by the parse, before planning runs.
+        assert!(base(r#"{"vector":[0.1],"top_k":2,"ann":{"nprobe":0}}"#).is_err());
     }
 }

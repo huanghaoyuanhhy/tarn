@@ -402,6 +402,8 @@ fn query(vector: Vec<f32>, top_k: usize, filter: Option<Filter>, columns: &[&str
         top_k: std::num::NonZeroUsize::new(top_k).unwrap(),
         filter,
         columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+        mode: None,
+        ann: None,
     }
 }
 

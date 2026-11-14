@@ -496,6 +496,8 @@ async fn filtered_top_k_equals_brute_force_top_k() {
             top_k: std::num::NonZeroUsize::new((1 + rng.below(8)) as usize).unwrap(),
             filter,
             columns: vec!["n".into(), "label".into()],
+            mode: None,
+            ann: None,
         };
         let hits = engine_top_k(&store, &world, &query, metric)
             .await
@@ -514,6 +516,8 @@ async fn dimension_mismatch_fails_the_request() {
         top_k: std::num::NonZeroUsize::new(3).unwrap(),
         filter: None,
         columns: vec![],
+        mode: None,
+        ann: None,
     };
     let err = engine_top_k(&store, &world, &query, DistanceMetric::Cosine)
         .await
@@ -534,6 +538,8 @@ async fn wrong_declared_file_size_is_tolerated() {
         top_k: std::num::NonZeroUsize::new(3).unwrap(),
         filter: None,
         columns: vec![],
+        mode: None,
+        ann: None,
     };
     let hits = engine_top_k(&store, &world, &query, DistanceMetric::Cosine)
         .await

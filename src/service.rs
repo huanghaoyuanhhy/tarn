@@ -620,6 +620,8 @@ mod tests {
             top_k: std::num::NonZeroUsize::new(1).unwrap(),
             filter: None,
             columns: Vec::new(),
+            mode: None,
+            ann: None,
         }
     }
 

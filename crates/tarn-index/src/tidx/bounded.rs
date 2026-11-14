@@ -25,10 +25,10 @@ use std::collections::BTreeMap;
 
 use crate::crc32c::crc32c;
 
-use super::reader::{parse_chunk_directory, parse_cluster_directory, validate_topology};
 use super::reader::{ReadLimits, SegmentIdentity};
+use super::reader::{parse_chunk_directory, parse_cluster_directory, validate_topology};
 use super::records::{ChunkDirEntry, ChunkRowRef, ClusterDirEntry, FileManifest, VectorConfig};
-use super::verify::{parse_footer, parse_tail, FooterCatalog};
+use super::verify::{FooterCatalog, parse_footer, parse_tail};
 use super::{SectionKind, TidxError};
 
 /// Parse the tail envelope and the footer bytes, and bind both to the
@@ -148,7 +148,9 @@ impl SegmentCatalog {
     #[must_use]
     pub fn chunk(&self, chunk_id: u32) -> Option<&ChunkDirEntry> {
         let index = usize::try_from(chunk_id).ok()?;
-        self.chunks.get(index).filter(|entry| entry.chunk_id.get() == chunk_id)
+        self.chunks
+            .get(index)
+            .filter(|entry| entry.chunk_id.get() == chunk_id)
     }
 }
 
@@ -369,10 +371,7 @@ mod tests {
     /// Fetch the four query sections out of the in-memory object the way
     /// the adapter does: from the footer catalog's entries, `stored_len`
     /// bytes each.
-    fn fetch_sections(
-        bytes: &[u8],
-        catalog: &FooterCatalog,
-    ) -> BTreeMap<u16, Vec<u8>> {
+    fn fetch_sections(bytes: &[u8], catalog: &FooterCatalog) -> BTreeMap<u16, Vec<u8>> {
         let mut sections = BTreeMap::new();
         for entry in &catalog.sections {
             if SectionKind::from_code(entry.kind_code)
