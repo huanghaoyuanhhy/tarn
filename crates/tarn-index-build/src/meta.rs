@@ -815,7 +815,7 @@ mod tests {
                 .contains("both a segment and empty"),
         );
 
-        let mut foreign_key = meta;
+        let mut foreign_key = meta.clone();
         if let Some(training) = foreign_key.training.as_mut() {
             training.object_key = "somewhere/else".to_owned();
         }
@@ -824,6 +824,14 @@ mod tests {
                 .unwrap_err()
                 .contains("training key"),
         );
+
+        // A segment object key the plan does not derive is refused: the
+        // fixture built it with the very function validate re-derives, so
+        // only a tamper makes the check observable.
+        let mut foreign_segment = meta;
+        foreign_segment.segments[0].object_key = "somewhere/else".to_owned();
+        let err = validate(&foreign_segment, &plan, Some((4, 2))).unwrap_err();
+        assert!(err.contains("segment 0 key"), "{err}");
     }
 
     /// The intent fixture the publish tests share: a real plan binding and

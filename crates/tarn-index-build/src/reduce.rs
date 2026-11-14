@@ -3311,4 +3311,16 @@ mod tests {
             Err("output list schema version 99 is not supported".to_owned())
         );
     }
+
+    /// Segment keys are closed and deterministic: the meta validation and
+    /// the audit both re-derive them from the same inputs, so the layout is
+    /// pinned to a hand-written literal (mirrors the spill and stage key
+    /// pins).
+    #[test]
+    fn segment_keys_follow_the_documented_layout() {
+        assert_eq!(
+            segment_object_key("default", "idx", "g", "s"),
+            "_tarn/v1/tenants/default/indexes/idx/generations/g/segments/s.tidx"
+        );
+    }
 }
