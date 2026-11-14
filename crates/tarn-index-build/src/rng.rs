@@ -70,26 +70,30 @@ pub(crate) fn seeded_subset(rng: &mut SplitMix64, len: usize, take: usize) -> Ve
 mod tests {
     use super::*;
 
-    /// The reference `SplitMix64` step, written from the algorithm definition
-    /// (Steele, Lea, Flood 2014; Vigna's published version). Sampling and
-    /// training are reproducible because this exact stream is, so the
-    /// values are checked against the algorithm rather than against a
-    /// second call to the same generator.
-    fn reference_next(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = *state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
-    }
-
     #[test]
-    fn matches_the_splitmix64_reference_stream() {
-        let mut reference = 42_u64;
+    fn matches_the_published_splitmix64_stream() {
+        // Golden draws hand-derived from the published algorithm (Steele,
+        // Lea, Flood 2014), not from a second call into this file: a
+        // mis-transcribed constant or shift in `next_u64` must break at
+        // least one line here. Sampling and training are reproducible
+        // because this exact stream is.
+        const SEED_42: [u64; 8] = [
+            0xBDD7_3226_2FEB_6E95,
+            0x28EF_E333_B266_F103,
+            0x4752_6757_130F_9F52,
+            0x581C_E1FF_0E4A_E394,
+            0x09BC_585A_2448_23F2,
+            0xDE44_31FA_3C80_DB06,
+            0x37E9_671C_4537_6D5D,
+            0xCCF6_35EE_9E9E_2FA4,
+        ];
         let mut rng = SplitMix64::new(42);
-        for _ in 0..64 {
-            assert_eq!(rng.next_u64(), reference_next(&mut reference));
+        for (draw, expected) in SEED_42.iter().enumerate() {
+            assert_eq!(rng.next_u64(), *expected, "draw {draw}");
         }
+        // The widely circulated zero-seed vector, as an independent anchor
+        // that is not tied to the seed-42 derivation above.
+        assert_eq!(SplitMix64::new(0).next_u64(), 0xE220_A839_7B1D_CDAF);
         // Distinct seeds must not collapse onto one stream.
         assert_ne!(
             SplitMix64::new(42).next_u64(),
@@ -99,7 +103,13 @@ mod tests {
 
     #[test]
     fn below_stays_in_range() {
+        // Golden first draws: `below` maps `next_u64` through a modulo, so
+        // these pin the mapping itself, not just its range.
+        const SEED_7_BOUND_5: [usize; 16] = [2, 4, 1, 3, 4, 0, 3, 2, 0, 0, 3, 1, 0, 4, 0, 0];
         let mut rng = SplitMix64::new(7);
+        for (draw, expected) in SEED_7_BOUND_5.iter().enumerate() {
+            assert_eq!(rng.below(5), *expected, "draw {draw}");
+        }
         for _ in 0..1000 {
             assert!(rng.below(5) < 5);
         }
@@ -107,8 +117,19 @@ mod tests {
 
     #[test]
     fn subset_is_sorted_distinct_and_in_range() {
-        // Not a distribution test — a sanity test that the full population
-        // can be drawn and every draw is sorted, distinct and in range.
+        // Golden partial shuffle for a fixed seed, hand-derived from the
+        // published stream: deleting or reordering the Fisher-Yates swaps
+        // turns this red, not merely the invariant checks below.
+        let mut rng = SplitMix64::new(9);
+        assert_eq!(
+            seeded_subset(&mut rng, 100, 40),
+            vec![
+                1, 3, 5, 7, 8, 15, 16, 18, 19, 20, 21, 22, 24, 25, 27, 28, 33, 36, 39, 47, 48, 49,
+                50, 53, 56, 60, 65, 67, 69, 70, 74, 75, 76, 78, 81, 89, 90, 92, 93, 94,
+            ]
+        );
+        // Sanity test that the full population can be drawn and every draw
+        // is sorted, distinct and in range.
         let mut rng = SplitMix64::new(9);
         let subset = seeded_subset(&mut rng, 100, 40);
         assert_eq!(subset.len(), 40);
@@ -118,6 +139,12 @@ mod tests {
 
     #[test]
     fn subset_covers_the_whole_population_exactly_once() {
+        // `take == len` returns the sorted population by construction, so
+        // the permutation is only observable one element short: the golden
+        // take-7 subset is NOT the identity prefix and pins the swaps a
+        // deleted shuffle loop would skip.
+        let mut rng = SplitMix64::new(1);
+        assert_eq!(seeded_subset(&mut rng, 8, 7), vec![0, 1, 2, 3, 4, 5, 7]);
         let mut rng = SplitMix64::new(11);
         let subset = seeded_subset(&mut rng, 8, 8);
         assert_eq!(subset, (0..8).collect::<Vec<_>>());
