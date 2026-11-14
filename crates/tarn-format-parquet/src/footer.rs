@@ -169,3 +169,146 @@ fn string_bound(value: Option<&parquet::data_type::ByteArray>) -> Option<serde_j
         .ok()
         .map(|text| serde_json::Value::String(text.to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use parquet::basic::Type as PhysicalType;
+    use parquet::file::metadata::{
+        ColumnChunkMetaData, FileMetaData, ParquetMetaData, ParquetMetaDataWriter, RowGroupMetaData,
+    };
+    use parquet::schema::types::{ColumnDescriptor, ColumnPath, SchemaDescriptor, Type};
+    use tarn_core::source::SourceSpec;
+
+    use super::*;
+
+    /// A file holding only a footer: `PAR1`, the thrift-encoded metadata,
+    /// the metadata length and the trailing `PAR1`. `read_footer` reads
+    /// nothing else, so the row-group-less files exercise it fully.
+    fn metadata_only_file(field_names: &[&str]) -> Vec<u8> {
+        let fields: Vec<_> = field_names
+            .iter()
+            .map(|name| {
+                Arc::new(
+                    Type::primitive_type_builder(name, PhysicalType::INT32)
+                        .build()
+                        .expect("field builds"),
+                )
+            })
+            .collect();
+        let schema = Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(fields)
+                .build()
+                .expect("schema builds"),
+        );
+        let descr = Arc::new(SchemaDescriptor::new(schema));
+        let file = FileMetaData::new(1, 0, None, None, descr, None);
+        let mut out = b"PAR1".to_vec();
+        ParquetMetaDataWriter::new(&mut out, &ParquetMetaData::new(file, Vec::new()))
+            .finish()
+            .expect("footer writes");
+        out
+    }
+
+    /// The footer length field from a file's last 8 bytes.
+    fn footer_length(bytes: &[u8]) -> u64 {
+        u64::from(u32::from_le_bytes(
+            bytes[bytes.len() - 8..bytes.len() - 4]
+                .try_into()
+                .expect("tail"),
+        ))
+    }
+
+    #[tokio::test]
+    async fn an_oversized_footer_triggers_the_exact_reread() {
+        // Names long enough that the serialized schema exceeds the 64 KiB
+        // probe: the first tail fetch cannot contain the whole footer.
+        let names: Vec<String> = (0..900)
+            .map(|index| format!("column_{index:03}_{}", "n".repeat(96)))
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let bytes = metadata_only_file(&names);
+        let footer_len = footer_length(&bytes);
+        assert!(
+            footer_len + 8 > FOOTER_PROBE_BYTES,
+            "fixture metadata must exceed the probe: {footer_len}"
+        );
+
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        store.create_new("big.parquet", &bytes).await.unwrap();
+        let metadata = read_footer(&store, "big.parquet")
+            .await
+            .expect("the exact re-read reconstructs the footer");
+        assert_eq!(metadata.row_groups().len(), 0);
+        assert_eq!(metadata.file_metadata().schema_descr().columns().len(), 900);
+    }
+
+    #[tokio::test]
+    async fn a_footer_length_past_the_file_start_is_refused() {
+        let mut bytes = metadata_only_file(&["id"]);
+        // Claim a metadata span larger than the object: the clamped exact
+        // re-read comes back short and the offset underflows.
+        let len = bytes.len();
+        bytes[len - 8..len - 4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        store.create_new("liar.parquet", &bytes).await.unwrap();
+        let err = read_footer(&store, "liar.parquet")
+            .await
+            .expect_err("the length field is corruption");
+        let ScanError::Corrupt { key, detail } = err else {
+            panic!("expected Corrupt, got {err:?}");
+        };
+        assert_eq!(key, "liar.parquet");
+        assert_eq!(detail, "footer length field exceeds the file");
+    }
+
+    /// One double column with field id 7, carrying `stats`.
+    fn double_row_group(min: Option<f64>, max: Option<f64>) -> RowGroupMetaData {
+        let field = Arc::new(
+            Type::primitive_type_builder("value", PhysicalType::DOUBLE)
+                .with_id(Some(7))
+                .build()
+                .expect("field builds"),
+        );
+        let descr = Arc::new(SchemaDescriptor::new(Arc::new(
+            Type::group_type_builder("schema")
+                .with_fields(vec![Arc::clone(&field)])
+                .build()
+                .expect("schema builds"),
+        )));
+        let column = ColumnDescriptor::new(field, 0, 0, ColumnPath::new(vec!["value".to_owned()]));
+        let chunk = ColumnChunkMetaData::builder(Arc::new(column))
+            .set_statistics(Statistics::double(min, max, None, Some(0), false))
+            .build()
+            .expect("chunk builds");
+        RowGroupMetaData::builder(descr)
+            .set_num_rows(1)
+            .set_column_metadata(vec![chunk])
+            .build()
+            .expect("row group builds")
+    }
+
+    #[test]
+    fn nan_bounds_are_dropped_finite_bounds_are_kept() {
+        // NaN cannot order values, so neither side may enter the statistics
+        // vocabulary; the null count is independent of the bounds.
+        let nan = row_group_statistics(&double_row_group(Some(f64::NAN), Some(f64::NAN)));
+        assert!(nan.lower_bounds.is_empty(), "{nan:?}");
+        assert!(nan.upper_bounds.is_empty(), "{nan:?}");
+        assert_eq!(nan.null_counts.get(&FieldId(7)), Some(&0));
+
+        // The same column with finite bounds keeps both sides.
+        let finite = row_group_statistics(&double_row_group(Some(-1.5), Some(2.5)));
+        assert_eq!(
+            finite.lower_bounds.get(&FieldId(7)),
+            Some(&serde_json::json!(-1.5))
+        );
+        assert_eq!(
+            finite.upper_bounds.get(&FieldId(7)),
+            Some(&serde_json::json!(2.5))
+        );
+    }
+}

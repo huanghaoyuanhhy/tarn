@@ -177,6 +177,17 @@ mod tests {
                 scale: 2,
             }),
             Type::Struct(iceberg::spec::StructType::new(Vec::new())),
+            Type::Map(iceberg::spec::MapType::new(
+                std::sync::Arc::new(iceberg::spec::NestedField::map_key_element(
+                    2,
+                    Type::Primitive(PrimitiveType::Long),
+                )),
+                std::sync::Arc::new(iceberg::spec::NestedField::map_value_element(
+                    3,
+                    Type::Primitive(PrimitiveType::Long),
+                    true,
+                )),
+            )),
         ] {
             let iceberg_schema = IcebergSchema::builder()
                 .with_fields([NestedField::optional(1, "value", field_type).into()])

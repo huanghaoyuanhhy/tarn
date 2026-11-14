@@ -259,49 +259,76 @@ async fn scan_raw(
 
 #[tokio::test]
 async fn list_rejects_invalid_boundaries_and_value_counts() {
-    let cases: Vec<(&str, RawColumn)> = vec![
+    // Each case pins the rejection message its shape actually produces, so
+    // a validation regression cannot pass by failing somewhere else. The
+    // details were read off a running decoder, then hand-verified against
+    // the walk: a `(def, rep)` pair of (0, 1) after a null row is the
+    // "continues a null list" branch, a `(2, 1)` at level 0 the
+    // "continuation at stream start" branch, and so on. The former
+    // "continuation after null list" case was removed: its shape
+    // (`[0,3,3,3]/[0,1,1,0]`) walks to two rows and dies in the same
+    // row-count check as "extra row", adding no branch of its own.
+    let cases: Vec<(&str, RawColumn, &str)> = vec![
         (
             "continuation at stream start",
             raw_vector(vec![2, 3], vec![1, 1], &[1.0]),
-        ),
-        (
-            "continuation after null list",
-            raw_vector(vec![0, 3, 3, 3], vec![0, 1, 1, 0], &[1.0, 2.0, 3.0]),
+            "starts an empty or null row with a continuation",
         ),
         (
             "null list with a continuation",
             raw_vector(vec![0, 0], vec![0, 1], &[]),
+            "continues a null list at level",
         ),
-        ("missing value", raw_vector(vec![3, 3], vec![0, 0], &[1.0])),
-        ("unconsumed value", raw_vector(vec![2], vec![0], &[42.0])),
+        (
+            "missing value",
+            raw_vector(vec![3, 3], vec![0, 0], &[1.0]),
+            "Not enough bytes to decode",
+        ),
+        (
+            "unconsumed value",
+            raw_vector(vec![2], vec![0], &[42.0]),
+            "plain values consume 0 of 4 bytes",
+        ),
         (
             "extra row",
             raw_vector(vec![3, 3, 3], vec![0, 1, 0], &[1.0, 2.0, 3.0]),
+            "has 2 rows, expected 1",
         ),
         (
             "definition above maximum",
             raw_vector(vec![3, 4], vec![0, 0], &[1.0, 2.0]),
+            "level 4 exceeds maximum 3",
         ),
         (
             "repetition above maximum",
             raw_vector(vec![2, 3], vec![0, 2], &[1.0]),
+            "level 2 exceeds maximum 1",
         ),
     ];
-    for (case, column) in cases {
+    for (case, column, expected) in cases {
         let result = scan_raw(column, 1).await;
         let Err(err) = result else {
             panic!("{case}: unexpectedly accepted");
         };
-        assert!(matches!(err, ScanError::Corrupt { .. }), "{case}: {err}");
+        assert!(
+            err.to_string().contains(expected),
+            "{case}: expected `{expected}` in: {err}"
+        );
     }
 
+    // Three rows of two values each leave one value unconsumed: the plain
+    // decoder walks 8 of the 12 value bytes.
     let err = scan_raw(
         raw_vector(vec![3, 0, 3], vec![0, 0, 0], &[1.0, 2.0, 3.0]),
         3,
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("plain values consume 8 of 12 bytes"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -345,17 +372,29 @@ async fn required_element_empty_list_does_not_consume_a_value() {
 
 #[tokio::test]
 async fn scalar_rejects_truncated_and_unconsumed_values() {
+    // Three shapes, three distinct rejections: two declared levels but one
+    // value (EOF mid-walk), zero declared levels with an unconsumed value,
+    // and a row boundary that leaves the second value unread.
     let cases = [
-        raw_scalar(vec![1, 1], &[42]),
-        raw_scalar(Vec::new(), &[42]),
-        raw_scalar(vec![0, 1], &[9, 10]),
+        (raw_scalar(vec![1, 1], &[42]), "Not enough bytes to decode"),
+        (
+            raw_scalar(Vec::new(), &[42]),
+            "plain values consume 0 of 8 bytes",
+        ),
+        (
+            raw_scalar(vec![0, 1], &[9, 10]),
+            "plain values consume 8 of 16 bytes",
+        ),
     ];
-    for column in cases {
+    for (column, expected) in cases {
         let result = scan_raw(column, 2).await;
         let Err(err) = result else {
             panic!("truncated scalar unexpectedly accepted");
         };
-        assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+        assert!(
+            err.to_string().contains(expected),
+            "expected `{expected}` in: {err}"
+        );
     }
 }
 
@@ -364,7 +403,11 @@ async fn scalar_rejects_level_count_mismatch_with_metadata() {
     let mut column = raw_scalar(vec![1, 1], &[42, 43]);
     column.declared_levels = Some(1);
     let err = scan_raw(column, 2).await.unwrap_err();
-    assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+    assert!(
+        err.to_string()
+            .contains("RLE level run exceeds the page declaration"),
+        "{err}"
+    );
 }
 
 #[tokio::test]
@@ -376,4 +419,8 @@ async fn files_without_embedded_field_ids_are_refused() {
         .await
         .unwrap_err();
     assert!(matches!(err, ScanError::Unsupported { .. }), "{err}");
+    assert!(
+        err.to_string().contains("carries no embedded field ids"),
+        "{err}"
+    );
 }
