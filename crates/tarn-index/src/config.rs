@@ -13,40 +13,58 @@ pub struct UnknownCode {
     pub code: u64,
 }
 
-/// Distance/similarity metric of the index.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Metric {
-    /// Squared Euclidean distance; smaller is better. No normalization.
-    SquaredL2 = 0,
-    /// Inner product; larger is better. Cosine is encoded as inner product
-    /// over unit-normalized vectors (`Normalization::UnitL2`).
-    InnerProduct = 1,
-}
-
-impl Metric {
-    pub const FIELD: &'static str = "metric";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::SquaredL2),
-            1 => Ok(Self::InnerProduct),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
+/// Generate one configuration vocabulary enum with its on-disk code: the
+/// enum itself, the wire-field name, `from_code` (unknown codes refused,
+/// never defaulted) and `code`. The codes are hand-pinned literals in the
+/// invocation, so the numbering is frozen at the definition site.
+macro_rules! coded_enum {
+    (
+        $(#[$doc:meta])*
+        $name:ident, $wire:ident, $field:literal, {
+            $($(#[$vdoc:meta])* $variant:ident = $code:literal),* $(,)?
         }
-    }
+    ) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr($wire)]
+        pub enum $name {
+            $($(#[$vdoc])* $variant = $code,)*
+        }
 
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
+        impl $name {
+            pub const FIELD: &'static str = $field;
+
+            /// Decode the on-disk code.
+            ///
+            /// # Errors
+            /// [`UnknownCode`] for values this version does not define.
+            pub fn from_code(code: $wire) -> Result<Self, UnknownCode> {
+                match code {
+                    $($code => Ok(Self::$variant),)*
+                    other => Err(UnknownCode {
+                        field: Self::FIELD,
+                        code: u64::from(other),
+                    }),
+                }
+            }
+
+            #[must_use]
+            pub const fn code(self) -> $wire {
+                self as $wire
+            }
+        }
+    };
 }
+
+coded_enum!(
+/// Distance/similarity metric of the index.
+Metric, u8, "metric", {
+/// Squared Euclidean distance; smaller is better. No normalization.
+SquaredL2 = 0,
+/// Inner product; larger is better. Cosine is encoded as inner product
+/// over unit-normalized vectors (`Normalization::UnitL2`).
+InnerProduct = 1,
+});
 
 impl From<Metric> for crate::rabitq::Metric {
     fn from(metric: Metric) -> Self {
@@ -57,301 +75,83 @@ impl From<Metric> for crate::rabitq::Metric {
     }
 }
 
+coded_enum!(
 /// Preprocessing applied before the rotation.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Normalization {
-    /// Store and query vectors unchanged (plain L2 / IP).
-    None = 0,
-    /// Divide every nonzero vector and query by its L2 norm (cosine).
-    UnitL2 = 1,
-}
+Normalization, u8, "normalization", {
+/// Store and query vectors unchanged (plain L2 / IP).
+None = 0,
+/// Divide every nonzero vector and query by its L2 norm (cosine).
+UnitL2 = 1,
+});
 
-impl Normalization {
-    pub const FIELD: &'static str = "normalization";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::None),
-            1 => Ok(Self::UnitL2),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
-
+coded_enum!(
 /// What happens to vectors the metric's quantization path cannot encode.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum ZeroVectorPolicy {
-    /// Files containing unencodable vectors fall back to whole-file scan
-    /// under TIDX coverage; zero-norm queries fall back to scan.
-    RawScanFallback = 0,
-}
+ZeroVectorPolicy, u8, "zero_vector_policy", {
+/// Files containing unencodable vectors fall back to whole-file scan
+/// under TIDX coverage; zero-norm queries fall back to scan.
+RawScanFallback = 0,
+});
 
-impl ZeroVectorPolicy {
-    pub const FIELD: &'static str = "zero_vector_policy";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::RawScanFallback),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
-
+coded_enum!(
 /// How rows are assigned to clusters; the value also freezes the
 /// deterministic tie-break.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum AssignmentRule {
-    /// Minimize the metric's objective; exact ties go to the lowest
-    /// global cluster id.
-    LowestClusterId = 0,
-}
+AssignmentRule, u8, "assignment_rule", {
+/// Minimize the metric's objective; exact ties go to the lowest
+/// global cluster id.
+LowestClusterId = 0,
+});
 
-impl AssignmentRule {
-    pub const FIELD: &'static str = "assignment_rule";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::LowestClusterId),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
-
+coded_enum!(
 /// How queries pick probe clusters.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum SelectionRule {
-    /// L2 minimizes `||q-c||²` (equivalently maximizes `2*dot(q,c) -
-    /// ||c||²`); IP/cosine maximize `dot(q,c)` over their declared
-    /// training conventions.
-    MetricSpecificV1 = 1,
-}
+SelectionRule, u16, "selection_rule", {
+/// L2 minimizes `||q-c||²` (equivalently maximizes `2*dot(q,c) -
+/// ||c||²`); IP/cosine maximize `dot(q,c)` over their declared
+/// training conventions.
+MetricSpecificV1 = 1,
+});
 
-impl SelectionRule {
-    pub const FIELD: &'static str = "selection_rule";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u16) -> Result<Self, UnknownCode> {
-        match code {
-            1 => Ok(Self::MetricSpecificV1),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
-}
-
+coded_enum!(
 /// Quantization algorithm.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum QuantizerKind {
-    /// One-bit `RaBitQ` with unquantized queries.
-    RaBitQ1 = 0,
-}
+QuantizerKind, u8, "quantizer_kind", {
+/// One-bit `RaBitQ` with unquantized queries.
+RaBitQ1 = 0,
+});
 
-impl QuantizerKind {
-    pub const FIELD: &'static str = "quantizer_kind";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::RaBitQ1),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
-
+coded_enum!(
 /// Code byte layout inside chunks.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum CodeLayout {
-    /// Row-major packed signs, least significant bit first, tail bits zero.
-    RowMajorLsb = 0,
-}
+CodeLayout, u8, "code_layout", {
+/// Row-major packed signs, least significant bit first, tail bits zero.
+RowMajorLsb = 0,
+});
 
-impl CodeLayout {
-    pub const FIELD: &'static str = "code_layout";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::RowMajorLsb),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
-
+coded_enum!(
 /// Per-vector factor encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum FactorCodec {
-    /// Two little-endian `f32` values per row: `[bias, multiplier]`.
-    F32BiasMultiplierSoa = 0,
-}
+FactorCodec, u16, "factor_codec", {
+/// Two little-endian `f32` values per row: `[bias, multiplier]`.
+F32BiasMultiplierSoa = 0,
+});
 
-impl FactorCodec {
-    pub const FIELD: &'static str = "factor_codec";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u16) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::F32BiasMultiplierSoa),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
-}
-
+coded_enum!(
 /// Locator payload encoding.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u16)]
-pub enum LocatorCodec {
-    /// Two little-endian `u32` per row: source file id (segment-local) and
-    /// physical row offset. Source files above `2^32` physical rows fall
-    /// back to scan rather than truncating.
-    FileU32RowU32 = 0,
-}
+LocatorCodec, u16, "locator_codec", {
+/// Two little-endian `u32` per row: source file id (segment-local) and
+/// physical row offset. Source files above `2^32` physical rows fall
+/// back to scan rather than truncating.
+FileU32RowU32 = 0,
+});
 
-impl LocatorCodec {
-    pub const FIELD: &'static str = "locator_codec";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u16) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::FileU32RowU32),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u16 {
-        self as u16
-    }
-}
-
+coded_enum!(
 /// How the stored rotation matrix was produced. The stored matrix is
 /// authoritative either way; the kind only declares provenance, and the
 /// reader verifies an `Identity` matrix is exactly the identity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum TransformKind {
-    /// The identity transform; the stored matrix must equal the exact
-    /// identity. Used by tests and rotation-free reference builds.
-    Identity = 0,
-    /// A dense row-major orthogonal `f32` matrix applied as
-    /// `y[i] = sum_j R[i][j] * v[j]` after metric preprocessing.
-    DenseF32RowMajor = 1,
-}
-
-impl TransformKind {
-    pub const FIELD: &'static str = "transform_kind";
-
-    /// Decode the on-disk code.
-    ///
-    /// # Errors
-    /// [`UnknownCode`] for values this version does not define.
-    pub fn from_code(code: u8) -> Result<Self, UnknownCode> {
-        match code {
-            0 => Ok(Self::Identity),
-            1 => Ok(Self::DenseF32RowMajor),
-            other => Err(UnknownCode {
-                field: Self::FIELD,
-                code: u64::from(other),
-            }),
-        }
-    }
-
-    #[must_use]
-    pub const fn code(self) -> u8 {
-        self as u8
-    }
-}
+TransformKind, u8, "transform_kind", {
+/// The identity transform; the stored matrix must equal the exact
+/// identity. Used by tests and rotation-free reference builds.
+Identity = 0,
+/// A dense row-major orthogonal `f32` matrix applied as
+/// `y[i] = sum_j R[i][j] * v[j]` after metric preprocessing.
+DenseF32RowMajor = 1,
+});
 
 #[cfg(test)]
 mod tests {
