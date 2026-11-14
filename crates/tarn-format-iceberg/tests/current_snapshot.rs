@@ -137,47 +137,125 @@ async fn reports_missing_references_and_tables() {
     assert!(matches!(error, ReaderError::TableNotFound(_)), "{error}");
 }
 
+/// Version discovery must pick the highest `v{N}` document, refuse a
+/// same-version tie, and fall back to the hint file only when listing
+/// finds nothing. Each case makes its choice observable: the two version
+/// documents carry different snapshot ids over the same manifest list, so
+/// the returned state names the exact document and snapshot that was read.
 #[tokio::test]
 async fn discovers_metadata_versions_and_hint_files() {
+    // v1 and v2 differ only in their snapshot id; both reference the same
+    // seeded manifest list, so success with snapshot id 777 and a
+    // v2.metadata.json location proves v2 was chosen.
+    let sample = sample_table().await;
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    let metadata = serde_json::to_vec(&sample_table().await.metadata).unwrap();
+    // Seed the fixture's manifest list and manifest objects; the metadata
+    // document is replaced below by two custom versions.
+    for (key, bytes) in &sample.objects {
+        store.create_new(key, bytes).await.unwrap();
+    }
+    let mut v1 = sample.metadata.clone();
+    let mut v2 = sample.metadata.clone();
+    v2["current-snapshot-id"] = serde_json::json!(777);
+    v2["snapshots"][0]["snapshot-id"] = serde_json::json!(777);
     store
-        .create_new("table/metadata/v1.metadata.json", &metadata)
+        .create_new(
+            "table/metadata/v1.metadata.json",
+            &serde_json::to_vec(&v1).unwrap(),
+        )
         .await
         .unwrap();
     store
-        .create_new("table/metadata/v2.metadata.json", &metadata)
-        .await
-        .unwrap();
-    // Unrelated objects must not disturb discovery.
-    store
-        .create_new("table/data/part-0.parquet", b"parquet")
+        .create_new(
+            "table/metadata/v2.metadata.json",
+            &serde_json::to_vec(&v2).unwrap(),
+        )
         .await
         .unwrap();
 
-    // The fixture snapshot references a manifest list that is absent here,
-    // but version discovery must succeed before that failure.
-    let error = ram_reader(store.clone())
+    let snapshot = ram_reader(store)
         .current_snapshot(TABLE_ROOT)
         .await
-        .expect_err("v2 wins, manifest list missing");
-    assert!(matches!(error, ReaderError::ObjectNotFound(_)), "{error}");
+        .expect("the highest version wins");
+    assert_eq!(snapshot.snapshot_id, Some(777));
+    assert_eq!(
+        snapshot.metadata_location,
+        "table/metadata/v2.metadata.json"
+    );
+    assert_eq!(snapshot.total_data_files(), 1);
+}
 
-    // With only a hint file, discovery falls back to it.
+/// Two metadata files claiming the same version are ambiguous: discovery
+/// refuses rather than picking one arbitrarily.
+#[tokio::test]
+async fn an_equal_version_tie_is_refused() {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let metadata = serde_json::to_vec(&sample_table().await.metadata).unwrap();
+    // Catalog-backed commits write `v{N}-{uuid}.metadata.json`; two with
+    // the same N have no defined winner.
     store
-        .create_new("table/metadata/version-hint.text", b"3")
+        .create_new(
+            "table/metadata/v1-0e41fd35-14ca-45be-9d3f-4ff237c3191e.metadata.json",
+            &metadata,
+        )
         .await
         .unwrap();
     store
-        .create_new("table/metadata/v3.metadata.json", &metadata)
+        .create_new(
+            "table/metadata/v1-5bd6b9b2-1a14-4a5e-8c6b-58ba54ba1d33.metadata.json",
+            &metadata,
+        )
         .await
         .unwrap();
     let error = ram_reader(store)
         .current_snapshot(TABLE_ROOT)
         .await
-        .expect_err("hint file locates v3");
-    assert!(matches!(error, ReaderError::ObjectNotFound(_)), "{error}");
+        .expect_err("same-version documents are ambiguous");
+    assert!(matches!(error, ReaderError::Corrupt(_)), "{error}");
+    assert!(
+        error.to_string().contains("ambiguous metadata version 1"),
+        "{error}"
+    );
+}
+
+/// With no `v{N}` file for listing to find, discovery reads the hint file
+/// and derives the `v{N}.metadata.json` key from it.
+#[tokio::test]
+async fn the_hint_file_is_only_a_fallback() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    // Hint names v2; nothing else is in the store, so the fallback branch
+    // runs and the missing v2 document is what the error names.
+    store
+        .create_new("table/metadata/version-hint.text", b"2")
+        .await
+        .unwrap();
+    let error = ram_reader(store)
+        .current_snapshot(TABLE_ROOT)
+        .await
+        .expect_err("the hint names v2, which does not exist");
+    assert!(matches!(error, ReaderError::TableNotFound(_)), "{error}");
+    assert_eq!(
+        error.to_string(),
+        "no Iceberg table metadata found under `table/metadata/v2.metadata.json`"
+    );
+
+    // A hint the reader cannot parse is corruption, not a missing table.
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    store
+        .create_new("table/metadata/version-hint.text", b"latest")
+        .await
+        .unwrap();
+    let error = ram_reader(store)
+        .current_snapshot(TABLE_ROOT)
+        .await
+        .expect_err("unparseable hint");
+    assert!(matches!(error, ReaderError::Corrupt(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("unparseable `version-hint.text`"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
