@@ -193,10 +193,21 @@ fn record_corruption_is_detected() {
     // re-signing surfaces the record-level invariant instead (negative
     // multiplier after the sign flip).
     resign_spill(&mut bytes);
-    assert!(matches!(
+    assert_eq!(
         SpillReader::open(&bytes, &binding(), &SpillLimits::default()).unwrap_err(),
-        tarn_index::spill::SpillError::Invalid(_)
-    ));
+        tarn_index::spill::SpillError::Invalid("record multiplier must be nonnegative")
+    );
+
+    // A second record field: record 2's cluster id 5 becomes 8, one past
+    // the binding's num_clusters, so the routing invariant fires.
+    let mut bytes = committed_fixture();
+    let r2 = 168 + 2 * 21;
+    bytes[r2..r2 + 4].copy_from_slice(&8u32.to_le_bytes());
+    resign_spill(&mut bytes);
+    assert_eq!(
+        SpillReader::open(&bytes, &binding(), &SpillLimits::default()).unwrap_err(),
+        tarn_index::spill::SpillError::Invalid("record cluster id out of range")
+    );
 }
 
 /// A sink that refuses every byte with a chosen kind, standing in for a

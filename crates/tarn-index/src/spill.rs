@@ -954,29 +954,43 @@ mod tests {
 
     #[test]
     fn binding_mismatches_are_reported_per_field() {
+        // One arm per field check_binding makes: each binding drift names
+        // its own field, so a mislabeled or dropped check goes red.
+        /// One binding field's drift, applied to a fresh binding copy.
+        type FieldDrift = (&'static str, fn(&mut SpillBinding));
         let (id, bytes) = written(10);
-        let mut other = binding(&id);
-        other.training_id = TrainingId::generate();
-        assert_eq!(
-            SpillReader::open(&bytes, &other, &SpillLimits::default()).unwrap_err(),
-            SpillError::IdentityMismatch {
-                field: "training_id"
-            }
-        );
-        let mut other = binding(&id);
-        other.target_ordinal = SegmentOrdinal::new(0);
-        assert_eq!(
-            SpillReader::open(&bytes, &other, &SpillLimits::default()).unwrap_err(),
-            SpillError::IdentityMismatch {
-                field: "target_ordinal"
-            }
-        );
-        let mut other = binding(&id);
-        other.dimension = 12;
-        assert_eq!(
-            SpillReader::open(&bytes, &other, &SpillLimits::default()).unwrap_err(),
-            SpillError::IdentityMismatch { field: "dimension" }
-        );
+        let drifts: [FieldDrift; 7] = [
+            ("index_generation", |binding: &mut SpillBinding| {
+                binding.index_generation = IndexGeneration::generate();
+            }),
+            ("training_id", |binding: &mut SpillBinding| {
+                binding.training_id = TrainingId::generate();
+            }),
+            ("plan_id", |binding: &mut SpillBinding| {
+                binding.plan_id = PlanId::generate();
+            }),
+            ("target_ordinal", |binding: &mut SpillBinding| {
+                binding.target_ordinal = SegmentOrdinal::new(0);
+            }),
+            ("dimension", |binding: &mut SpillBinding| {
+                binding.dimension = 12;
+            }),
+            ("num_clusters", |binding: &mut SpillBinding| {
+                binding.num_clusters = 5;
+            }),
+            ("num_segments", |binding: &mut SpillBinding| {
+                binding.num_segments = 3;
+            }),
+        ];
+        for (field, drift) in drifts {
+            let mut other = binding(&id);
+            drift(&mut other);
+            assert_eq!(
+                SpillReader::open(&bytes, &other, &SpillLimits::default()).unwrap_err(),
+                SpillError::IdentityMismatch { field },
+                "field {field}"
+            );
+        }
     }
 
     /// Truncation is refused before any record is exposed. Payload

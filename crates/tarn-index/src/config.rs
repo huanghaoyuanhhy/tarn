@@ -373,4 +373,68 @@ mod tests {
         assert!(LocatorCodec::from_code(1).is_err());
         assert!(TransformKind::from_code(2).is_err());
     }
+
+    /// Every enum's code<->variant mapping is frozen wire format: the
+    /// numbers are hand-pinned literals, so a consistent 0<->1 swap in the
+    /// match arms (which the derive-style discriminants would hide) goes
+    /// red instead of silently relabeling every written artifact.
+    #[test]
+    fn code_tables_are_frozen() {
+        let metric = [(Metric::SquaredL2, 0_u8), (Metric::InnerProduct, 1)];
+        for (variant, code) in metric {
+            assert_eq!(variant.code(), code, "{variant:?}");
+            assert_eq!(Metric::from_code(code), Ok(variant));
+        }
+
+        let normalization = [(Normalization::None, 0_u8), (Normalization::UnitL2, 1)];
+        for (variant, code) in normalization {
+            assert_eq!(variant.code(), code, "{variant:?}");
+            assert_eq!(Normalization::from_code(code), Ok(variant));
+        }
+
+        assert_eq!(ZeroVectorPolicy::RawScanFallback.code(), 0_u8);
+        assert_eq!(
+            ZeroVectorPolicy::from_code(0),
+            Ok(ZeroVectorPolicy::RawScanFallback)
+        );
+
+        assert_eq!(AssignmentRule::LowestClusterId.code(), 0_u8);
+        assert_eq!(
+            AssignmentRule::from_code(0),
+            Ok(AssignmentRule::LowestClusterId)
+        );
+
+        // The only defined rule carries code 1, and 0 is not a valid code:
+        // pinning both directions freezes the u16 numbering as written.
+        assert_eq!(SelectionRule::MetricSpecificV1.code(), 1_u16);
+        assert_eq!(
+            SelectionRule::from_code(1),
+            Ok(SelectionRule::MetricSpecificV1)
+        );
+        assert!(SelectionRule::from_code(0).is_err());
+
+        assert_eq!(QuantizerKind::RaBitQ1.code(), 0_u8);
+        assert_eq!(QuantizerKind::from_code(0), Ok(QuantizerKind::RaBitQ1));
+
+        assert_eq!(CodeLayout::RowMajorLsb.code(), 0_u8);
+        assert_eq!(CodeLayout::from_code(0), Ok(CodeLayout::RowMajorLsb));
+
+        assert_eq!(FactorCodec::F32BiasMultiplierSoa.code(), 0_u16);
+        assert_eq!(
+            FactorCodec::from_code(0),
+            Ok(FactorCodec::F32BiasMultiplierSoa)
+        );
+
+        assert_eq!(LocatorCodec::FileU32RowU32.code(), 0_u16);
+        assert_eq!(LocatorCodec::from_code(0), Ok(LocatorCodec::FileU32RowU32));
+
+        let transform = [
+            (TransformKind::Identity, 0_u8),
+            (TransformKind::DenseF32RowMajor, 1),
+        ];
+        for (variant, code) in transform {
+            assert_eq!(variant.code(), code, "{variant:?}");
+            assert_eq!(TransformKind::from_code(code), Ok(variant));
+        }
+    }
 }

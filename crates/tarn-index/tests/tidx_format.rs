@@ -486,18 +486,18 @@ fn truncation_and_identity_mismatch_are_rejected() {
     // updated to match, the tail window still no longer parses as a
     // coherent trailer.
     let short = &bytes[..bytes.len() - 8];
-    assert!(matches!(
+    // The declared length still matches the bytes, so the reader's tail
+    // window lands eight bytes early: the window's magic is not `PAR1` and
+    // the envelope check refuses with BadMagic, not Truncated.
+    assert_eq!(
         TidxReader::open(
             short,
             &fixture_identity(short.len() as u64),
             ReadLimits::default()
         )
         .unwrap_err(),
-        TidxError::Truncated(_)
-            | TidxError::Corrupt(_)
-            | TidxError::Checksum { .. }
-            | TidxError::BadMagic
-    ));
+        TidxError::BadMagic
+    );
     // Wrong generation.
     let mut identity = fixture_identity(bytes.len() as u64);
     identity.index_generation = IndexGeneration::from_bytes(fixed_uuid(0xFF));
@@ -757,35 +757,49 @@ fn writer_rejects_invalid_input() {
     // A locator naming a file outside the manifest.
     let mut writer =
         SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
+    let err = writer
+        .write_chunk(&EncodedChunk {
+            cluster: local(0),
+            rows: vec![row(1, 1.0, 1.0, 3, 0)],
+        })
+        .unwrap_err();
     assert!(
-        writer
-            .write_chunk(&EncodedChunk {
-                cluster: local(0),
-                rows: vec![row(1, 1.0, 1.0, 3, 0)],
-            })
-            .is_err()
+        matches!(err, TidxError::Corrupt(ref detail) if detail.contains("row file_id 3 exceeds the manifest")),
+        "{err:?}"
     );
-    // Negative L2 bias.
+    // Negative L2 bias: a squared norm cannot be negative.
     let mut writer =
         SegmentWriter::new(Vec::new(), fixture_spec(), WriterLimits::default()).unwrap();
+    let err = writer
+        .write_chunk(&EncodedChunk {
+            cluster: local(0),
+            rows: vec![row(1, -1.0, 1.0, 0, 0)],
+        })
+        .unwrap_err();
     assert!(
-        writer
-            .write_chunk(&EncodedChunk {
-                cluster: local(0),
-                rows: vec![row(1, -1.0, 1.0, 0, 0)],
-            })
-            .is_err()
+        matches!(err, TidxError::Corrupt(ref detail) if detail.contains("squared-L2 bias")),
+        "{err:?}"
     );
     // Payload over the writer limit.
     let limits = WriterLimits {
         max_chunk_payload_bytes: 100,
     };
     let mut writer = SegmentWriter::new(Vec::new(), fixture_spec(), limits).unwrap();
-    assert!(writer.write_chunk(&fixture_chunks()[0]).is_err());
+    let err = writer.write_chunk(&fixture_chunks()[0]).unwrap_err();
+    assert!(
+        matches!(err, TidxError::Limit(ref detail) if detail.contains("chunk payload of") && detail.contains("exceeds the writer limit")),
+        "{err:?}"
+    );
     // Ordinal outside [0, S).
     let mut spec = fixture_spec();
     spec.segment_ordinal = 2;
-    assert!(SegmentWriter::new(Vec::new(), spec, WriterLimits::default()).is_err());
+    let Err(err) = SegmentWriter::new(Vec::new(), spec, WriterLimits::default()) else {
+        panic!("an out-of-range ordinal must be refused")
+    };
+    assert_eq!(
+        err,
+        TidxError::Corrupt("segment_ordinal outside [0, S)".to_owned())
+    );
 }
 
 /// Codes written into a segment and read back must score identically
@@ -864,6 +878,11 @@ fn scores_survive_the_write_read_cycle() {
     .unwrap();
     let chunk = reader.read_chunk(chunk(0)).unwrap();
     assert_eq!(chunk.row_count, 1);
+    // The stored factors must equal the encoder's output bit for bit: the
+    // estimate below would agree through any drifted factor only by
+    // accident, so pin the decode itself.
+    assert_eq!(chunk.bias[0], bias);
+    assert_eq!(chunk.multiplier[0], multiplier);
     // Restore the context from the *read-back* artifact and score.
     let restored_quantizer = restored_training.quantizer(4).unwrap();
     let restored_code = restored_quantizer
