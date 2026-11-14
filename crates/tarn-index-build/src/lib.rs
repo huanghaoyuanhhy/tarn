@@ -63,8 +63,7 @@ pub use publish::{PublicationOutcome, attempt_publication};
 pub use reduce::{
     AcceptedOutput, OUTPUTS_SCHEMA_VERSION, OutputsManifest, REDUCE_RECORD_SCHEMA_VERSION,
     ReduceBudget, ReduceFileCount, ReduceOutcome, ReduceTaskRecord, ReduceWorker,
-    completed_outputs_key, reduce_ordinal_prefix, reduce_record_key, reduce_results_prefix,
-    segment_object_key,
+    completed_outputs_key, reduce_ordinal_prefix, reduce_record_key, segment_object_key,
 };
 pub use resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 pub use sampling::{SampleBudget, SampleError, SampleOutcome};

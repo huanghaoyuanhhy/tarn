@@ -76,15 +76,6 @@ const RUN_HEADER_LEN: usize = 16;
 /// layout without its header fields.
 const RUN_RECORD_FIXED_LEN: usize = 20;
 
-/// Prefix holding every Reduce attempt's completion records of one build.
-#[must_use]
-pub fn reduce_results_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
-    format!(
-        "{}reduce-results/",
-        staging_prefix(tenant, index_id, plan_id)
-    )
-}
-
 /// Prefix holding one ordinal's completion records; recovery lists it to
 /// discover the attempts that ran.
 #[must_use]
