@@ -217,6 +217,53 @@ impl FileScanner for FakeScanner {
         }
     }
 
+    fn fetch_vectors(
+        &mut self,
+        row_group: usize,
+        rows: &[usize],
+    ) -> impl Future<Output = Result<tarn_query::batch::VectorRows, ScanError>> + Send {
+        let store = Arc::clone(&self.store);
+        let file = self.file;
+        let rows = rows.to_vec();
+        async move {
+            let group =
+                store.files[file]
+                    .groups
+                    .get(row_group)
+                    .ok_or_else(|| ScanError::Corrupt {
+                        key: format!("fake/{file}"),
+                        detail: format!("row group {row_group} out of range"),
+                    })?;
+            let start = store.group_start(file, row_group);
+            let mut sorted = rows;
+            sorted.sort_unstable();
+            sorted.dedup();
+            let mut values = Vec::new();
+            let mut offsets = Vec::with_capacity(sorted.len() + 1);
+            offsets.push(0usize);
+            let mut flags = Vec::with_capacity(sorted.len());
+            for row in &sorted {
+                let local = *row - start;
+                match group.vectors.get(local).and_then(Option::as_deref) {
+                    Some(vector) => {
+                        values.extend_from_slice(vector);
+                        flags.push(true);
+                    }
+                    None => flags.push(false),
+                }
+                offsets.push(values.len());
+            }
+            Ok(tarn_query::batch::VectorRows {
+                rows: sorted,
+                column: VectorColumn {
+                    offsets,
+                    values,
+                    validity: Validity::from_flags(flags.into_iter()),
+                },
+            })
+        }
+    }
+
     fn fetch_rows(
         &mut self,
         row_group: usize,

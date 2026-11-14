@@ -312,6 +312,43 @@ async fn list_null_checks_evaluate_the_decoded_vector_validity() {
     assert_eq!(evaluate(&not_null, &batch).selection().0, vec![0, 3]);
 }
 
+/// The rerank pass's typed vector fetch: rows come back sorted and deduped,
+/// every vector aligns with its row id, and null/empty rows keep their slot
+/// with an unusable validity bit — never a shifted or dropped entry.
+#[tokio::test]
+async fn fetch_vectors_aligns_rows_with_vectors_and_validity() {
+    let store = ram_store();
+    let fixture = fixture(vec![5]);
+    let size = seed_fixture(&store, "table/data/part-v.parquet", &fixture).await;
+    let factory =
+        ParquetScannerFactory::new(store, ByteLimiter::new(1024 * 1024), embedding_field());
+    let mut scanner = factory
+        .open(&file_info("table/data/part-v.parquet", size, 5))
+        .unwrap();
+
+    // Unsorted input with a duplicate: the response is sorted, deduped, and
+    // aligned row-for-row.
+    let fetched = scanner.fetch_vectors(0, &[3, 1, 3, 0]).await.unwrap();
+    assert_eq!(fetched.rows, vec![0, 1, 3]);
+    assert_eq!(fetched.column.row_count(), 3);
+    assert_eq!(fetched.column.slice(0), &[1.0, 0.0]);
+    assert_eq!(fetched.column.slice(2), &[0.5, -0.5]);
+    // Row 1 is a null vector: unusable, but present in its slot.
+    assert!(fetched.column.is_usable(0));
+    assert!(!fetched.column.is_usable(1));
+    assert!(fetched.column.is_usable(2));
+
+    // The empty call stays empty rather than erroring.
+    let empty = scanner.fetch_vectors(0, &[]).await.unwrap();
+    assert_eq!(empty.rows, Vec::<usize>::new());
+    assert_eq!(empty.column.row_count(), 0);
+
+    // A row outside the row group is an explicit corruption error, not a
+    // silently missing entry.
+    let err = scanner.fetch_vectors(0, &[99]).await.unwrap_err();
+    assert!(matches!(err, ScanError::Corrupt { .. }), "{err}");
+}
+
 #[tokio::test]
 async fn scalar_slots_follow_scan_request_order() {
     let store = ram_store();

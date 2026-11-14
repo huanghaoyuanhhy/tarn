@@ -138,6 +138,20 @@ pub trait FileScanner {
         rows: &[usize],
         fields: &[tarn_core::schema::Field],
     ) -> impl Future<Output = Result<ProjectionBatch, ScanError>> + Send;
+
+    /// The rerank pass's typed candidate-vector fetch (search design
+    /// §14.5): the requested rows' original vectors, aligned with the
+    /// sorted, deduped row list. This is a distinct contract from
+    /// `fetch_rows` — scalar projection cannot serve vector reranking —
+    /// and from `scan_batch`, which is the contiguous morsel shape the
+    /// pump consumes. The first implementation decodes the row group's
+    /// whole vector chunk once and gathers the requested rows; page-index
+    /// narrowing is the measured follow-up.
+    fn fetch_vectors(
+        &mut self,
+        row_group: usize,
+        rows: &[usize],
+    ) -> impl Future<Output = Result<crate::batch::VectorRows, ScanError>> + Send;
 }
 
 /// Builds one scanner per data file. The factory owns the view's object store

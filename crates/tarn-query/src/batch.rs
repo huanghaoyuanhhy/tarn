@@ -389,6 +389,19 @@ pub struct ProjectionBatch {
     pub columns: BTreeMap<FieldId, Vec<serde_json::Value>>,
 }
 
+/// The rerank pass's typed vector fetch (search design §14.5): the requested
+/// rows' original vectors, one per row in the call's sorted, deduped order.
+/// `column` is aligned with `rows` — its row `i` spans
+/// `offsets[i]..offsets[i + 1]` — and a null, empty or partial vector reads
+/// as unusable through the column's validity, the same row semantics the
+/// scan path applies to whole batches.
+#[derive(Debug, Default)]
+pub struct VectorRows {
+    /// The requested rows, sorted and deduped, file-local absolute.
+    pub rows: Vec<usize>,
+    pub column: VectorColumn,
+}
+
 impl ProjectionBatch {
     /// The value of one row's field; `None` when the row was not fetched.
     #[must_use]

@@ -35,7 +35,9 @@ use std::sync::Arc;
 use parquet::file::metadata::{ParquetMetaData, ParquetOffsetIndex};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, PositionDelete};
 use tarn_core::schema::{Field, FieldId};
-use tarn_query::batch::{ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, VectorColumn};
+use tarn_query::batch::{
+    ProjectionBatch, RowBatch, ScalarColumn, ScanColumns, Validity, VectorColumn,
+};
 use tarn_query::error::ScanError;
 use tarn_query::scan::{ByteLimiter, FileLayout, FileScanner, RowGroupLayout};
 use tarn_storage::opendal::ObjectStore;
@@ -392,6 +394,91 @@ impl FileScanner for ParquetFileScanner {
 
     fn finish_scan(&mut self) {
         self.vector_buffers = decode::VectorDecodeBuffers::default();
+    }
+
+    /// The rerank pass's vector fetch: the row group's vector chunk
+    /// decodes once (reusing the scanner's decode buffers), then the
+    /// requested rows gather into a fresh column. Unusable rows (null,
+    /// empty, partial) keep their slot with an unset validity bit — the
+    /// caller drops them, the same semantics the scan path applies.
+    async fn fetch_vectors(
+        &mut self,
+        row_group: usize,
+        rows: &[usize],
+    ) -> Result<tarn_query::batch::VectorRows, ScanError> {
+        let (metadata, index) = self.prepare().await?;
+        let rg = metadata
+            .row_groups()
+            .get(row_group)
+            .ok_or_else(|| ScanError::Corrupt {
+                key: self.key.clone(),
+                detail: format!("row group {row_group} out of range"),
+            })?;
+        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let group_rows = group.end - group.start;
+        // Rows arrive as sorted, deduped locators; the returned rows mirror
+        // them so every vector lines up with its row id.
+        let mut sorted = rows.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let mut locals = Vec::with_capacity(sorted.len());
+        for row in &sorted {
+            let local = row
+                .checked_sub(group.start)
+                .filter(|local| *local < group_rows)
+                .ok_or_else(|| ScanError::Corrupt {
+                    key: self.key.clone(),
+                    detail: format!(
+                        "row id {row} outside row group {row_group} starting at {} with {group_rows} rows",
+                        group.start
+                    ),
+                })?;
+            locals.push(local);
+        }
+        let mut result = tarn_query::batch::VectorRows {
+            rows: sorted,
+            column: VectorColumn::default(),
+        };
+        if result.rows.is_empty() {
+            return Ok(result);
+        }
+        let mut buffers = std::mem::take(&mut self.vector_buffers);
+        let decoded =
+            decode::decode_vector_column(self, rg, &index, &self.vector, &mut buffers).await;
+        self.vector_buffers = buffers;
+        let vector = decoded?;
+        // Validate every requested row against the decoded column before
+        // copying, so one bad row cannot leave a half-gathered column.
+        for &local in &locals {
+            if local >= vector.row_count() {
+                let decoded_rows = vector.row_count();
+                self.vector_buffers.recycle(vector);
+                return Err(ScanError::Corrupt {
+                    key: self.key.clone(),
+                    detail: format!(
+                        "row {local} of row group {row_group} is outside the decoded column ({decoded_rows} rows)",
+                    ),
+                });
+            }
+        }
+        let mut values = Vec::new();
+        let mut offsets = Vec::with_capacity(locals.len() + 1);
+        offsets.push(0usize);
+        let mut flags = Vec::with_capacity(locals.len());
+        for &local in &locals {
+            values.extend_from_slice(vector.slice(local));
+            offsets.push(values.len());
+            flags.push(vector.is_usable(local));
+        }
+        result.column = VectorColumn {
+            offsets,
+            values,
+            validity: Validity::from_flags(flags.into_iter()),
+        };
+        // The gathered copies own their bytes; the decode buffers return for
+        // the next row group.
+        self.vector_buffers.recycle(vector);
+        Ok(result)
     }
 
     async fn fetch_rows(
