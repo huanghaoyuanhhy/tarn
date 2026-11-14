@@ -39,7 +39,7 @@ pub enum Metric {
 
 /// Invalid inputs or an estimate that cannot be represented as finite f32.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-pub enum Error {
+pub enum RabitqError {
     #[error("RaBitQ requires a nonempty centroid")]
     EmptyDimension,
     #[error("expected dimension {expected}, got {actual}")]
@@ -79,15 +79,15 @@ impl RaBitQ {
     /// Construct a quantizer with the already-rotated centroid.
     ///
     /// # Errors
-    /// Returns [`Error::EmptyDimension`] for an empty centroid, or
-    /// [`Error::NonFiniteInput`] for a NaN or infinite coordinate.
+    /// Returns [`RabitqError::EmptyDimension`] for an empty centroid, or
+    /// [`RabitqError::NonFiniteInput`] for a NaN or infinite coordinate.
     #[allow(clippy::cast_precision_loss)] // Dimension is backed by an allocated slice.
-    pub fn new(metric: Metric, centroid: Vec<f32>) -> Result<Self, Error> {
+    pub fn new(metric: Metric, centroid: Vec<f32>) -> Result<Self, RabitqError> {
         if centroid.is_empty() {
-            return Err(Error::EmptyDimension);
+            return Err(RabitqError::EmptyDimension);
         }
         if let Some(index) = tarn_core::query::validate_finite(&centroid) {
-            return Err(Error::NonFiniteInput { index });
+            return Err(RabitqError::NonFiniteInput { index });
         }
         let sqrt_dimension = (centroid.len() as f64).sqrt();
         let centroid_norm_squared = centroid.iter().map(|&x| f64::from(x).powi(2)).sum();
@@ -143,38 +143,38 @@ impl RaBitQ {
     /// negative. Scoring a restored code through
     /// [`PreparedQuery::estimate`] keeps the existing context-mismatch and
     /// numeric checks; a code attached to a different quantizer instance
-    /// still fails with [`Error::ContextMismatch`].
+    /// still fails with [`RabitqError::ContextMismatch`].
     ///
     /// # Errors
-    /// Returns [`Error::InvalidCode`] for wrong lengths, set tail bits or
+    /// Returns [`RabitqError::InvalidCode`] for wrong lengths, set tail bits or
     /// invalid factor values.
     pub fn restore_code(
         &self,
         sign_bits: &[u8],
         bias: f32,
         multiplier: f32,
-    ) -> Result<EncodedVector, Error> {
+    ) -> Result<EncodedVector, RabitqError> {
         let code_len = self.dimension().div_ceil(8);
         if sign_bits.len() != code_len {
-            return Err(Error::InvalidCode);
+            return Err(RabitqError::InvalidCode);
         }
         if crate::bitset::code_tail_bits_set(
             sign_bits,
             u64::try_from(self.dimension() % 8).unwrap_or(0),
         ) {
-            return Err(Error::InvalidCode);
+            return Err(RabitqError::InvalidCode);
         }
         if !bias.is_finite() || !multiplier.is_finite() || multiplier < 0.0 {
-            return Err(Error::InvalidCode);
+            return Err(RabitqError::InvalidCode);
         }
         // A zero multiplier identifies an exactly-zero residual, whose
         // sign bits are all clear; anything else would corrupt the
         // inner product's zero-residual special case.
         if multiplier == 0.0 && sign_bits.iter().any(|&byte| byte != 0) {
-            return Err(Error::InvalidCode);
+            return Err(RabitqError::InvalidCode);
         }
         if self.metric() == Metric::SquaredL2 && bias < 0.0 {
-            return Err(Error::InvalidCode);
+            return Err(RabitqError::InvalidCode);
         }
         Ok(EncodedVector {
             parameters: Arc::clone(&self.parameters),
@@ -194,10 +194,10 @@ impl RaBitQ {
     /// may differ from a sequential f64 sum, including subnormal products.
     ///
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::NonFiniteInput`] for
-    /// invalid input, and [`Error::NumericOverflow`] if a stored factor would
+    /// Returns [`RabitqError::DimensionMismatch`] or [`RabitqError::NonFiniteInput`] for
+    /// invalid input, and [`RabitqError::NumericOverflow`] if a stored factor would
     /// overflow f32.
-    pub fn encode(&self, vector: &[f32]) -> Result<EncodedVector, Error> {
+    pub fn encode(&self, vector: &[f32]) -> Result<EncodedVector, RabitqError> {
         self.validate(vector)?;
         match self.metric() {
             Metric::SquaredL2 => self.encode_impl::<false>(vector),
@@ -205,7 +205,7 @@ impl RaBitQ {
         }
     }
 
-    fn encode_impl<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, Error> {
+    fn encode_impl<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, RabitqError> {
         let mut sign_bits = vec![0u8; self.dimension().div_ceil(8)];
         let (blocks, tail) = vector.as_chunks::<8>();
         let (centers, center_tail) = self.centroid().as_chunks::<8>();
@@ -242,7 +242,7 @@ impl RaBitQ {
     }
 
     #[cold]
-    fn encode_wide<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, Error> {
+    fn encode_wide<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, RabitqError> {
         let mut sign_bits = vec![0u8; self.dimension().div_ceil(8)];
         // Four lanes per statistic keep the three reductions independent
         // without the register pressure of three eight-lane accumulators.
@@ -313,9 +313,9 @@ impl RaBitQ {
     /// always uses f64 to preserve the zero-residual code's special case.
     ///
     /// # Errors
-    /// Returns [`Error::DimensionMismatch`] or [`Error::NonFiniteInput`] for
-    /// invalid input. A later estimate may return [`Error::NumericOverflow`].
-    pub fn prepare_query(&self, query: &[f32]) -> Result<PreparedQuery, Error> {
+    /// Returns [`RabitqError::DimensionMismatch`] or [`RabitqError::NonFiniteInput`] for
+    /// invalid input. A later estimate may return [`RabitqError::NumericOverflow`].
+    pub fn prepare_query(&self, query: &[f32]) -> Result<PreparedQuery, RabitqError> {
         self.validate(query)?;
         Ok(match self.metric() {
             Metric::SquaredL2 => self.prepare_query_impl::<false>(query),
@@ -425,15 +425,15 @@ impl RaBitQ {
         }
     }
 
-    fn validate(&self, vector: &[f32]) -> Result<(), Error> {
+    fn validate(&self, vector: &[f32]) -> Result<(), RabitqError> {
         if vector.len() != self.dimension() {
-            return Err(Error::DimensionMismatch {
+            return Err(RabitqError::DimensionMismatch {
                 expected: self.dimension(),
                 actual: vector.len(),
             });
         }
         match tarn_core::query::validate_finite(vector) {
-            Some(index) => Err(Error::NonFiniteInput { index }),
+            Some(index) => Err(RabitqError::NonFiniteInput { index }),
             None => Ok(()),
         }
     }
@@ -527,11 +527,11 @@ impl PreparedQuery {
     /// instructions or relaxed floating-point semantics are required.
     ///
     /// # Errors
-    /// Returns [`Error::ContextMismatch`] for a code from another quantizer
-    /// and [`Error::NumericOverflow`] if the score cannot fit in finite f32.
-    pub fn estimate(&self, code: &EncodedVector) -> Result<f32, Error> {
+    /// Returns [`RabitqError::ContextMismatch`] for a code from another quantizer
+    /// and [`RabitqError::NumericOverflow`] if the score cannot fit in finite f32.
+    pub fn estimate(&self, code: &EncodedVector) -> Result<f32, RabitqError> {
         if !Arc::ptr_eq(&self.parameters, &code.parameters) {
-            return Err(Error::ContextMismatch);
+            return Err(RabitqError::ContextMismatch);
         }
         // A zero residual represents the known centroid exactly. Avoid
         // cancellation between its rounded f32 bias and the f64 query term:
@@ -609,11 +609,11 @@ fn signed_dot_wide(values: &[f64], signs: &[u8]) -> f64 {
 }
 
 #[allow(clippy::cast_possible_truncation)] // The narrowing is explicitly checked.
-fn finite_f32(value: f64) -> Result<f32, Error> {
+fn finite_f32(value: f64) -> Result<f32, RabitqError> {
     let value = value as f32;
     if value.is_finite() {
         Ok(value)
     } else {
-        Err(Error::NumericOverflow)
+        Err(RabitqError::NumericOverflow)
     }
 }

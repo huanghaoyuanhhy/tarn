@@ -112,7 +112,7 @@ pub enum TrainingError {
     #[error(transparent)]
     UnknownCode(#[from] config::UnknownCode),
     #[error(transparent)]
-    Quantizer(#[from] rabitq::Error),
+    Quantizer(#[from] rabitq::RabitqError),
 }
 
 /// Reader resource caps, checked before any allocation sized by the
@@ -839,7 +839,7 @@ mod tests {
             .unwrap()
             .estimate(&encoded)
             .unwrap_err();
-        assert_eq!(mismatch, rabitq::Error::ContextMismatch);
+        assert_eq!(mismatch, rabitq::RabitqError::ContextMismatch);
     }
 
     #[test]
@@ -850,34 +850,34 @@ mod tests {
         // Wrong length.
         assert_eq!(
             quantizer.restore_code(&[0], 1.0, 1.0).unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
         // Tail bits set beyond dimension 10.
         assert_eq!(
             quantizer
                 .restore_code(&[0b1111_1111, 0b0001_0000], 1.0, 1.0)
                 .unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
         // NaN factor, negative multiplier, negative L2 bias.
         assert_eq!(
             quantizer.restore_code(&[0; 2], f32::NAN, 1.0).unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
         assert_eq!(
             quantizer.restore_code(&[0; 2], 1.0, -1.0).unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
         assert_eq!(
             quantizer.restore_code(&[0; 2], -0.5, 1.0).unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
         // Zero multiplier with set sign bits contradicts a zero residual.
         assert_eq!(
             quantizer
                 .restore_code(&[0b0000_0001, 0], 0.0, 0.0)
                 .unwrap_err(),
-            rabitq::Error::InvalidCode
+            rabitq::RabitqError::InvalidCode
         );
     }
 

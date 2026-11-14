@@ -1,4 +1,4 @@
-use tarn_index::rabitq::{Error, Metric, RaBitQ};
+use tarn_index::rabitq::{Metric, RaBitQ, RabitqError};
 
 fn assert_near(actual: f32, expected: f64, tolerance: f64) {
     assert!(
@@ -338,18 +338,18 @@ fn negative_raw_l2_estimates_are_clamped_to_zero() {
 fn empty_dimension_and_dimension_mismatches_are_rejected() {
     assert!(matches!(
         RaBitQ::new(Metric::SquaredL2, vec![]),
-        Err(Error::EmptyDimension)
+        Err(RabitqError::EmptyDimension)
     ));
     let quantizer = RaBitQ::new(Metric::SquaredL2, vec![0.0; 2]).unwrap();
     for actual in [0, 1, 3] {
         let input = vec![0.0; actual];
         assert!(matches!(
             quantizer.encode(&input),
-            Err(Error::DimensionMismatch { expected: 2, actual: found }) if found == actual
+            Err(RabitqError::DimensionMismatch { expected: 2, actual: found }) if found == actual
         ));
         assert!(matches!(
             quantizer.prepare_query(&input),
-            Err(Error::DimensionMismatch { expected: 2, actual: found }) if found == actual
+            Err(RabitqError::DimensionMismatch { expected: 2, actual: found }) if found == actual
         ));
     }
 }
@@ -368,7 +368,7 @@ fn validation_reports_the_first_nonfinite_coordinate_in_full_blocks_and_tails() 
                     for later in input.iter_mut().skip(first_bad + 1).step_by(3) {
                         *later = f32::NAN;
                     }
-                    let expected = Error::NonFiniteInput { index: first_bad };
+                    let expected = RabitqError::NonFiniteInput { index: first_bad };
                     assert_eq!(RaBitQ::new(metric, input.clone()).unwrap_err(), expected);
                     assert_eq!(quantizer.encode(&input).unwrap_err(), expected);
                     assert_eq!(quantizer.prepare_query(&input).unwrap_err(), expected);
@@ -491,11 +491,11 @@ fn packed_signs_handle_large_centers_signed_zeros_and_finite_subtraction_overflo
         vector[4] = -f32::MAX;
         assert_eq!(
             quantizer.encode(&vector).unwrap_err(),
-            Error::NumericOverflow
+            RabitqError::NumericOverflow
         );
         assert_eq!(
             quantizer.prepare_query(&vector).unwrap().estimate(&code),
-            Err(Error::NumericOverflow),
+            Err(RabitqError::NumericOverflow),
         );
     }
 }
@@ -505,16 +505,19 @@ fn unrepresentable_factors_and_distance_results_return_numeric_overflow() {
     let quantizer = RaBitQ::new(Metric::SquaredL2, vec![0.0]).unwrap();
     assert!(matches!(
         quantizer.encode(&[f32::MAX]),
-        Err(Error::NumericOverflow)
+        Err(RabitqError::NumericOverflow)
     ));
     let code = quantizer.encode(&[-1e19]).unwrap();
     let query = quantizer.prepare_query(&[1e19]).unwrap();
-    assert!(matches!(query.estimate(&code), Err(Error::NumericOverflow)));
+    assert!(matches!(
+        query.estimate(&code),
+        Err(RabitqError::NumericOverflow)
+    ));
 
     let quantizer = RaBitQ::new(Metric::SquaredL2, vec![f32::MAX]).unwrap();
     assert!(matches!(
         quantizer.encode(&[-f32::MAX]),
-        Err(Error::NumericOverflow)
+        Err(RabitqError::NumericOverflow)
     ));
 }
 
@@ -533,7 +536,10 @@ fn contexts_cannot_be_mixed_and_clones_share_the_original_context() {
         RaBitQ::new(Metric::SquaredL2, vec![1.0]).unwrap(),
     ] {
         let query = other.prepare_query(other.centroid()).unwrap();
-        assert!(matches!(query.estimate(&code), Err(Error::ContextMismatch)));
+        assert!(matches!(
+            query.estimate(&code),
+            Err(RabitqError::ContextMismatch)
+        ));
     }
 
     drop(quantizer);

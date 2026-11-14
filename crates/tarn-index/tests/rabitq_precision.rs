@@ -1,4 +1,4 @@
-use tarn_index::rabitq::{Error, Metric, RaBitQ};
+use tarn_index::rabitq::{Metric, RaBitQ, RabitqError};
 
 fn assert_scaled(actual: f32, expected: f64) {
     let tolerance = expected.abs() * 4e-6 + 2.0 * f64::from(f32::from_bits(1));
@@ -90,7 +90,7 @@ fn codes_and_queries_with_different_numeric_ranges_share_the_same_context() {
                 let expected = dimension_f64 * f64::from(vector_scale) * f64::from(query_scale);
                 let actual = query.estimate(&code);
                 if expected.abs() > f64::from(f32::MAX) {
-                    assert_eq!(actual, Err(Error::NumericOverflow));
+                    assert_eq!(actual, Err(RabitqError::NumericOverflow));
                 } else {
                     assert_scaled(actual.unwrap(), expected);
                 }
@@ -107,7 +107,7 @@ fn extreme_queries_are_prepared_before_the_score_range_is_known() {
         let nonzero = quantizer.encode(&vec![1.0; dimension]).unwrap();
         let query = quantizer.prepare_query(&vec![f32::MAX; dimension]).unwrap();
         assert_eq!(query.estimate(&zero), Ok(0.0));
-        assert_eq!(query.estimate(&nonzero), Err(Error::NumericOverflow));
+        assert_eq!(query.estimate(&nonzero), Err(RabitqError::NumericOverflow));
 
         let quantizer = RaBitQ::new(Metric::SquaredL2, vec![f32::MAX; dimension]).unwrap();
         let zero = quantizer.encode(quantizer.centroid()).unwrap();
@@ -115,7 +115,7 @@ fn extreme_queries_are_prepared_before_the_score_range_is_known() {
         let query = quantizer
             .prepare_query(&vec![-f32::MAX; dimension])
             .unwrap();
-        assert_eq!(query.estimate(&zero), Err(Error::NumericOverflow));
+        assert_eq!(query.estimate(&zero), Err(RabitqError::NumericOverflow));
     }
 }
 

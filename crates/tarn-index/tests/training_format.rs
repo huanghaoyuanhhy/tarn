@@ -176,7 +176,7 @@ fn reader_parses_the_committed_fixture_and_restores_contexts() {
             .unwrap()
             .estimate(&encoded)
             .unwrap_err(),
-        tarn_index::rabitq::Error::ContextMismatch
+        tarn_index::rabitq::RabitqError::ContextMismatch
     );
 }
 
