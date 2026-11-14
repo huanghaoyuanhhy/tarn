@@ -90,3 +90,117 @@ impl From<RepoError> for ApiError {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+
+    /// Render one error and decode its JSON body.
+    async fn rendered(error: ApiError) -> (StatusCode, serde_json::Value) {
+        let response = error.into_response();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn the_body_carries_exactly_error_and_message() {
+        let (status, body) = rendered(ApiError::NotFound("thing".to_owned())).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let keys: Vec<&str> = body
+            .as_object()
+            .expect("object body")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, vec!["error", "message"]);
+        assert_eq!(body["error"], "not_found");
+        assert_eq!(body["message"], "thing");
+    }
+
+    #[tokio::test]
+    async fn request_level_categories_map_to_request_statuses() {
+        let (status, body) = rendered(ApiError::InvalidInput("bad spec".to_owned())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_input");
+        assert_eq!(body["message"], "invalid request: bad spec");
+
+        let (status, body) = rendered(ApiError::Conflict("stale revision".to_owned())).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(body["error"], "conflict");
+        assert_eq!(body["message"], "stale revision");
+
+        let (status, body) = rendered(ApiError::Internal("broken".to_owned())).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "internal");
+    }
+
+    #[tokio::test]
+    async fn repo_errors_keep_their_documented_mapping() {
+        // Corrupt and Encode are deployment bugs: 500, detail preserved.
+        let (status, body) = rendered(
+            RepoError::Corrupt {
+                key: "rec.json".to_owned(),
+                detail: "bad crc".to_owned(),
+            }
+            .into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "internal");
+        assert_eq!(
+            body["message"],
+            "internal error: catalog record rec.json is corrupt: bad crc"
+        );
+
+        let (status, body) = rendered(RepoError::Encode("no utf8".to_owned()).into()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "internal");
+        assert_eq!(
+            body["message"],
+            "internal error: catalog record could not be encoded: no utf8"
+        );
+
+        // A vault failure is internal, with the vault's own reason.
+        let (status, body) =
+            rendered(RepoError::Vault(tarn_core::vault::VaultError::NotConfigured).into()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "internal");
+        assert_eq!(
+            body["message"],
+            "internal error: credentials vault: sealed credentials need a vault provider; none is configured"
+        );
+
+        // An unsupported schema is refused rather than served.
+        let (status, body) = rendered(RepoError::UnsupportedSchema(7).into()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(body["error"], "internal");
+        assert_eq!(
+            body["message"],
+            "internal error: catalog schema version 7 is not supported; refusing to serve"
+        );
+
+        // A store fault is a 503 whose message never leaks the backend.
+        let (status, body) = rendered(
+            RepoError::Store(tarn_storage::opendal::StoreError::Task(
+                "s3 exploded".to_owned(),
+            ))
+            .into(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"], "unavailable");
+        assert_eq!(
+            body["message"],
+            "catalog storage is temporarily unavailable"
+        );
+
+        // InvalidSpec surfaces verbatim as a request-level 400.
+        let (status, body) = rendered(RepoError::InvalidSpec("no uri".to_owned()).into()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"], "invalid_input");
+        assert_eq!(body["message"], "invalid request: no uri");
+    }
+}
