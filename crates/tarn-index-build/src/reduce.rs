@@ -53,7 +53,7 @@ use tarn_index::tidx::records::{
     ChunkDirEntry, ChunkRowSpec, ClusterDirEntry, FileManifest, ManifestFile, VectorConfig,
     chunk_payload_len,
 };
-use tarn_index::tidx::verify::{parse_footer, parse_tail};
+use tarn_index::tidx::verify::{FooterCatalog, TailEnvelope, parse_footer, parse_tail};
 use tarn_index::tidx::writer::{EncodedChunk, SegmentSpec, SegmentWriter, WriterLimits};
 use tarn_index::tidx::{CHUNK_ALIGN, MIN_FILE_LEN, SectionKind, TRAILER_LEN};
 use tarn_storage::opendal::ObjectStore;
@@ -834,6 +834,10 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
                 .ok_or_else(|| {
                     StageStop::Failed(format!("accepted spill part `{}` is missing", spill.key))
                 })?;
+            // Cross-reference: Map's `verify_spill_part` checks the same
+            // envelope against the task record and the file assignment; this
+            // is the accepted-manifest variant, streaming the records it
+            // admits.
             if u64::try_from(bytes.len())
                 .map_err(|_| StageStop::Failed("object length overflows u64".to_owned()))?
                 != spill.length
@@ -1655,26 +1659,23 @@ pub(crate) struct SegmentTailInfo {
 ///
 /// # Errors
 /// A description of the first violated invariant.
-pub(crate) async fn verify_segment_envelope(
+/// The common trailer + footer envelope read over the store: the tail
+/// anchors, the footer bytes checksummed against the trailer's self-CRC,
+/// and the parsed section catalog. Record-level expectations (identity,
+/// checksum against the record) stay with the callers.
+///
+/// # Errors
+/// A store fault or a malformed trailer/footer.
+async fn read_segment_envelope(
     state: &ObjectStore,
     key: &str,
-    expected_length: u64,
-    expected_generation: uuid::Uuid,
-    expected_segment: uuid::Uuid,
-    expected_footer_crc: u32,
-) -> Result<SegmentTailInfo, String> {
+    length: u64,
+) -> Result<(TailEnvelope, FooterCatalog), String> {
     let trailer = state
         .read_suffix(key, TRAILER_LEN)
         .await
         .map_err(|err| err.to_string())?;
-    let tail = parse_tail(&trailer, Some(expected_length)).map_err(|err| err.to_string())?;
-    if tail.footer_crc32c != expected_footer_crc {
-        return Err(format!(
-            "segment footer checksum {:#010x} does not match the record's \
-             {expected_footer_crc:#010x}",
-            tail.footer_crc32c
-        ));
-    }
+    let tail = parse_tail(&trailer, Some(length)).map_err(|err| err.to_string())?;
     let footer = state
         .read_range(
             key,
@@ -1687,6 +1688,25 @@ pub(crate) async fn verify_segment_envelope(
         return Err("segment footer bytes do not match the trailer's checksum".to_owned());
     }
     let catalog = parse_footer(&footer, tail.footer_offset).map_err(|err| err.to_string())?;
+    Ok((tail, catalog))
+}
+
+pub(crate) async fn verify_segment_envelope(
+    state: &ObjectStore,
+    key: &str,
+    expected_length: u64,
+    expected_generation: uuid::Uuid,
+    expected_segment: uuid::Uuid,
+    expected_footer_crc: u32,
+) -> Result<SegmentTailInfo, String> {
+    let (tail, catalog) = read_segment_envelope(state, key, expected_length).await?;
+    if tail.footer_crc32c != expected_footer_crc {
+        return Err(format!(
+            "segment footer checksum {:#010x} does not match the record's \
+             {expected_footer_crc:#010x}",
+            tail.footer_crc32c
+        ));
+    }
     if catalog.index_generation.as_uuid() != expected_generation {
         return Err("segment footer generation does not match the plan".to_owned());
     }
@@ -1717,25 +1737,9 @@ async fn verify_uploaded_segment(
     length: u64,
     rows_per_file: &BTreeMap<u32, u64>,
 ) -> Result<(), String> {
-    // The trailer: identity, length, footer placement, self-CRC.
-    let trailer = state
-        .read_suffix(key, TRAILER_LEN)
-        .await
-        .map_err(|err| err.to_string())?;
-    let tail = parse_tail(&trailer, Some(length)).map_err(|err| err.to_string())?;
-    // The footer: object identities and the section catalog.
-    let footer = state
-        .read_range(
-            key,
-            tail.footer_offset,
-            tail.footer_offset + tail.footer_len,
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-    if crc32c(&footer) != tail.footer_crc32c {
-        return Err("segment footer checksum does not match the trailer".to_owned());
-    }
-    let catalog = parse_footer(&footer, tail.footer_offset).map_err(|err| err.to_string())?;
+    // The trailer and footer envelope: identity, length, footer placement,
+    // self-CRC, and the parsed section catalog.
+    let (_tail, catalog) = read_segment_envelope(state, key, length).await?;
     let expected_generation = uuid::Uuid::parse_str(&plan.index_generation)
         .map_err(|_| "plan index_generation is not a UUID".to_owned())?;
     if catalog.index_generation.as_uuid() != expected_generation {

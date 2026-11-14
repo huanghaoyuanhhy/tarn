@@ -1319,6 +1319,14 @@ impl<'a> PartPersister<'a> {
 ///
 /// # Errors
 /// A description of the first violated invariant.
+/// The Map-stage acceptance check for one recorded spill part: durable
+/// bytes against the record's descriptor (length, binding, identity,
+/// count) plus the task's file assignment. Cross-reference: Reduce's
+/// read-back in `read_parts_and_form_runs` re-validates the same envelope
+/// against the accepted manifest's `AcceptedSpill` and keeps streaming the
+/// records (no assignment check - it filters by accepted files instead),
+/// so the two stay deliberately separate predicates with their own
+/// message vocabulary.
 pub(crate) async fn verify_spill_part(
     state: &ObjectStore,
     plan: &BuildPlanRecord,
