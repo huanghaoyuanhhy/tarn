@@ -533,19 +533,56 @@ impl PreparedQuery {
         if !Arc::ptr_eq(&self.parameters, &code.parameters) {
             return Err(RabitqError::ContextMismatch);
         }
+        self.estimate_code(&code.sign_bits, code.factors[0], code.factors[1])
+    }
+
+    /// Score raw code bytes against this prepared query — the batch entry
+    /// point for readers that validated the row invariants against the
+    /// persisted format (code length, clear tail bits, finite factors)
+    /// before borrowing the bytes. Equivalent to scoring an
+    /// [`EncodedVector`] restored into this context, without the per-row
+    /// allocation.
+    ///
+    /// # Errors
+    /// Returns [`RabitqError::InvalidCode`] for code bytes whose length or
+    /// factor values cannot satisfy the encoding invariants, and
+    /// [`RabitqError::NumericOverflow`] if the score cannot fit in finite
+    /// f32.
+    pub fn estimate_code(
+        &self,
+        sign_bits: &[u8],
+        bias: f32,
+        multiplier: f32,
+    ) -> Result<f32, RabitqError> {
+        let expected_len = self.parameters.centroid.len().div_ceil(8);
+        if sign_bits.len() != expected_len {
+            return Err(RabitqError::InvalidCode);
+        }
+        if !bias.is_finite() || !multiplier.is_finite() || multiplier < 0.0 {
+            return Err(RabitqError::InvalidCode);
+        }
+        // A zero multiplier identifies an exactly-zero residual, whose sign
+        // bits are all clear — the same invariant [`RaBitQ::restore_code`]
+        // enforces for restored codes.
+        if multiplier == 0.0 && sign_bits.iter().any(|&byte| byte != 0) {
+            return Err(RabitqError::InvalidCode);
+        }
+        if self.parameters.metric == Metric::SquaredL2 && bias < 0.0 {
+            return Err(RabitqError::InvalidCode);
+        }
         // A zero residual represents the known centroid exactly. Avoid
         // cancellation between its rounded f32 bias and the f64 query term:
         // with c=12345 and q=0, that subtraction would incorrectly give -0.5.
         // For finite f32 inputs, a nonzero residual's multiplier is at least
         // the smallest positive f32, so zero identifies this case exactly.
-        if self.parameters.metric == Metric::InnerProduct && code.factors[1] == 0.0 {
+        if self.parameters.metric == Metric::InnerProduct && multiplier == 0.0 {
             return finite_f32(self.centroid_dot_query);
         }
         let dot = match &self.residual {
-            QueryResidual::Narrow(values) => signed_dot(values, &code.sign_bits),
-            QueryResidual::Wide(values) => signed_dot_wide(values, &code.sign_bits),
+            QueryResidual::Narrow(values) => signed_dot(values, sign_bits),
+            QueryResidual::Wide(values) => signed_dot_wide(values, sign_bits),
         } / self.parameters.sqrt_dimension;
-        let [bias, multiplier] = code.factors.map(f64::from);
+        let [bias, multiplier] = [bias, multiplier].map(f64::from);
         let cross = multiplier * dot;
         let estimate = match self.parameters.metric {
             Metric::SquaredL2 => (bias + self.additive - 2.0 * cross).max(0.0),

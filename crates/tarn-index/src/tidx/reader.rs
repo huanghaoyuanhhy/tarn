@@ -694,7 +694,7 @@ fn parse_section_entry(bytes: &[u8], footer_offset: u64) -> Result<SectionEntry,
 }
 
 /// The cluster directory: local count must equal the routing interval.
-fn parse_cluster_directory(
+pub(crate) fn parse_cluster_directory(
     config: &VectorConfig,
     bytes: &[u8],
     limits: &ReadLimits,
@@ -715,7 +715,7 @@ fn parse_cluster_directory(
     ClusterDirEntry::decode_all(bytes, declared)
 }
 
-fn parse_chunk_directory(
+pub(crate) fn parse_chunk_directory(
     bytes: &[u8],
     limits: &ReadLimits,
 ) -> Result<Vec<ChunkDirEntry>, TidxError> {
@@ -765,15 +765,15 @@ fn section_payload_static<'a>(
 }
 
 /// A chunk's parsed sub-section layout, all values validated.
-struct ChunkLayout {
-    row_count: u32,
-    code_len: usize,
-    subsections: [SubsectionLayout; 4],
+pub(crate) struct ChunkLayout {
+    pub(crate) row_count: u32,
+    pub(crate) code_len: usize,
+    pub(crate) subsections: [SubsectionLayout; 4],
 }
 
 /// Parse and cross-check the chunk header and sub-section directory
 /// (TIDX design §4.3, §4.4, §4.6) against the validated directory entry.
-fn parse_chunk_layout(
+pub(crate) fn parse_chunk_layout(
     payload: &[u8],
     entry: &ChunkDirEntry,
     dimension: u32,
@@ -1003,14 +1003,14 @@ fn parse_subsection_directory(
 /// The four sub-section slices, in `VECTOR_SUBSECTIONS` order. Their
 /// lengths were cross-checked against the row count by
 /// [`parse_chunk_layout`].
-struct ChunkSections<'a> {
-    codes: &'a [u8],
-    bias: &'a [u8],
-    multiplier: &'a [u8],
-    locators: &'a [u8],
+pub(crate) struct ChunkSections<'a> {
+    pub(crate) codes: &'a [u8],
+    pub(crate) bias: &'a [u8],
+    pub(crate) multiplier: &'a [u8],
+    pub(crate) locators: &'a [u8],
 }
 
-fn chunk_sections<'a>(
+pub(crate) fn chunk_sections<'a>(
     payload: &'a [u8],
     layout: &ChunkLayout,
 ) -> Result<ChunkSections<'a>, TidxError> {
@@ -1034,7 +1034,7 @@ fn chunk_sections<'a>(
 
 /// Validate every row's `RaBitQ` and locator invariants straight from
 /// the payload: the publish gate needs the checks, not the owned rows.
-fn validate_chunk_rows(
+pub(crate) fn validate_chunk_rows(
     payload: &[u8],
     layout: &ChunkLayout,
     config: &VectorConfig,
@@ -1116,7 +1116,7 @@ fn decode_chunk_rows(
 }
 
 /// The topology checks of TIDX design §8.3 over validated directories.
-fn validate_topology(
+pub(crate) fn validate_topology(
     config: &VectorConfig,
     clusters: &[ClusterDirEntry],
     chunks: &[ChunkDirEntry],

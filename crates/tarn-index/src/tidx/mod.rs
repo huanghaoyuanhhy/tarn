@@ -21,6 +21,7 @@
 //!   internal padding but excluding trailing alignment padding;
 //! - reserved fields and padding bytes are zero and are validated as such.
 
+pub mod bounded;
 pub mod reader;
 pub mod records;
 pub mod verify;
