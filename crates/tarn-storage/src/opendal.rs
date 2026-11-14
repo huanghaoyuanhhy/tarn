@@ -257,9 +257,11 @@ impl ObjectStore {
     /// Parquet footers and column chunks are fetched as `read_range` GETs
     /// instead of whole-object reads.
     ///
-    /// `start` is inclusive and `end` exclusive, clamped to the object length;
-    /// a missing object is a backend `NotFound` error, since range reads target
-    /// data files that a resolved snapshot already promises to exist.
+    /// `start` is inclusive and `end` exclusive; a range whose `end` reaches
+    /// past the object length is rejected, not clamped (callers that want the
+    /// tail regardless of length use `read_suffix`). A missing object is a
+    /// backend `NotFound` error, since range reads target data files that a
+    /// resolved snapshot already promises to exist.
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures.

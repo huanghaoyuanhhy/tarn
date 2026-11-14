@@ -291,7 +291,9 @@ pub struct BuildStatus {
     /// The stage the status describes; the implemented chain has exactly
     /// one so far.
     pub stage: String,
-    /// `in_progress`, `completed`, `failed`, `invalidated` or `cancelled`.
+    /// `in_progress`, `completed`, `failed`, `invalidated`, `cancelled`,
+    /// `published`, `conflict` or `unknown` - the last three report the
+    /// publishing stage's outcome instead of a stage's failure.
     pub outcome: String,
     /// Attempts consumed so far in the current stage.
     pub attempts: u32,

@@ -116,6 +116,16 @@ pub fn build(
                 segment.ordinal
             ));
         }
+        if segment
+            .referenced_files
+            .windows(2)
+            .any(|pair| pair[0] >= pair[1])
+        {
+            return Err(format!(
+                "segment {} references files that are not strictly ascending",
+                segment.ordinal
+            ));
+        }
         let mut referenced = Vec::with_capacity(segment.referenced_files.len());
         for input_file_id in &segment.referenced_files {
             let file = plan
