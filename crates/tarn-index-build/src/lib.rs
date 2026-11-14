@@ -31,6 +31,8 @@ mod resolve;
 mod rng;
 mod sampling;
 mod stage;
+#[cfg(test)]
+mod test_support;
 mod train;
 
 pub use audit::{AuditBudget, AuditWorker};

@@ -1415,75 +1415,10 @@ pub(crate) async fn verify_spill_part(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{
-        PLAN_SCHEMA_VERSION, PlanBinding, PlanInputFile, PlanRouting, PublishCondition,
-    };
     use tarn_core::mount::DistanceMetric;
-    use tarn_core::schema::{DataType, Field, FieldId, Schema};
-    use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};
 
     fn plan(files: usize) -> BuildPlanRecord {
-        let config = crate::plan::IndexBuildConfig {
-            num_clusters: 8,
-            num_segments: 2,
-            training_seed: 42,
-            segment_target_bytes: 256 * 1024 * 1024,
-            max_segments: 64,
-            chunk_payload_target_bytes: 2 * 1024 * 1024,
-        };
-        let plan = BuildPlanRecord {
-            schema_version: PLAN_SCHEMA_VERSION,
-            tenant: "default".to_owned(),
-            plan_id: uuid::Uuid::new_v4().to_string(),
-            index_generation: uuid::Uuid::new_v4().to_string(),
-            index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),
-            binding: PlanBinding {
-                mount_path: "/x".to_owned(),
-                mount_revision: "m".to_owned(),
-                source_name: "s".to_owned(),
-                source_revision: "r".to_owned(),
-            },
-            table_root: "table".to_owned(),
-            metadata_location: "table/metadata/v1.metadata.json".to_owned(),
-            snapshot_id: Some(1),
-            schema: Schema {
-                fields: vec![Field {
-                    id: FieldId(3),
-                    name: "embedding".to_owned(),
-                    data_type: DataType::List {
-                        element: Box::new(DataType::Float32),
-                    },
-                    nullable: true,
-                }],
-            },
-            vector_column: "embedding".to_owned(),
-            vector_field_id: FieldId(3),
-            dimension: 8,
-            metric: DistanceMetric::L2,
-            bits_per_dim: 1,
-            routing: PlanRouting {
-                version: ROUTING_VERSION,
-                strategy: RANGE_UNIFORM.to_owned(),
-                num_clusters: config.num_clusters,
-                num_segments: config.num_segments,
-            },
-            config,
-            n_plan: files as u64 * 10,
-            input_files: (0..files)
-                .map(|index| PlanInputFile {
-                    input_file_id: u32::try_from(index).expect("file count fits u32"),
-                    uri: format!("s3://bucket/table/data/part-{index}.parquet"),
-                    path: format!("table/data/part-{index}.parquet"),
-                    file_size_in_bytes: 1024,
-                    record_count: 10,
-                    sequence_number: 0,
-                })
-                .collect(),
-            position_deletes: Vec::new(),
-            publish_condition: PublishCondition::CreateNew,
-        };
-        plan.validate().expect("fixture plan validates");
-        plan
+        crate::test_support::plan_fixture(files, 10, 8, DistanceMetric::L2, 8, 2)
     }
 
     fn routing() -> MapRouting {
