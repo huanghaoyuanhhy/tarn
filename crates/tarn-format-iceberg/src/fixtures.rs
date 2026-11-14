@@ -91,6 +91,44 @@ pub async fn sample_table_with_deletes(shape: DeleteShape) -> SampleTable {
     sample_table_with_deletes_at("s3://fixture-bucket", shape).await
 }
 
+/// The data file's declared statistics: the counts and bounds the manifest
+/// publishes for the fixture's one data file. Harnesses whose real Parquet
+/// file carries different rows (the build validates indexed rows against
+/// the plan's pinned counts) override these to match the actual bytes.
+#[derive(Clone, Copy)]
+pub struct DataFileDeclarations {
+    pub record_count: u64,
+    pub file_size_in_bytes: u64,
+    /// The `id` column's declared lower and upper bounds.
+    pub id_bounds: (i64, i64),
+    /// The `label` column's declared null count.
+    pub label_nulls: u64,
+}
+
+impl DataFileDeclarations {
+    /// The default three-row fixture: ids 5..=9, one null label, 1 KiB.
+    #[must_use]
+    pub const fn three_rows() -> Self {
+        Self {
+            record_count: 3,
+            file_size_in_bytes: 1024,
+            id_bounds: (5, 9),
+            label_nulls: 1,
+        }
+    }
+}
+
+/// Generate the sample table with the data file's declared statistics
+/// overridden (and no delete manifests): the same schema, URIs and
+/// snapshot shape as [`sample_table`], sized for harnesses whose real
+/// data file holds more rows than the three-row default.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+pub async fn sample_table_with_counts(declared: DataFileDeclarations) -> SampleTable {
+    sample_table_with_deletes_and_counts("s3://fixture-bucket", DeleteShape::None, declared).await
+}
+
 /// Generate the sample table whose URIs share one location base.
 ///
 /// The base is everything before the table path: `s3://bucket` for object
@@ -100,6 +138,20 @@ pub async fn sample_table_with_deletes(shape: DeleteShape) -> SampleTable {
 /// # Panics
 /// Panics on writer failures; fixtures are expected to be infallible.
 pub async fn sample_table_with_deletes_at(location_base: &str, shape: DeleteShape) -> SampleTable {
+    sample_table_with_deletes_and_counts(location_base, shape, DataFileDeclarations::three_rows())
+        .await
+}
+
+/// The shared generator: the fixture table's manifests, with the data
+/// file's declared statistics threaded through.
+///
+/// # Panics
+/// Panics on writer failures; fixtures are expected to be infallible.
+async fn sample_table_with_deletes_and_counts(
+    location_base: &str,
+    shape: DeleteShape,
+    declared: DataFileDeclarations,
+) -> SampleTable {
     let prefix = if location_base.is_empty() {
         String::new()
     } else {
@@ -120,15 +172,21 @@ pub async fn sample_table_with_deletes_at(location_base: &str, shape: DeleteShap
         PartitionSpec::unpartition_spec(),
     )
     .build_v2_data();
-    let lower = HashMap::from([(1, Datum::long(5)), (2, Datum::string("apple"))]);
-    let upper = HashMap::from([(1, Datum::long(9)), (2, Datum::string("zebra"))]);
-    let nulls = HashMap::from([(2, 1u64)]);
+    let lower = HashMap::from([
+        (1, Datum::long(declared.id_bounds.0)),
+        (2, Datum::string("apple")),
+    ]);
+    let upper = HashMap::from([
+        (1, Datum::long(declared.id_bounds.1)),
+        (2, Datum::string("zebra")),
+    ]);
+    let nulls = HashMap::from([(2, declared.label_nulls)]);
     let data_file = DataFileBuilder::default()
         .content(DataContentType::Data)
         .file_path(format!("{prefix}table/data/part-a.parquet"))
         .file_format(DataFileFormat::Parquet)
-        .record_count(3)
-        .file_size_in_bytes(1024)
+        .record_count(declared.record_count)
+        .file_size_in_bytes(declared.file_size_in_bytes)
         .lower_bounds(lower)
         .upper_bounds(upper)
         .null_value_counts(nulls)

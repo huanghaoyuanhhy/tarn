@@ -2,10 +2,11 @@
 
 [English](search.md)
 
-状态：扫描路径已实现；本文新增的规则 planner、ANN 查询与 API 扩展待实现。
-截至 2026-11，索引构建已贯通训练、Map、Reduce、整代校验与 index meta 的 CAS
-发布，在线查询接入仍待完成。下文新增类型与接口是设计契约，不表示当前代码
-已经提供。基础 API 见 [MVP 设计](ch.md) §3.3/§4；crate 边界见
+状态：扫描路径与第一版 ANN 查询链路均已实现（2026-11）。构建侧贯通采样、训练、
+Map、Reduce、整代校验与 index meta 版本链发布；查询侧已落地规则 planner
+（Scan/Ann）、有界 TIDX 范围读取、RaBitQ 候选生成、原向量精排、scan_files 补扫
+归并、请求级回退与 mode/ann HTTP 词汇。缓存接入、page-index 精排定位与自适应
+探测仍是后续项（§13、§15）。基础 API 见 [MVP 设计](ch.md) §3.3/§4；crate 边界见
 [架构文档](arch.zh-CN.md) §4。
 
 ## 1. 范围与问题形态
@@ -542,7 +543,10 @@ ANN 验收把正确性与召回质量分开：
 ANN 按以下顺序落地，每一步保持扫描路径可用：
 
 1. 冻结共享 `IndexMeta`、绑定/覆盖及发布契约；把构建和查询共用的预处理/旋转/
-   选簇内核放入 `tarn-index`。构建整代校验与 CAS 发布是在线入口的前置条件。
+   选簇内核放入 `tarn-index`。构建整代校验与版本链发布是在线入口的前置条件。
+
+   以上 1-5 均已实现（2026-11）；第 6 步的召回/IO 报告已具备（`ann_e2e`
+   的 recall 套件），预算调优、缓存与 range 合并仍待实测。
 2. 拆清查询绑定与规则选择，保留源身份，加入 `Scan / Ann` 计划及决策原因。
 3. 实现复用 codec 校验的有界 TIDX 范围 reader，加载共享 training 并全局选簇。
 4. 打通每 segment 候选、类型化 Parquet 向量读取、精排、补扫归并和最终 k 行投影。
@@ -564,17 +568,21 @@ ANN 按以下顺序落地，每一步保持扫描路径可用：
 
 ### 14.1 索引发现、绑定与覆盖
 
-首版沿用构建端已有的一 Mount 一索引身份：`index_id = MountPath::key_component()`。
-组合层在 Tarn 自有存储读取稳定的
-`_tarn/v1/indexes/<index_id>/index-meta.json`。首次发布和切代均不修改 Mount；
-以后支持多索引时再扩展发现规则。查询只认 CAS 发布的完整 meta，不把
-`completed-outputs.json`、接受清单、staging 或孤立 TIDX 当作已发布索引。
+每个 Mount 在首次创建时获得一个系统铸造、写后不变的 index 身份
+`index_id`（`MountEntity.index_id`，UUIDv7，使索引面的 listing 按创建时间
+排序）；删除重建产生新身份。发布入口是该 index 的**不可变 meta 版本链**：
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`，每个版本一个
+完整 `IndexMeta` JSON 快照，以原子创建下一版本提交（与 catalog 链同一协议）。
+发现 = listing 链前缀 + 取最新版本（版本对象名是 `u64::MAX - version` 的
+Lance V2 命名，升序 listing 的第一个 key 就是 head）；查询只认 head 一次读取，
+不跟踪执行期间新发布的 head，也不混合不同代。查询不把 `completed-outputs.json`、
+接受清单、staging 或孤立 TIDX 当作已发布索引。
 
 在信任任何覆盖前，将 meta 的 `source_name/source_revision`、
 `mount_path/mount_revision` 与本请求固定记录核对。还需验证源/表身份、快照、
 schema 字段 ID/类型、向量配置、删除语义以及源文件身份。首版要求相同源快照；
 快照变化即全扫本次固定快照，不能只扫描新增文件后复用旧索引。配置变化包含凭证
-与缓存策略；no-op PUT 保持 revision，删除重建更换 revision。
+与缓存策略；no-op PUT 保持 revision，删除重建更换 revision 与 index_id。
 
 `indexed_files` 和 `scan_files` 必须不交且并集恰好等于固定快照文件集合。
 构建无法完整编码一个文件时，它整体进入 `scan_files`，不得仍保留其部分索引贡献。
@@ -586,7 +594,8 @@ segment 引用文件须属于 indexed 集合，并与其局部 FileManifest 一�
 与显式空 ordinal 不交且覆盖 `[0,S)`。零索引行代用空 segments 和空 training/routing，
 在覆盖验证后只扫描 `scan_files`；零行不是省略绑定检查或请求校验的理由。
 
-CAS 发布保证完整一代可见，不能使 Source/Mount 的独立 revision 检查和发布原子化。
+版本链发布保证完整一代可见（一个版本对象要么完整可见、要么不可见），不能使
+Source/Mount 的独立 revision 检查和发布原子化。
 因此查询仍拒绝迟到且不适用的 meta；已固定旧配置的在途请求可以完成。整个请求
 固定一代，不重读 current meta 来拼接任何部分，旧代保留由独立 GC 策略保证。
 

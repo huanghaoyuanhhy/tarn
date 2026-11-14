@@ -18,7 +18,9 @@ this format in [tarn-index](../crates/tarn-index/README.md): the tail anchors
 `Centroids`, `Transform`, `ClusterDirectory` and `ChunkDirectory` (§6.4, §5,
 §8), a streaming segment writer and a fully validating reader, pinned by
 committed fixed-format fixtures. The scalar sections (§7), the cache
-integration (§9) and the query path remain a design. There are no deployed
+integration (§9) remain a design; the query path landed in 2026-11 (bounded
+range reads over the shared validation logic — see the [search
+design](search.md) §14.3 and `tarn-index::tidx::bounded`). There are no deployed
 TIDX files to migrate.
 
 ## 1 Core design principles and specification boundaries
@@ -130,16 +132,23 @@ segments.
 
 ### 1.4 Responsibilities of index meta JSON and TIDX
 
-Each logical index has a stable index-meta.json object key. This JSON stores both
-the published manifest and the current-generation reference; one CAS atomically
-replaces its complete contents. The first implementation uses one logical index
-per Mount: `index_id = MountPath::key_component()`, with publication key
-`_tarn/v1/indexes/<index_id>/index-meta.json` in Tarn-owned storage. Build and query
-derive the same key without adding an index reference to the Mount. Rebuilds
-switch generations by updating this JSON with CAS, leaving the captured Mount
-revision unchanged. The binding still distinguishes deletion and recreation at
-the same path. An incomplete segment list from an in-progress build must not be
-published as currently queryable state.
+Each logical index publishes through an **immutable meta version chain**: one
+complete index-meta JSON snapshot per version, committed by atomically creating
+the next version object (the same protocol the catalog runs per tenant; version
+object names are `u64::MAX - version` in Lance V2 naming, so the first key of an
+ascending listing is the head). The `index_id` comes from the write-once identity
+minted by the system at the Mount's first creation (`MountEntity.index_id`, a
+UUIDv7; delete-and-recreate mints a new one). The publication prefix in
+Tarn-owned storage is
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`, and the keys are
+derived through the shared helpers in `tarn-index::meta` — no index reference is
+added to the Mount. Publication switches generations by committing the chain's
+next version, leaving the captured Mount revision unchanged; a delete-and-recreate
+takes a new `index_id` and its own chain. An incomplete segment list from an
+in-progress build must not be published as currently queryable state. (The early
+"stable index-meta.json + overwrite CAS" layout description is stale; both the
+build-side `tarn-index-build::publish` and the query side implement the version
+chain.)
 
 | Information | Authoritative location | Reason |
 | --- | --- | --- |
@@ -1454,9 +1463,11 @@ training, sorting, resource allocation, and recovery follow the
 
 1. The publication target pins source_name/source_revision,
    mount_path/mount_revision, source snapshot, schema, delete visibility, index
-   configuration, and complete file coverage. Publication uses the index-meta.json
-   ETag/revision read before building; initial creation establishes that the object
-   does not exist.
+   configuration, and complete file coverage. The publication condition is an
+   atomic create on the chain's slot: the first publication creates version 1
+   (the slot must be empty), and a replacement publication targets the slot
+   after the chain head recorded at plan time; the condition is never
+   refreshed.
 2. Each TIDX object completes its Prefix, Chunks, Metadata Sections, Footer, and
    Trailer and passes validation of counts, coverage, identities, lengths, CRCs,
    and structure. The referenced shared training artifact also finishes uploading
@@ -1524,7 +1535,7 @@ generations.
 | The NVMe cache is corrupt or its Payload CRC fails | Discard the cache entry, fetch from the source, and validate again; if the source data is still invalid, handle it as source index corruption |
 | A valid Chunk exceeds the cache policy limit or is rejected from disk cache | Bypass the cache and read within executor resource limits; do not treat it as index corruption |
 | Required training, inline routing, a selected cluster entry, or remote .tidx is missing, corrupt, truncated, or inconsistent | Discard all candidates from this request's mixed index/scan path and scan the complete pinned snapshot; return an explicit error if that scan is unavailable |
-| Conditional publication of index-meta.json fails | Retain the current published generation without a blind overwrite; recheck configuration, snapshot, and coverage before deciding whether to retry |
+| The chain slot's conditional create fails (someone else committed) | Retain the current published generation without a blind overwrite; recheck configuration, snapshot, and coverage before deciding whether to retry |
 | A build check observes a changed Source/Mount revision or a missing/deleted/recreated record | End the build as invalidated; discard its unpublished work from reuse and publication, and reclaim it under the build cleanup rules |
 | A build cannot read the current Source/Mount records | Retry or fail the check; do not treat unavailable state as a match or as confirmed invalidation |
 | Source Parquet cannot be read or delete semantics are unsupported | Return an explicit error, not a successful empty result |

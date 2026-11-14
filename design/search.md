@@ -2,13 +2,16 @@
 
 [简体中文](search.zh-CN.md)
 
-Status: the brute-force scan path is implemented; rule-based planning and ANN
-execution below are the next design. Index construction reaches the CAS
-publication of the index meta (2026-11); online ANN integration is still
-pending. Types and API additions marked below are proposed contracts, not
-existing interfaces. The scan model takes DuckDB as its reference. See the
-[MVP design](en.md) §3.3/§4 and [architecture](arch.md) §4 for the original
-API and crate layout.
+Status: the brute-force scan path and the first ANN query chain are both
+implemented (2026-11). The build side runs sampling, training, Map, Reduce,
+whole-generation validation and publication through the immutable index-meta
+version chain; the query side lands the rule planner (Scan/Ann), bounded TIDX
+range reads, RaBitQ candidate generation, original-vector rerank, the
+`scan_files` supplement merge, request-level fallback, and the mode/ann HTTP
+vocabulary. Cache integration, page-index rerank placement and adaptive
+probing remain future work (§13, §15). The scan model takes DuckDB as its
+reference. See the [MVP design](en.md) §3.3/§4 and [architecture](arch.md) §4
+for the original API and crate layout.
 
 ## 1. Scope and shape of the problem
 
@@ -720,17 +723,25 @@ belongs to the selected ANN branch.
 
 ### 14.1 Discover and validate a published generation
 
-The first version follows the current build's stable logical index identity:
-`index_id = MountPath::key_component()`, with meta at
-`_tarn/v1/indexes/<index_id>/index-meta.json` in Tarn-owned storage. This avoids a
-Mount update when building or switching generations. The shared key function and
-published-meta types must be accessible without a dependency on the build driver.
-Multiple indexes per mount would need a separate discovery/API design.
+Every mount is minted a system-assigned, write-once logical index identity at
+first creation — `index_id` on `MountEntity`, a UUIDv7 so index-plane listings
+sort by creation time; delete-and-recreate mints a new one. The publication
+entry is that index's **immutable meta version chain**:
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`, one complete
+`IndexMeta` JSON snapshot per version, committed by atomically creating the
+next version object (the same protocol the catalog chain runs per tenant).
+Discovery = one listing of the chain prefix plus taking the newest version
+(version object names are `u64::MAX - version` in Lance V2 naming, so the
+first key of an ascending listing is the head). A query reads the head once
+and fixes it; it never tracks heads published mid-execution and never mixes
+generations. The shared key helpers and published-meta types are usable
+without a dependency on the build driver. Multiple indexes per mount would
+need a separate discovery/API design.
 
-Queries consume only a complete published meta. `completed-outputs.json`, accepted
-manifests, spills and orphan uploaded segments are build records, not a query
-publication. CAS exposes a complete generation after the build's coverage audit;
-publication and garbage-collection details belong to the
+Queries consume only a complete published meta version. `completed-outputs.json`,
+accepted manifests, spills and orphan uploaded segments are build records, not a
+query publication. A committed version exposes a complete generation after the
+build's coverage audit; publication and garbage-collection details belong to the
 [TIDX design](tidx.md) and [index build design](index-build.md).
 
 For `auto`, read one complete meta after fixing the source view and binding the
@@ -757,10 +768,12 @@ training or routing. Only after validating its coverage can planning scan just
 are not an empty result. A nonempty generation requires its training descriptor
 and complete ordinal mapping.
 
-Single-object CAS cannot make Source/Mount checks and publication atomic. A late
-old publication may therefore become visible, but its binding cannot pass a query
-resolved under new revisions. A query already pinned to old records may finish.
-Nothing in execution rereads current meta to replace part of the pinned generation.
+Version-chain publication cannot make Source/Mount checks and publication atomic
+(a committed version is visible whole or not at all, but the revision check and
+the commit are still two objects). A late old publication may therefore become
+visible, but its binding cannot pass a query resolved under new revisions. A
+query already pinned to old records may finish. Nothing in execution rereads
+current meta to replace part of the pinned generation.
 
 ### 14.2 Prepare the query and select global clusters
 

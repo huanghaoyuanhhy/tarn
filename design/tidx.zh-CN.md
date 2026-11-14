@@ -13,8 +13,10 @@ NVMe 保存可丢弃缓存，对象存储保存权威索引。
 [tarn-index](../crates/tarn-index/README.md) 实现本文的纯向量切片：尾部双锚点
 （§3）、纯向量 Chunk 布局（§4）、`VectorConfig`/`FileManifest`/`Centroids`/
 `Transform`/`ClusterDirectory`/`ChunkDirectory`（§6.4、§5、§8）、流式 segment
-writer 与完整校验 reader，并由已提交的固定格式测试样本钉住。标量 section（§7）、
-缓存接入（§9）与查询路径仍是设计。当前没有已部署 TIDX 文件需要迁移。
+writer 与完整校验 reader，并由已提交的固定格式测试样本钉住。查询路径已于
+2026-11 接入（有界范围读取 + 共享校验逻辑，见 [search 设计](search.zh-CN.md) §14.3
+与 `tarn-index::tidx::bounded`）；标量 section（§7）与缓存接入（§9）仍是设计。
+当前没有已部署 TIDX 文件需要迁移。
 
 ## 1 核心设计原则与规格边界
 
@@ -24,7 +26,7 @@ writer 与完整校验 reader，并由已提交的固定格式测试样本钉住
 | --- | --- |
 | 文件定位模式 | 尾部自描述结构：16 B Prefix、64 B Trailer，根入口在 Footer |
 | 不可变性契约 | .tidx 发布后禁止原地修改；快照变更、Compaction、重训练或布局变化分配新 index_generation 和对象 key |
-| 发布入口 | 独立 index meta JSON 通过 CAS 原子切换完整的一代索引 |
+| 发布入口 | 不可变 meta 版本链：原子创建下一版本提交完整的一代索引 |
 | Cluster 归属 | 每个非空 Cluster 完整归属一个 segment，禁止跨 segment；多个完整 Cluster 可共用一个 segment |
 | 读取与缓存单元 | Chunk 是 I/O、CRC32C 和 Foyer 数据缓存单元；非空 Cluster 可包含多个 Chunks |
 | 对齐规范 | Chunk 绝对起点按 4 KiB 对齐；热点数组相对 Chunk 起点按 64 B 对齐；内存基址另行保证 |
@@ -97,13 +99,18 @@ Source 或 Mount 的任何实际 revision 变化，包括凭证与缓存策略�
 
 ### 1.4 Index meta JSON 与 TIDX 的职责
 
-每个逻辑索引有一个稳定的 index-meta.json 对象 key。该 JSON 同时保存已发布的
-manifest 和当前代引用，通过一次 CAS 原子替换完整内容。首版每个 Mount 对应一个
-逻辑索引：`index_id = MountPath::key_component()`，发布 key 为 Tarn 自有存储中的
-`_tarn/v1/indexes/<index_id>/index-meta.json`。构建与查询推导同一个 key，不需要
-给 Mount 增加索引引用。重建通过 CAS 更新这个 JSON 切换索引代，保持计划捕获的
-Mount revision 不变；同路径删除重建仍由 binding 区分。构建中的状态不写成当前
-可查询的半份 segment 清单。
+每个逻辑索引的发布入口是**一个不可变的 meta 版本链**：每个版本一个完整的
+index meta JSON 快照，通过原子创建下一个版本对象提交（与 catalog 每租户链
+同一协议；版本对象名是 `u64::MAX - version` 的 Lance V2 命名，升序 listing
+的第一个 key 就是 head）。index_id 来自 Mount 首次创建时系统铸造的写后不变
+身份（`MountEntity.index_id`，UUIDv7；删除重建更换身份），发布前缀为 Tarn
+自有存储中的 `_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`，
+key 由 `tarn-index::meta` 的共享 helper 推导，不需要给 Mount 增加索引引用。
+发布通过创建链的下一个版本切换索引代，保持计划捕获的 Mount revision 不变；
+同路径删除重建拿到新 index_id，旧链不再与新请求相关。构建中的状态不写成
+当前可查询的半份 segment 清单。（早期"稳定 index-meta.json + 覆盖式 CAS"
+的布局描述已过时；当前构建侧 `tarn-index-build::publish` 与查询侧都按版本
+链实现。）
 
 | 信息 | 权威位置 | 原因 |
 | --- | --- | --- |
@@ -217,10 +224,11 @@ cluster_routing = null；仍明确记录文件覆盖，查询只执行声明的�
 empty_segment_ordinals 必须互不相交且恰好覆盖 [0,S)。
 
 所有被引用的共享参数和 segment 完成写入及验证，内联路由也通过验证后才能
-CAS 更新 JSON；零行代
+提交链的下一个版本；零行代
 遵循上述 null 产物规则。读者每次查询只读取并固定一份
-完整 JSON，以它决定全部 segment 和补扫集合。CAS 的预期版本来自存储端的 ETag
-或等价条件写令牌；JSON 字段本身不能代替条件写。发布、冲突及旧代保留见第 9.4 节。
+完整 JSON，以它决定全部 segment 和补扫集合。版本的提交条件是链槽位上的
+原子创建（`create_new`），不依赖 JSON 字段本身。发布、冲突及旧代保留见
+第 9.4 节。
 
 ### 1.5 参数化规划与载荷预算
 
@@ -1173,7 +1181,8 @@ buffer 借给调用方。默认 Bytes 解码会分配并读取，磁盘命中不
 
 1. 发布目标固定 source_name/source_revision、mount_path/mount_revision、源快照、
    schema、删除可见性、索引配置及完整文件覆盖。
-   发布使用构建开始前读取的 index-meta.json ETag/revision；首次创建确认对象不存在。
+   发布条件是链槽位上的原子创建：首次发布创建版本 1（槽位必须为空），替换发布
+   使用计划捕获时记录的链头版本的下一槽位；条件永不刷新。
 2. 每个 TIDX 对象完成 Prefix、Chunks、Metadata Sections、Footer 和 Trailer
    的写入，并通过计数、覆盖、身份、长度、CRC 和结构验证。被引用的共享参数产物也
    完成上传和验证；零行代按第 1.4 节省略它。验证内联路由和完整非空/空 ordinal
@@ -1223,7 +1232,7 @@ JSON 的原子替换不是多对象事务，因此所有引用对象必须先完
 | NVMe 缓存损坏或 Payload CRC 校验失败 | 丢弃缓存条目，回源并重新校验；源数据仍不合法时按源索引损坏处理 |
 | 合法 Chunk 超出缓存策略上限或被缓存拒绝入盘 | 绕过缓存，在执行器资源上限内读取；不视为索引损坏 |
 | 必需 training、内联路由、选中簇条目或远端 .tidx 缺失、损坏、截断或不一致 | 丢弃本次混合索引/扫描的全部候选并扫描完整固定快照；无法扫描时明确报错 |
-| index-meta.json 条件发布失败 | 保留当前发布代，不盲目覆盖；重新核对配置、快照和覆盖后再决定重试 |
+| 链槽位的条件创建失败（已有人提交） | 保留当前发布代，不盲目覆盖；重新核对配置、快照和覆盖后再决定重试 |
 | 构建检查发现 Source/Mount revision 改变或记录缺失、删除、重建 | 构建结束为 invalidated；其未发布工作不得复用或发布，按构建清理规则回收 |
 | 构建无法读取当前 Source/Mount 记录 | 重试或报错；不可用状态既不算匹配，也不算确认失效 |
 | 源 Parquet 无法读取或删除语义不受支持 | 返回显式错误，不报告成功的空结果 |

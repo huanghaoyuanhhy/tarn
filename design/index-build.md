@@ -24,11 +24,17 @@ upload and remote readback, per-ordinal completion records, and the frozen
 output list. The single-process Driver advances all of it with revision
 gates, cooperative cancellation and record-driven recovery, exposed through
 `tarn index-build` / `tarn index-resume`. Stage 4 (2026-11) landed the
-generation-wide validation and the CAS publication: the exact per-row
+generation-wide validation and the version-chain publication: the exact per-row
 source identity audit (`audit`), the published index-meta record with the
-publish intent/result pair (`meta`), and the one-conditional-write
-publication protocol with its reconciliation rules (`publish`). The phase
-table below marks what landed.
+publish intent/result pair (`meta`), and the atomically-create-the-next-version
+publication protocol with its reconciliation rules (`publish`). Stage 5
+(2026-11) landed the ANN query integration ([search design](search.md) §14):
+the query side discovers and pins the chain head under
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`, and binding
+validation, bounded TIDX range reads, RaBitQ candidates, original-vector
+rerank, the supplement merge and request-level fallback all run through the
+query crate's own seams, reading no `completed-outputs.json` or other build
+records. The phase table below marks what landed.
 
 ## 1. Scope and decisions
 
@@ -70,7 +76,7 @@ behavior of the existing RaBitQ primitive.
 
 | Unit | Purpose and identity |
 | --- | --- |
-| Logical index | Stable `index_id` and `index-meta.json` publication key |
+| Logical index | Write-once `index_id` (minted at the Mount's first creation) and its meta version chain |
 | Build | Saved plan, accepted manifests, completion records, and progress |
 | Generation | `index_generation`: one fixed input, configuration, and publication |
 | Index parameters | `training_id`: immutable actual centroids, rotation, preprocessing, and algorithm contracts |
@@ -104,7 +110,7 @@ Stage 2  scan/project/encode once; spill by static segment ordinal
 Stage 3  S logical Reduce tasks read accepted spills
          -> bounded merge by cluster; build dictionaries and Chunks
          -> validate/upload one immutable TIDX per nonempty partition
-Stage 4  validate complete coverage and outputs; CAS index-meta.json
+Stage 4  validate complete coverage and outputs; commit the meta chain's next version
          -> reclaim staging only after consumers no longer need it
 ```
 
@@ -176,13 +182,16 @@ stages reuse:
 
 ## 4. Resolve once and save the plan
 
-The first implementation derives `index_id = MountPath::key_component()` and the
-stable publication key `_tarn/v1/indexes/<index_id>/index-meta.json`, shared by
-build and query. No Mount update is needed to attach the index. Until a generation
-is published, queries use the scan path. Building and publishing leave the Mount
+`index_id` comes from the write-once identity minted by the system at the
+Mount's first creation (`MountEntity.index_id`, a UUIDv7); the publication
+entry is that index's immutable meta version chain
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`, derived through
+the shared helpers in `tarn-index::meta`. Build and query consume the same key
+vocabulary. No Mount update is needed to attach the index. Until a version is
+published, queries use the scan path. Building and publishing leave the Mount
 unchanged so that attaching or switching generations cannot invalidate the saved
-`mount_revision`; the binding distinguishes deletion and recreation at the same
-path.
+`mount_revision`; delete-and-recreate mints a new `index_id` whose chain the new
+requests consult (the binding's four revision fields stay the first gate).
 
 Resolve Mount, Source, table metadata, and the target snapshot once for the input
 plan. Save:

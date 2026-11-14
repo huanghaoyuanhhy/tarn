@@ -14,7 +14,9 @@ use tarn_core::mount::{
 };
 use tarn_core::query::{SearchMode, SearchQuery};
 use tarn_core::source::{SourceName, SourceSpec};
-use tarn_format_iceberg::fixtures::{DeleteShape, sample_table_with_deletes};
+use tarn_format_iceberg::fixtures::{
+    DeleteShape, sample_table_with_counts, sample_table_with_deletes,
+};
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
 use tarn_index_build::{
     BuildDriver, BuildState, DriverConfig, IndexBuildConfig, IndexBuildService,
@@ -39,7 +41,12 @@ async fn compose() -> (Catalog, MountService, DataPlane, ObjectStore) {
     (catalog, mounts, data_plane, store)
 }
 
-async fn register_mount(catalog: &Catalog, path: &str, metric: DistanceMetric) -> MountPath {
+async fn register_mount_with(
+    catalog: &Catalog,
+    path: &str,
+    metric: DistanceMetric,
+    dimension: usize,
+) -> MountPath {
     catalog
         .sources()
         .put(
@@ -56,7 +63,7 @@ async fn register_mount(catalog: &Catalog, path: &str, metric: DistanceMetric) -
         vector_schema: VectorSchema {
             column: "embedding".into(),
             metric,
-            dimension: 3,
+            dimension: u32::try_from(dimension).expect("dimension fits u32"),
         },
         id_column: Some("label".into()),
         cache_policy: CachePolicy {
@@ -199,7 +206,7 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
     let (catalog, mounts, data_plane, store) = compose().await;
     let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
 
     let service = SearchService::new(mounts.clone(), store.clone());
@@ -248,7 +255,7 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
     let (catalog, mounts, data_plane, store) = compose().await;
     let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     build_index(&catalog, &mounts, &data_plane, &path).await;
 
     let service = SearchService::new(mounts.clone(), store.clone());
@@ -307,7 +314,7 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
     let (catalog, mounts, data_plane, store) = compose().await;
     let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
 
     // Publish a second head version whose segment object is missing. The
@@ -376,7 +383,7 @@ async fn parameter_validation_precedes_the_index_plane() {
     let (catalog, mounts, data_plane, store) = compose().await;
     let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     build_index(&catalog, &mounts, &data_plane, &path).await;
 
     let service = SearchService::new(mounts.clone(), store.clone());
@@ -398,7 +405,7 @@ async fn parameter_validation_precedes_the_index_plane() {
 
     // A valid table with no published chain cannot bypass validation
     // either: a second mount over the same table has its own empty chain.
-    let plain = register_mount(&catalog, "/plain", DistanceMetric::Cosine).await;
+    let plain = register_mount_with(&catalog, "/plain", DistanceMetric::Cosine, 3).await;
     let mut request = query(&[1.0, 0.0, 0.0], 3, None);
     request.ann = Some(tarn_core::query::AnnParams {
         nprobe: None,
@@ -431,13 +438,13 @@ async fn a_recreated_mount_does_not_inherit_the_old_generation() {
     let (catalog, mounts, data_plane, store) = compose().await;
     let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     build_index(&catalog, &mounts, &data_plane, &path).await;
     let first_index_id = mount_entity(&catalog, &path).await.index_id;
 
     // Delete and recreate: same path, same spec, new revision and index id.
     catalog.mounts().delete(&path, unix_now()).await.unwrap();
-    let recreated = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let recreated = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     assert_eq!(recreated, path);
     let second_index_id = mount_entity(&catalog, &path).await.index_id;
     assert_ne!(
@@ -493,7 +500,7 @@ async fn the_ann_response_matches_the_published_coverage() {
         .await
         .unwrap();
 
-    let path = register_mount(&catalog, "/vectors", DistanceMetric::Cosine).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
     let indexed_rows = published_indexed_rows(&store, &catalog, &path).await;
 
@@ -513,4 +520,218 @@ async fn the_ann_response_matches_the_published_coverage() {
     let exact = service.search(&path, &exact_request).await.unwrap();
     assert_eq!(exact.returned_hits as u64, indexed_rows);
     assert_eq!(hit_ids(&ann), hit_ids(&exact));
+}
+
+/// Recall against the exact-scan oracle over a larger real generation
+/// (search design §12: recall is verified separately, and the oracle is
+/// explicitly `exact`). A clustered dataset is built through the real
+/// driver, published through the chain, and the same random queries run
+/// with mode=exact (the oracle) and mode=auto across probe budgets; the
+/// harness reports recall@k and the ANN counters per budget. Run with
+/// `--nocapture` to see the table.
+#[tokio::test]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)] // recall arithmetic over small counters
+#[allow(clippy::too_many_lines)] // one recall sweep, spelled as a table
+async fn recall_against_the_exact_oracle() {
+    const ROWS: usize = 2000;
+    const BLOBS: usize = 16;
+    const DIM: usize = 32;
+    const QUERIES: usize = 40;
+    const TOP_K: usize = 10;
+
+    let mut rng = Rng(0x5EED_2026_1114);
+    let mut centers = Vec::with_capacity(BLOBS);
+    for _ in 0..BLOBS {
+        let mut center = Vec::with_capacity(DIM);
+        for _ in 0..DIM {
+            center.push(rng.unit());
+        }
+        centers.push(normalize(center));
+    }
+    let mut vectors = Vec::with_capacity(ROWS);
+    for row in 0..ROWS {
+        let center = &centers[row % BLOBS];
+        let mut vector = Vec::with_capacity(DIM);
+        for &value in center {
+            vector.push(value + rng.unit() * 0.08);
+        }
+        vectors.push(normalize(vector));
+    }
+    let ids: Vec<i64> = (0..ROWS).map(|row| 1000 + row as i64).collect();
+
+    let (catalog, mounts, data_plane, store) = compose().await;
+    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    sample_table_with_counts(tarn_format_iceberg::fixtures::DataFileDeclarations {
+        record_count: u64::try_from(ROWS).expect("rows fit u64"),
+        file_size_in_bytes: 512 * 1024,
+        id_bounds: (1000, 1000 + i64::try_from(ROWS).expect("rows fit i64") - 1),
+        label_nulls: 0,
+    })
+    .await
+    .seed(&source_store)
+    .await;
+    let fixture = ParquetFixture {
+        columns: vec![FixtureColumn {
+            id: 1,
+            name: "id".into(),
+            values: ScalarValues::Int64(ids.iter().map(|id| Some(*id)).collect()),
+            nullable: false,
+        }],
+        vector: Some(FixtureVector {
+            id: 3,
+            name: "embedding".into(),
+            rows: vectors
+                .iter()
+                .map(|vector| Some(vector.iter().map(|value| Some(*value)).collect::<Vec<_>>()))
+                .collect(),
+        }),
+        row_groups: vec![500, 500, 500, 500],
+        ..ParquetFixture::default()
+    };
+    source_store
+        .create_new("table/data/part-a.parquet", &fixture.write())
+        .await
+        .unwrap();
+
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, DIM).await;
+    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), data_plane.clone());
+    let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
+    let outcome = driver
+        .run(
+            &path,
+            IndexBuildConfig {
+                num_clusters: 256,
+                num_segments: 2,
+                training_seed: 0,
+                segment_target_bytes: 64 * 1024 * 1024,
+                max_segments: 8,
+                chunk_payload_target_bytes: 1024 * 1024,
+            },
+        )
+        .await
+        .expect("the build completes");
+    let (actual_k, actual_s) = match &outcome.state {
+        BuildState::Published { actual_routing, .. } => actual_routing.unwrap_or((0, 0)),
+        other => panic!("expected a published build, got {other:?}"),
+    };
+    println!(
+        "published generation {} (K={actual_k}, S={actual_s})",
+        outcome.index_generation
+    );
+
+    let search = SearchService::new(mounts.clone(), store.clone());
+
+    // Independent queries: one random blob member per query, perturbed.
+    let queries: Vec<Vec<f32>> = (0..QUERIES)
+        .map(|_| {
+            let center = &centers[rng.below(BLOBS)];
+            let mut vector = Vec::with_capacity(DIM);
+            for &value in center {
+                vector.push(value + rng.unit() * 0.08);
+            }
+            normalize(vector)
+        })
+        .collect();
+
+    // The oracle: explicit exact mode, same queries; it must run as a scan.
+    let mut oracle_hits = Vec::with_capacity(QUERIES);
+    for query in &queries {
+        let mut request = query_of(query, TOP_K);
+        request.mode = Some(SearchMode::Exact);
+        let response = search.search(&path, &request).await.unwrap();
+        assert_eq!(response.execution, tarn_query::Execution::Scan);
+        oracle_hits.push(hit_ids(&response));
+    }
+
+    println!(
+        "\n{:>7} {:>6} {:>8} {:>8} {:>8} {:>10} {:>10} {:>10}",
+        "nprobe", "R", "recall", "hits", "chunks", "scored", "idx GETs", "idx bytes"
+    );
+    for nprobe in [1usize, 4, 16, 64] {
+        for candidate_limit in [64usize, 512] {
+            let mut recall_sum = 0.0_f64;
+            let mut hits_sum = 0.0_f64;
+            let mut chunks = 0;
+            let mut scored = 0;
+            let mut gets = 0;
+            let mut bytes = 0;
+            for (query, truth) in queries.iter().zip(&oracle_hits) {
+                let mut request = query_of(query, TOP_K);
+                request.ann = Some(tarn_core::query::AnnParams {
+                    nprobe: Some(std::num::NonZeroUsize::new(nprobe).unwrap()),
+                    candidate_limit: Some(std::num::NonZeroUsize::new(candidate_limit).unwrap()),
+                });
+                let response = search.search(&path, &request).await.unwrap();
+                let ann = response.ann.as_ref().expect("auto reports ann counters");
+                chunks += ann.chunks_read;
+                scored += ann.rows_scored;
+                gets += response.index_io.object_gets + response.index_io.range_gets;
+                bytes += response.index_io.bytes_read;
+                hits_sum += response.returned_hits as f64;
+                let found = truth
+                    .iter()
+                    .take(TOP_K)
+                    .filter(|expected| response.hits.iter().any(|hit| hit.id == expected.as_str()))
+                    .count();
+                recall_sum += found as f64 / truth.len().min(TOP_K) as f64;
+            }
+            let runs = QUERIES as f64;
+            println!(
+                "{nprobe:>7} {candidate_limit:>6} {:>8.3} {:>8.1} {:>8.1} {:>10.1} {gets:>10} {bytes:>10}",
+                recall_sum / runs,
+                hits_sum / runs,
+                chunks as f64 / runs,
+                scored as f64 / runs,
+            );
+        }
+    }
+    println!(
+        "\nrecall = |ANN top-{TOP_K} ∩ exact top-{TOP_K}| / {TOP_K}, averaged over \
+         {QUERIES} queries; the oracle runs with mode=exact and never reads the index."
+    );
+}
+
+/// A query over the recall harness's schema with no mode or ann yet.
+fn query_of(vector: &[f32], top_k: usize) -> SearchQuery {
+    SearchQuery {
+        vector: vector.to_vec(),
+        top_k: std::num::NonZeroUsize::new(top_k).unwrap(),
+        filter: None,
+        columns: Vec::new(),
+        mode: None,
+        ann: None,
+    }
+}
+
+fn normalize(mut vector: Vec<f32>) -> Vec<f32> {
+    let norm = vector.iter().map(|value| value * value).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for value in &mut vector {
+            *value /= norm;
+        }
+    }
+    vector
+}
+
+/// A deterministic splitmix64 so the dataset and queries are reproducible.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    #[allow(clippy::cast_precision_loss)] // 24-bit integer -> f32 is exact
+    fn unit(&mut self) -> f32 {
+        // [-1, 1) from the top 24 bits.
+        ((self.next() >> 40) as f32 / (1 << 24) as f32) * 2.0 - 1.0
+    }
+
+    fn below(&mut self, bound: usize) -> usize {
+        usize::try_from(self.next() % bound as u64).unwrap_or(0)
+    }
 }

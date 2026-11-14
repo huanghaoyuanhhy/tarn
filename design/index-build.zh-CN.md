@@ -16,9 +16,13 @@ spill 持久化、逐 task 的成功 attempt 选择，以及供 Reduce 绑定的
 不可变 TIDX 与显式空结果、有界上传与远端回读校验、逐 ordinal 完成记录，以及
 冻结的输出清单。单进程 Driver 以 revision 门禁、协作取消与记录驱动恢复推进全部
 阶段，通过 `tarn index-build` / `tarn index-resume` 暴露。Stage 4（2026-11）落地
-整代校验与 CAS 发布：精确的逐行源身份审计（`audit`）、发布用 index-meta 记录及
-publish intent/result 记录对（`meta`）、以及单条件写发布协议与其核对规则
-（`publish`）。下表分期标注了已落地内容。
+整代校验与版本链发布：精确的逐行源身份审计（`audit`）、发布用 index-meta 记录及
+publish intent/result 记录对（`meta`）、以及原子创建链下一版本的发布协议与其核对
+规则（`publish`）。Stage 5（2026-11）落地 ANN 查询接入（[search 设计](search.zh-CN.md)
+§14）：查询侧按 `_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`
+版本链发现并固定 head，绑定校验、有界 TIDX 范围读取、RaBitQ 候选、原向量精排、
+补扫归并与请求级回退全部走查询 crate 自己的接缝，不读取 `completed-outputs.json`
+或其他构建记录。下表分期标注了已落地内容。
 
 ## 1 范围与决策
 
@@ -52,7 +56,7 @@ Map 扫描并编码源文件一次，持久化分区 spill，再由独立 Reduce
 
 | 单位 | 职责与身份 |
 | --- | --- |
-| 逻辑索引 | 稳定的 `index_id` 和 `index-meta.json` 发布 key |
+| 逻辑索引 | 写后不变的 `index_id`（Mount 首次创建时铸造）及其 meta 版本链 |
 | Build | 已保存计划、接受清单、完成记录与进度 |
 | Generation | `index_generation`：固定输入、配置与一次完整发布 |
 | 索引参数 | `training_id`：不可变的实际质心、旋转、预处理与算法契约 |
@@ -83,15 +87,16 @@ Stage 2  一次全量扫描、投影、编码，按静态 ordinal Spill
 Stage 3  S 个逻辑 Reduce task 读取已接受 Spill
          → 按簇有界归并，生成字典与 Chunks
          → 每个非空分区校验并上传一个不可变 TIDX
-Stage 4  校验完整覆盖及产物，CAS index-meta.json
+Stage 4  校验完整覆盖及产物，提交 meta 版本链的下一版本
          → 所有消费者不再需要暂存后安全回收
 ```
 
-以下是对象布局示意，不是已冻结的 key API：
+以下是对象布局示意，不是已冻结的 key API；meta 走 tenants 前缀下的
+版本链（§4），发布对象只有各版本的 JSON 快照：
 
 ```text
-indexes/<index_id>/
-  index-meta.json
+tenants/<tenant>/indexes/<index_id>/meta/versions/
+  <u64::MAX - version，零填充 20 位>.json
   builds/<build_id>/
     plan.json
     status.json
@@ -140,10 +145,14 @@ tidx_staging/<index_generation>/
 
 ## 4 一次解析并保存计划
 
-首版推导 `index_id = MountPath::key_component()`，构建与查询共用稳定的发布 key
-`_tarn/v1/indexes/<index_id>/index-meta.json`，不需要修改 Mount 来挂接索引。
-尚无已发布 generation 时查询走扫描路径。构建与发布保持 Mount 不变，避免挂接或
-切代使已保存的 `mount_revision` 失效；同路径删除重建由 binding 区分。
+`index_id` 来自 Mount 首次创建时系统铸造的写后不变身份（`MountEntity.index_id`，
+UUIDv7），发布入口是该 index 的不可变 meta 版本链
+`_tarn/v1/tenants/<tenant>/indexes/<index_id>/meta/versions/`，由
+`tarn-index::meta` 的共享 helper 推导；构建与查询消费同一套 key 词汇，不需要
+修改 Mount 来挂接索引。尚无已发布版本时查询走扫描路径。构建与发布保持 Mount
+不变，避免挂接或切代使已保存的 `mount_revision` 失效；同路径删除重建会铸造新
+`index_id`，旧链自然不再与新请求相关（binding 的四个 revision 字段仍是第一道
+闸）。
 
 为输入计划解析一次 Mount、Source、表元数据和目标快照，保存：
 
