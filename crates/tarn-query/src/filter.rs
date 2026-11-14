@@ -787,10 +787,10 @@ fn pack_hits(hits: &[bool; 64]) -> u64 {
 }
 
 /// The row-by-row evaluator that preceded the typed kernels, kept verbatim as
-/// the differential oracle for the kernel tests and as the "before" arm of
-/// the filter benchmark: same three-valued logic, one row at a time through
-/// the single-value accessors. Never compiled into production builds.
-#[cfg(any(test, feature = "test-eval-reference"))]
+/// the differential oracle for the kernel tests: same three-valued logic, one
+/// row at a time through the single-value accessors. Never compiled into
+/// production builds.
+#[cfg(test)]
 #[doc(hidden)]
 pub mod reference {
     use super::{CompiledFilter, LiteralValue};

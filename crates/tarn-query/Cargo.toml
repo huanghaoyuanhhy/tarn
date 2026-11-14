@@ -17,7 +17,6 @@ tracing = "0.1"
 # Compiles the retired row-by-row evaluator as filter::reference for the
 # differential tests and the before/after filter benchmark. Test-only; the
 # production build never enables it.
-test-eval-reference = []
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
