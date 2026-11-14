@@ -170,11 +170,18 @@ mod tests {
         (0..dim).map(|i| ((i % 11) as f32) - 5.0).collect()
     }
 
+    /// A second, different vector: comparing the fixture against itself
+    /// would zero out every L2 difference (kernel and oracle both see
+    /// `a - a`), letting a dropped square or a dropped tail pass.
+    fn offset_fixture(dim: usize) -> Vec<f32> {
+        (0..dim).map(|i| ((i % 7) as f32) - 3.0).collect()
+    }
+
     #[test]
     fn every_kernel_matches_the_scalar_oracle() {
         for dim in [1, 3, 4, 7, 8, 63, 64, 100, 768] {
             let a = fixture(dim);
-            let b = fixture(dim);
+            let b = offset_fixture(dim);
             let tolerance = 1e-3 * dim as f32;
             assert!(
                 (dot_product(&a, &b) - naive_dot(&a, &b)).abs() <= tolerance,
