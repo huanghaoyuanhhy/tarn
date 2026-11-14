@@ -59,6 +59,7 @@ use tarn_index::training::{Training, TrainingSpec};
 
 use crate::rng::SplitMix64;
 use crate::sampling::SampleOutcome;
+use crate::stage::elapsed_ms;
 
 /// The trainer implementation this module freezes, recorded in diagnostics.
 pub const TRAINER_ALGORITHM: &str = "LLOYDS_V1";
@@ -607,12 +608,6 @@ fn cluster_size_summary(sizes: &[usize]) -> serde_json::Value {
         "max": at(last),
         "zero": sorted.iter().filter(|&&size| size == 0).count(),
     })
-}
-
-/// Milliseconds since `started`, saturating instead of wrapping: a log
-/// field, never a budget.
-fn elapsed_ms(started: std::time::Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Perturbation applied to a split pair, FAISS's own constant: "a bit above

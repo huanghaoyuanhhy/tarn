@@ -80,6 +80,12 @@ pub fn training_artifact_key(
 /// from the shared helper so call sites share the same clock convention.
 pub(crate) use tarn_core::clock::unix_now;
 
+/// Milliseconds since `started`, saturating instead of wrapping: a log
+/// field, never a budget.
+pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 #[must_use]
 pub fn status_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
     format!("{}status.json", staging_prefix(tenant, index_id, plan_id))

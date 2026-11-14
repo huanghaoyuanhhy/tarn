@@ -62,7 +62,8 @@ use crate::sampling::{SampleBudget, SampleError, sample_vectors};
 use crate::stage::{
     BuildStatus, STATUS_SCHEMA_VERSION, SampleSummary, StageCheckpoint, StageStop,
     TRAINING_RECORD_SCHEMA_VERSION, TrainingAttemptSuccess, TrainingOutcome, TrainingRecord,
-    status_key, training_artifact_key, training_record_key, training_results_prefix, unix_now,
+    elapsed_ms, status_key, training_artifact_key, training_record_key, training_results_prefix,
+    unix_now,
 };
 use crate::train::train;
 
@@ -3024,12 +3025,6 @@ struct ReduceDispatchContext<'a> {
     next_attempt: HashMap<u32, u32>,
 }
 
-/// Milliseconds since `started`, saturating instead of wrapping: a log
-/// field, never a budget.
-fn elapsed_ms(started: std::time::Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 /// The segment summaries a frozen output list reports: one per nonempty
 /// ordinal, ascending.
 fn segments_of(outputs: &OutputsManifest) -> Vec<SegmentSummary> {
@@ -3057,7 +3052,10 @@ fn segments_of(outputs: &OutputsManifest) -> Vec<SegmentSummary> {
 
 /// The ordinals whose selected output is the explicit empty result: every
 /// ordinal of `[0, S)` that carries no segment. With a scan-only routing
-/// there are no ordinals at all.
+/// there are no ordinals at all. Cross-reference: the Publish-path status
+/// and the meta builder read the empty set straight from the output list's
+/// Empty entries instead, so a malformed output list cannot silently
+/// become a complement.
 fn outputs_empty_ordinals(segments: &[SegmentSummary], routing: Option<MapRouting>) -> Vec<u32> {
     let Some(routing) = routing else {
         return Vec::new();
