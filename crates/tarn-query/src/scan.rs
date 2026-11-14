@@ -466,3 +466,65 @@ fn check_dimension(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// `acquire(0)` still holds one permit, so concurrent scanners cannot
+    /// double-book the byte budget through zero-sized fetches.
+    #[tokio::test]
+    async fn zero_byte_acquires_hold_one_permit() {
+        let limiter = ByteLimiter::new(2);
+        let zero = limiter.acquire(0).await.unwrap();
+        // One permit is taken; one more fits, the third blocks.
+        let one = tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1))
+            .await
+            .expect("one permit remains");
+        tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1))
+            .await
+            .expect_err("the budget is exhausted");
+        drop((zero, one));
+        let _ = tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1))
+            .await
+            .expect("dropped permits free the budget");
+    }
+
+    /// A chunk larger than the capacity is capped instead of deadlocking:
+    /// the acquisition resolves with at most `capacity` permits.
+    #[tokio::test]
+    async fn oversized_acquires_cap_at_the_capacity() {
+        let limiter = ByteLimiter::new(100);
+        let permit = tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1_000))
+            .await
+            .expect("an oversized fetch caps at the capacity")
+            .unwrap();
+        // The capped grant holds the whole budget: nothing else fits.
+        tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1))
+            .await
+            .expect_err("the budget is exhausted");
+        drop(permit);
+    }
+
+    /// `new` clamps the budget to the semaphore's permit ceiling, so a huge
+    /// byte budget constructs without the semaphore's own panic and an
+    /// oversized acquisition resolves instead of deadlocking. (`acquire`
+    /// additionally caps a single grant at `u32::MAX`, so headroom remains.)
+    #[tokio::test]
+    async fn the_capacity_clamps_at_the_semaphore_maximum() {
+        // `Semaphore::new` itself panics above `MAX_PERMITS`; construction
+        // succeeding proves the clamp.
+        let limiter = ByteLimiter::new(usize::MAX);
+        let permit = tokio::time::timeout(Duration::from_millis(100), limiter.acquire(u64::MAX))
+            .await
+            .expect("a clamped budget grants its capacity")
+            .unwrap();
+        // The one-acquisition u32 cap leaves the rest of the budget live.
+        let _ = tokio::time::timeout(Duration::from_millis(20), limiter.acquire(1))
+            .await
+            .expect("the clamped grant does not exhaust the budget");
+        drop(permit);
+    }
+}

@@ -1432,6 +1432,12 @@ mod tests {
             let filter = cmp(0, op, LiteralValue::Int64(1));
             let mask = evaluate(&filter, &batch);
             assert!(!mask.any(), "{op:?} must not satisfy any row");
+            // The bare `!any()` above cannot tell UNKNOWN from all-FALSE.
+            // Negation distinguishes them: NOT UNKNOWN is still UNKNOWN
+            // (no row passes), while NOT all-FALSE would satisfy every
+            // row. The wrapper pins the UNKNOWN branch itself.
+            let negated = evaluate(&CompiledFilter::Not(Box::new(filter)), &batch);
+            assert!(!negated.any(), "NOT {op:?} must stay UNKNOWN, not go TRUE");
         }
     }
 

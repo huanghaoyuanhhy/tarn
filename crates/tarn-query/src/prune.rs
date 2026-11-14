@@ -473,6 +473,132 @@ mod tests {
         );
     }
 
+    /// The bool branch of the comparison evaluator, which the numeric and
+    /// string tests never reach.
+    #[test]
+    fn bool_bounds_evaluate_as_three_valued_logic() {
+        // Domain [false, true]: every bool literal may match.
+        let full = numeric_stats(json!(false), json!(true), 10);
+        for literal in [LiteralValue::Bool(true), LiteralValue::Bool(false)] {
+            assert_eq!(
+                evaluate_bounds(&cmp(CompareOp::Eq, literal), &full, 10),
+                PruneDecision::Scan
+            );
+        }
+
+        // All-true domain [true, true]: false can never match an Eq, and
+        // true can never match a Neq.
+        let all_true = numeric_stats(json!(true), json!(true), 10);
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Eq, LiteralValue::Bool(false)),
+                &all_true,
+                10
+            ),
+            PruneDecision::Prune
+        );
+        assert_eq!(
+            evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Bool(true)), &all_true, 10),
+            PruneDecision::Scan
+        );
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Bool(false)),
+                &all_true,
+                10
+            ),
+            PruneDecision::Prune
+        );
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Bool(true)),
+                &all_true,
+                10
+            ),
+            PruneDecision::Scan
+        );
+
+        // All-false domain [false, false]: true can never match an Eq.
+        let all_false = numeric_stats(json!(false), json!(false), 10);
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Eq, LiteralValue::Bool(true)),
+                &all_false,
+                10
+            ),
+            PruneDecision::Prune
+        );
+
+        // Numeric bounds are not bool bounds: a bool literal against them
+        // stays UNKNOWN, never a proof of impossibility.
+        let numeric = numeric_stats(json!(0), json!(1), 10);
+        assert_eq!(
+            evaluate_bounds(&cmp(CompareOp::Eq, LiteralValue::Bool(true)), &numeric, 10),
+            PruneDecision::Scan
+        );
+
+        // A null among the rows keeps Neq from proving anything.
+        let mut nulled = numeric_stats(json!(true), json!(true), 10);
+        nulled.stats.null_counts.insert(FieldId(1), 1);
+        assert_eq!(
+            evaluate_bounds(&cmp(CompareOp::Neq, LiteralValue::Bool(false)), &nulled, 10),
+            PruneDecision::Scan
+        );
+    }
+
+    /// The all-null early return in the `InList` evaluator: every element
+    /// comparison is UNKNOWN, so no row can satisfy the list and the row
+    /// group is prunable. Without the early return the element loop would
+    /// degrade to UNKNOWN and scan.
+    #[test]
+    fn an_in_list_over_all_null_rows_prunes() {
+        let file = FileStats {
+            stats: FileStatistics {
+                lower_bounds: [].into_iter().collect(),
+                upper_bounds: [].into_iter().collect(),
+                null_counts: [(FieldId(1), 10)].into_iter().collect(),
+            },
+        };
+        let list = CompiledFilter::InList {
+            slot: 0,
+            literals: vec![LiteralValue::Int64(5), LiteralValue::Int64(6)],
+        };
+        assert_eq!(evaluate_bounds(&list, &file, 10), PruneDecision::Prune);
+
+        // Any real row keeps the list scannable, even with bounds absent.
+        let file = FileStats {
+            stats: FileStatistics::default(),
+        };
+        assert_eq!(evaluate_bounds(&list, &file, 10), PruneDecision::Scan);
+    }
+
+    /// Integer bounds above `i64::MAX` travel through the `as_u64` branch and
+    /// widen by one ulp: the `f64` view of the bound 2^64 - 1 rounds to 2^64,
+    /// and a point domain would let `!= 2^64` prune a file whose real bound
+    /// (2^64 - 1) differs from the literal and could hold matching rows.
+    #[test]
+    fn u64_bounds_above_i64_max_widen_by_one_ulp() {
+        // u64::MAX as a JSON u64: not representable as f64 (ulp there is
+        // 4096), so the decision interval is (2^64 - 2048, 2^64 + 4096).
+        let file = numeric_stats(
+            json!(18_446_744_073_709_551_615_u64),
+            json!(18_446_744_073_709_551_615_u64),
+            10,
+        );
+        // The literal 2^64 is exactly representable: a point.
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(
+                    CompareOp::Neq,
+                    LiteralValue::Float64(1.844_674_407_370_955_2e19)
+                ),
+                &file,
+                10
+            ),
+            PruneDecision::Scan
+        );
+    }
+
     #[test]
     fn all_null_comparisons_prune_even_beneath_not() {
         let file = FileStats {

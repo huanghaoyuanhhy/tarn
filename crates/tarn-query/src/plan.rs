@@ -477,6 +477,19 @@ mod tests {
         }
     }
 
+    /// An int32 field rejects literals outside i32: the JSON number 3000000000
+    /// parses as i64 but overflows the column's declared type.
+    #[test]
+    fn int32_literals_outside_the_range_are_rejected() {
+        let source = source_of(vec![field(1, "port", DataType::Int32, true)], None);
+        let filter: Filter =
+            serde_json::from_str(r#"{"field": "port", "op": "eq", "value": 3000000000}"#)
+                .expect("comparison AST parses");
+        let err = plan(&source, &query(Some(filter), vec![])).unwrap_err();
+        assert!(matches!(err, SearchError::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("int32"), "{err}");
+    }
+
     #[test]
     fn id_columns_must_be_string_fields() {
         let source = source_of(vec![field(1, "n", DataType::Int64, false)], Some("n"));

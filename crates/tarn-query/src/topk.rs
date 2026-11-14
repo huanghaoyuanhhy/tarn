@@ -170,6 +170,26 @@ mod tests {
         );
     }
 
+    /// A full heap admits only candidates strictly better than its worst
+    /// entry: an equal score must not evict (the `>` in `offer`, not `>=`),
+    /// otherwise ties churn the heap on every equal candidate.
+    #[test]
+    fn an_equal_score_at_full_capacity_changes_nothing() {
+        let mut top = TopK::new(2);
+        top.offer(candidate(1.0, 0, 0));
+        top.offer(candidate(3.0, 0, 0));
+        // Equal to the current worst (1.0): rejected outright.
+        top.offer(candidate(1.0, 5, 9));
+        assert_eq!(top.len(), 2);
+        let best = top.into_sorted();
+        assert_eq!(
+            best.iter()
+                .map(|c| (c.score, c.file_idx, c.row))
+                .collect::<Vec<_>>(),
+            vec![(3.0, 0, 0), (1.0, 0, 0)]
+        );
+    }
+
     #[test]
     fn file_indices_name_only_the_admitted_files() {
         let mut top = TopK::new(1);
