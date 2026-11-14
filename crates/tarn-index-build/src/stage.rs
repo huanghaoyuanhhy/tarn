@@ -317,7 +317,7 @@ mod tests {
     fn plan_fixture() -> BuildPlanRecord {
         let generation = uuid::Uuid::new_v4().to_string();
         let plan_id = uuid::Uuid::new_v4().to_string();
-        let index_id = "idx".to_owned();
+        let index_id = "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned();
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
             tenant: "default".to_owned(),

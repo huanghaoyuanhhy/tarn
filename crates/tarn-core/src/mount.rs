@@ -1,16 +1,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::source::{InvalidName, SourceName};
-
-const KEY_COMPONENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -189,25 +182,6 @@ impl MountPath {
         &self.0
     }
 
-    /// Percent-encode the entire logical path into one object-key segment.
-    #[must_use]
-    pub fn key_component(&self) -> String {
-        utf8_percent_encode(self.as_str(), KEY_COMPONENT).to_string()
-    }
-
-    /// Rebuild a canonical path from its percent-encoded key component, the
-    /// inverse of [`MountPath::key_component`].
-    ///
-    /// # Errors
-    /// Returns `InvalidName::Mount` when the component is not valid UTF-8 or
-    /// does not decode to a canonical mount path.
-    pub fn from_key_component(component: &str) -> Result<Self, InvalidName> {
-        let decoded = percent_decode_str(component)
-            .decode_utf8()
-            .map_err(|_| InvalidName::Mount)?;
-        Self::new(decoded.into_owned())
-    }
-
     #[must_use]
     pub fn is_prefix_of(&self, other: &Self) -> bool {
         other
@@ -266,32 +240,6 @@ mod tests {
         let parent = MountPath::new("/finance").unwrap();
         assert!(parent.is_prefix_of(&MountPath::new("/finance/reports").unwrap()));
         assert!(!parent.is_prefix_of(&MountPath::new("/finances").unwrap()));
-    }
-
-    #[test]
-    fn catalog_key_component_cannot_create_segments() {
-        let path = MountPath::new("/finance/财务").unwrap();
-        assert_eq!(path.key_component(), "%2Ffinance%2F%E8%B4%A2%E5%8A%A1");
-    }
-
-    #[test]
-    fn key_components_round_trip_through_encoding() {
-        for path in ["/finance/reports", "/finance/reports/2025/财务"] {
-            let path = MountPath::new(path).unwrap();
-            assert_eq!(
-                MountPath::from_key_component(&path.key_component()).as_ref(),
-                Ok(&path)
-            );
-        }
-        // A component that decodes to a non-canonical path is rejected.
-        assert_eq!(
-            MountPath::from_key_component("%2Ffinance%2F%2E%2E%2Fsecrets"),
-            Err(InvalidName::Mount)
-        );
-        assert_eq!(
-            MountPath::from_key_component("%2F"),
-            Err(InvalidName::Mount)
-        );
     }
 
     #[test]

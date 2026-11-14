@@ -3165,8 +3165,8 @@ mod tests {
     use tarn_index::training::{Training, TrainingLimits};
     use tarn_storage::data_plane::DataPlane;
 
-    const INDEX: &str = "%2Ffinance%2Freports";
-    /// Vector dimension every fixture in this module uses.
+    /// A fixed minted-identity spelling for the persisted plan fixtures; the
+    /// key composition and `validate`'s UUID checks both consume it as-is.
     const DIMENSION: u32 = 3;
 
     #[derive(Clone)]
@@ -3501,7 +3501,7 @@ mod tests {
             tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
-            index_id: INDEX.to_owned(),
+            index_id: mount.index_id.clone(),
             binding: PlanBinding {
                 mount_path: "/finance/reports".to_owned(),
                 mount_revision: mount.revision.clone(),
@@ -3553,7 +3553,7 @@ mod tests {
         let bytes = serde_json::to_vec(&plan).unwrap();
         fixture
             .state_store()
-            .create_new(&plan_key("default", INDEX, &plan.plan_id), &bytes)
+            .create_new(&plan_key("default", &plan.index_id, &plan.plan_id), &bytes)
             .await
             .unwrap();
         plan
@@ -3652,26 +3652,35 @@ mod tests {
             .unwrap();
     }
 
-    async fn record_keys(fixture: &Fixture, plan_id: &str) -> Vec<String> {
+    async fn record_keys(fixture: &Fixture, plan: &BuildPlanRecord) -> Vec<String> {
         fixture
             .state_store()
-            .list(&training_results_prefix("default", INDEX, plan_id))
+            .list(&training_results_prefix(
+                "default",
+                &plan.index_id,
+                &plan.plan_id,
+            ))
             .await
             .unwrap()
     }
 
-    async fn map_record_keys(fixture: &Fixture, plan_id: &str, task: u32) -> Vec<String> {
+    async fn map_record_keys(fixture: &Fixture, plan: &BuildPlanRecord, task: u32) -> Vec<String> {
         fixture
             .state_store()
-            .list(&map_results_prefix("default", INDEX, plan_id, task))
+            .list(&map_results_prefix(
+                "default",
+                &plan.index_id,
+                &plan.plan_id,
+                task,
+            ))
             .await
             .unwrap()
     }
 
-    async fn manifest_ids(fixture: &Fixture, plan_id: &str) -> Vec<String> {
+    async fn manifest_ids(fixture: &Fixture, plan: &BuildPlanRecord) -> Vec<String> {
         fixture
             .state_store()
-            .list(&accepted_prefix("default", INDEX, plan_id))
+            .list(&accepted_prefix("default", &plan.index_id, &plan.plan_id))
             .await
             .unwrap()
     }
@@ -3685,7 +3694,7 @@ mod tests {
             .state_store()
             .read_plain(&accepted_manifest_key(
                 "default",
-                INDEX,
+                &plan.index_id,
                 &plan.plan_id,
                 manifest_id,
             ))
@@ -3733,7 +3742,12 @@ mod tests {
     ) -> (Training, String, MapRouting) {
         let bytes = fixture
             .state_store()
-            .read_plain(&training_record_key("default", INDEX, &plan.plan_id, 1))
+            .read_plain(&training_record_key(
+                "default",
+                &plan.index_id,
+                &plan.plan_id,
+                1,
+            ))
             .await
             .unwrap()
             .expect("training record persisted");
@@ -3909,7 +3923,9 @@ mod tests {
             .run(&mount_path(), build_config())
             .await
             .unwrap();
-        assert_eq!(outcome.index_id, INDEX);
+        // The captured identity is the mount's engine-minted system binding.
+        let mount = fixture.catalog.mounts().get(&mount_path()).await.unwrap();
+        assert_eq!(outcome.index_id, mount.index_id);
         let plan_view = captured_plan(&outcome);
         let BuildState::Published {
             created: _,
@@ -3948,7 +3964,7 @@ mod tests {
         // The manifest exists under the documented key and describes the
         // whole build: one task (one file), the ordinals exactly partitioned.
         let manifest = read_manifest(&fixture, &plan_view, &manifest_id).await;
-        assert_eq!(manifest.index_id, INDEX);
+        assert_eq!(manifest.index_id, plan_view.index_id);
         assert_eq!(manifest.training_id.as_deref(), Some(training_id.as_str()));
         assert_eq!(manifest.tasks.len(), 1);
         assert_eq!(manifest.indexed_files.len(), 1);
@@ -3978,19 +3994,21 @@ mod tests {
         // recovery re-derives.
         let record_bytes = fixture
             .state_store()
-            .read_plain(&training_record_key("default", INDEX, &outcome.plan_id, 1))
+            .read_plain(&training_record_key(
+                "default",
+                &outcome.index_id,
+                &outcome.plan_id,
+                1,
+            ))
             .await
             .unwrap()
             .expect("completion record persisted");
         let record: TrainingRecord = serde_json::from_slice(&record_bytes).unwrap();
         assert_eq!(record.sample, sample);
-        assert_eq!(
-            map_record_keys(&fixture, &outcome.plan_id, 0).await.len(),
-            1
-        );
+        assert_eq!(map_record_keys(&fixture, &plan_view, 0).await.len(), 1);
         let status_bytes = fixture
             .state_store()
-            .read_plain(&status_key("default", INDEX, &outcome.plan_id))
+            .read_plain(&status_key("default", &outcome.index_id, &outcome.plan_id))
             .await
             .unwrap()
             .expect("status persisted");
@@ -4068,7 +4086,7 @@ mod tests {
         capture_and_train(&fixture, &plan).await;
         let first = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4082,12 +4100,16 @@ mod tests {
         else {
             panic!("expected completion: {first:?}")
         };
-        let first_record_keys = map_record_keys(&fixture, &plan.plan_id, 0).await;
+        let first_record_keys = map_record_keys(&fixture, &plan, 0).await;
         // The output list is frozen at the documented key: one selected
         // output per ordinal, bound to the manifest and the training.
         let outputs_bytes = fixture
             .state_store()
-            .read_plain(&completed_outputs_key("default", INDEX, &plan.plan_id))
+            .read_plain(&completed_outputs_key(
+                "default",
+                &plan.index_id,
+                &plan.plan_id,
+            ))
             .await
             .unwrap()
             .expect("output list persisted");
@@ -4105,7 +4127,7 @@ mod tests {
 
         let second = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4121,16 +4143,17 @@ mod tests {
         assert_eq!(again, manifest_id);
         assert_eq!(again_id, id);
         assert_eq!(again_segments, segments);
-        assert_eq!(manifest_ids(&fixture, &plan.plan_id).await.len(), 1);
-        assert_eq!(
-            map_record_keys(&fixture, &plan.plan_id, 0).await,
-            first_record_keys
-        );
+        assert_eq!(manifest_ids(&fixture, &plan).await.len(), 1);
+        assert_eq!(map_record_keys(&fixture, &plan, 0).await, first_record_keys);
         assert_eq!(segment_objects(&fixture, &plan).await, segments_before);
         assert_eq!(
             fixture
                 .state_store()
-                .read_plain(&completed_outputs_key("default", INDEX, &plan.plan_id))
+                .read_plain(&completed_outputs_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id
+                ))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -4238,7 +4261,13 @@ mod tests {
         assert!(
             fixture
                 .state_store()
-                .read_plain(&reduce_record_key("default", INDEX, &plan.plan_id, 0, 1))
+                .read_plain(&reduce_record_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id,
+                    0,
+                    1
+                ))
                 .await
                 .unwrap()
                 .is_some()
@@ -4246,7 +4275,11 @@ mod tests {
         assert!(
             fixture
                 .state_store()
-                .read_plain(&completed_outputs_key("default", INDEX, &plan.plan_id))
+                .read_plain(&completed_outputs_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id
+                ))
                 .await
                 .unwrap()
                 .is_none()
@@ -4254,7 +4287,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4271,7 +4304,11 @@ mod tests {
         let outputs: OutputsManifest = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&completed_outputs_key("default", INDEX, &plan.plan_id))
+                .read_plain(&completed_outputs_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -4317,7 +4354,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4340,7 +4377,11 @@ mod tests {
         let outputs: OutputsManifest = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&completed_outputs_key("default", INDEX, &plan.plan_id))
+                .read_plain(&completed_outputs_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .unwrap(),
@@ -4368,7 +4409,7 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[8])], &[]).await;
         let first = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4380,7 +4421,7 @@ mod tests {
             panic!("expected completion: {first:?}")
         };
 
-        let key = completed_outputs_key("default", INDEX, &plan.plan_id);
+        let key = completed_outputs_key("default", &plan.index_id, &plan.plan_id);
         let mut outputs: OutputsManifest = serde_json::from_slice(
             &fixture
                 .state_store()
@@ -4401,7 +4442,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Failed { reason, .. } = outcome.state else {
@@ -4443,7 +4484,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4474,7 +4515,7 @@ mod tests {
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4515,7 +4556,11 @@ mod tests {
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &captured.record.plan_id)
+            .resume(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap();
         let BuildState::Invalidated { reason, stage } = resumed.state else {
@@ -4528,7 +4573,11 @@ mod tests {
         ));
         let status_bytes = fixture
             .state_store()
-            .read_plain(&status_key("default", INDEX, &captured.record.plan_id))
+            .read_plain(&status_key(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            ))
             .await
             .unwrap()
             .expect("status persisted");
@@ -4570,7 +4619,7 @@ mod tests {
             InvalidationReason::MountRevisionChanged { .. }
         ));
         assert_eq!(
-            record_keys(&fixture, &captured.record.plan_id).await,
+            record_keys(&fixture, &captured.record).await,
             Vec::<String>::new()
         );
     }
@@ -4585,7 +4634,7 @@ mod tests {
         fixture.driver.cancel();
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         assert!(
@@ -4593,7 +4642,7 @@ mod tests {
             "{resumed:?}"
         );
         assert_eq!(
-            map_record_keys(&fixture, &plan.plan_id, 0).await,
+            map_record_keys(&fixture, &plan, 0).await,
             Vec::<String>::new()
         );
     }
@@ -4623,7 +4672,11 @@ mod tests {
         );
         let driver = BuildDriver::new(fixture.catalog.clone(), service, config);
         let outcome = driver
-            .resume("default", INDEX, &captured.record.plan_id)
+            .resume(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap();
         let BuildState::Failed {
@@ -4635,7 +4688,7 @@ mod tests {
         assert!(reason.contains("budget"), "{reason}");
         assert_eq!(attempts, 3, "the whole retry budget was spent");
         assert_eq!(
-            record_keys(&fixture, &captured.record.plan_id).await,
+            record_keys(&fixture, &captured.record).await,
             Vec::<String>::new()
         );
     }
@@ -4692,7 +4745,12 @@ mod tests {
         assert_eq!(manifest.empty_ordinals, Vec::<u32>::new());
         let record_bytes = fixture
             .state_store()
-            .read_plain(&training_record_key("default", INDEX, &outcome.plan_id, 1))
+            .read_plain(&training_record_key(
+                "default",
+                &outcome.index_id,
+                &outcome.plan_id,
+                1,
+            ))
             .await
             .unwrap()
             .unwrap();
@@ -4729,11 +4787,11 @@ mod tests {
         let fixture = Fixture::new().await;
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         capture_and_train(&fixture, &plan).await;
-        let guard = acquire_drive_guard(INDEX, &plan.plan_id).unwrap();
-        let err = acquire_drive_guard(INDEX, &plan.plan_id).unwrap_err();
+        let guard = acquire_drive_guard(&plan.index_id, &plan.plan_id).unwrap();
+        let err = acquire_drive_guard(&plan.index_id, &plan.plan_id).unwrap_err();
         assert!(matches!(err, DriverError::AlreadyDriving(_)));
         drop(guard);
-        acquire_drive_guard(INDEX, &plan.plan_id).unwrap();
+        acquire_drive_guard(&plan.index_id, &plan.plan_id).unwrap();
     }
 
     async fn run_training_worker(
@@ -4782,7 +4840,7 @@ mod tests {
             .state_store()
             .read_plain(&map_record_key(
                 "default",
-                INDEX,
+                &plan.index_id,
                 &plan.plan_id,
                 task,
                 attempt,
@@ -4830,7 +4888,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -4953,7 +5011,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5035,7 +5093,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5164,11 +5222,11 @@ mod tests {
         run_map_worker(&fixture, &plan, task, 2, Arc::new(PassCheckpoint))
             .await
             .unwrap();
-        assert_eq!(map_record_keys(&fixture, &plan.plan_id, 0).await.len(), 2);
+        assert_eq!(map_record_keys(&fixture, &plan, 0).await.len(), 2);
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5222,12 +5280,12 @@ mod tests {
         .unwrap_err();
         assert!(matches!(result, StageStop::Failed(_)));
         assert_eq!(
-            map_record_keys(&fixture, &plan.plan_id, 0).await,
+            map_record_keys(&fixture, &plan, 0).await,
             Vec::<String>::new()
         );
         let staging = fixture
             .state_store()
-            .list(&format!("{}{INDEX}/", staging_root("default")))
+            .list(&format!("{}{}/", staging_root("default"), plan.index_id))
             .await
             .unwrap();
         assert!(
@@ -5237,7 +5295,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5257,7 +5315,7 @@ mod tests {
         // policy, never by acceptance.
         let staging = fixture
             .state_store()
-            .list(&format!("{}{INDEX}/", staging_root("default")))
+            .list(&format!("{}{}/", staging_root("default"), plan.index_id))
             .await
             .unwrap();
         assert!(
@@ -5288,7 +5346,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5307,7 +5365,7 @@ mod tests {
                 attempt: 1
             }]
         );
-        assert_eq!(map_record_keys(&fixture, &plan.plan_id, 0).await.len(), 1);
+        assert_eq!(map_record_keys(&fixture, &plan, 0).await.len(), 1);
     }
 
     /// A missing part behind a well-formed record refuses acceptance, and a
@@ -5339,7 +5397,7 @@ mod tests {
                 fallback_reason: None,
             }],
             spills: vec![SpillDescriptor {
-                key: spill_part_key("default", INDEX, &plan.plan_id, 0, 1, 0, 0),
+                key: spill_part_key("default", &plan.index_id, &plan.plan_id, 0, 1, 0, 0),
                 target_ordinal: 0,
                 part_id: 0,
                 record_count: 1,
@@ -5356,7 +5414,7 @@ mod tests {
         fixture
             .state_store()
             .create_new(
-                &map_record_key("default", INDEX, &plan.plan_id, 0, 1),
+                &map_record_key("default", &plan.index_id, &plan.plan_id, 0, 1),
                 &bytes,
             )
             .await
@@ -5364,7 +5422,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5414,7 +5472,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5464,7 +5522,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Invalidated { stage, .. } = outcome.state else {
@@ -5474,11 +5532,11 @@ mod tests {
         // the stage where the change was observed.
         assert_eq!(stage, "training");
         assert!(
-            manifest_ids(&fixture, &plan.plan_id).await.is_empty(),
+            manifest_ids(&fixture, &plan).await.is_empty(),
             "a late result must not be accepted into a manifest"
         );
         assert_eq!(
-            map_record_keys(&fixture, &plan.plan_id, 0).await.len(),
+            map_record_keys(&fixture, &plan, 0).await.len(),
             1,
             "the durable record stays; it is simply never accepted"
         );
@@ -5512,7 +5570,7 @@ mod tests {
         .await;
         assert!(matches!(result, Err(StageStop::Invalidated(_))));
         assert_eq!(
-            map_record_keys(&fixture, &plan.plan_id, 0).await,
+            map_record_keys(&fixture, &plan, 0).await,
             Vec::<String>::new()
         );
     }
@@ -5527,7 +5585,7 @@ mod tests {
         capture_and_train(&fixture, &plan).await;
         let first = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5540,7 +5598,7 @@ mod tests {
         };
 
         // Tamper with the winning record after the freeze.
-        let key = map_record_key("default", INDEX, &plan.plan_id, 0, 1);
+        let key = map_record_key("default", &plan.index_id, &plan.plan_id, 0, 1);
         let bytes = fixture
             .state_store()
             .read_plain(&key)
@@ -5558,7 +5616,7 @@ mod tests {
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Failed { reason, .. } = outcome.state else {
@@ -5566,7 +5624,7 @@ mod tests {
         };
         assert!(reason.contains("manifest failed validation"), "{reason}");
         assert_eq!(
-            manifest_ids(&fixture, &plan.plan_id).await.len(),
+            manifest_ids(&fixture, &plan).await.len(),
             1,
             "the frozen manifest is not replaced"
         );
@@ -5615,13 +5673,16 @@ mod tests {
         let bytes = serde_json::to_vec_pretty(&assignment).unwrap();
         fixture
             .state_store()
-            .create_new(&map_assignment_key("default", INDEX, &plan.plan_id), &bytes)
+            .create_new(
+                &map_assignment_key("default", &plan.index_id, &plan.plan_id),
+                &bytes,
+            )
             .await
             .unwrap();
 
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -5653,12 +5714,15 @@ mod tests {
         let bytes = serde_json::to_vec_pretty(&corrupt).unwrap();
         fixture
             .state_store()
-            .create_new(&map_assignment_key("default", INDEX, &plan.plan_id), &bytes)
+            .create_new(
+                &map_assignment_key("default", &plan.index_id, &plan.plan_id),
+                &bytes,
+            )
             .await
             .unwrap();
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Failed { reason, .. } = outcome.state else {
@@ -5758,7 +5822,7 @@ mod tests {
         // The meta exists, decodes, and validates against the plan and the
         // frozen routing.
         let plan = captured.record;
-        let meta_bytes = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let meta_bytes = meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
             .await
             .unwrap()
             .expect("the index meta was published");
@@ -5804,7 +5868,11 @@ mod tests {
         let intent: PublishIntent = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&publish_intent_key("default", INDEX, &plan.plan_id))
+                .read_plain(&publish_intent_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("intent persisted"),
@@ -5813,7 +5881,11 @@ mod tests {
         let result: PublishResult = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&publish_result_key("default", INDEX, &plan.plan_id))
+                .read_plain(&publish_result_key(
+                    "default",
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("result persisted"),
@@ -5849,7 +5921,7 @@ mod tests {
         let BuildState::Published { created: true, .. } = first.state else {
             panic!("expected a first publication: {:?}", first.state)
         };
-        let first_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let first_meta = meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
             .await
             .unwrap()
             .expect("meta published");
@@ -5861,10 +5933,10 @@ mod tests {
         );
         // The head the next build will capture: version 1, read before
         // anything replaces it.
-        let chain = index_meta_versions_prefix("default", INDEX);
+        let chain = index_meta_versions_prefix("default", &first.index_id);
         let first_head = index_meta_head_from_keys(
             "default",
-            INDEX,
+            &first.index_id,
             &fixture.state_store().list(&chain).await.unwrap(),
         )
         .expect("the first publication creates version 1");
@@ -5878,7 +5950,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = second.state else {
             panic!("expected a replacement: {:?}", second.state)
         };
-        let second_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let second_meta = meta_head_bytes(&fixture.state_store(), "default", &second.index_id)
             .await
             .unwrap()
             .expect("meta replaced");
@@ -5890,11 +5962,17 @@ mod tests {
         );
         assert_ne!(first.index_generation, second.index_generation);
         // The second plan's intent carries the captured head (the first
-        // meta's version), verbatim.
+        // meta's version), verbatim. Both builds share one index identity —
+        // the same minted id, since the mount was never recreated.
+        assert_eq!(first.index_id, second.index_id);
         let intent: PublishIntent = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&publish_intent_key("default", INDEX, &second.plan_id))
+                .read_plain(&publish_intent_key(
+                    "default",
+                    &second.index_id,
+                    &second.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("second intent"),
@@ -5915,20 +5993,28 @@ mod tests {
     #[tokio::test]
     async fn a_conflicting_build_preserves_the_winner() {
         let fixture = Fixture::new().await;
-        // A pre-existing meta both plans capture as their replace condition.
-        let seeded = b"{\"seeded\":true}".to_vec();
-        seed_meta(&fixture.state_store(), "default", INDEX, 1, &seeded).await;
 
         let mut first =
             persist_plan_at(&fixture, "table/data-a", &[TestFile::uniform(6, &[6])], &[]).await;
         let mut second =
             persist_plan_at(&fixture, "table/data-b", &[TestFile::uniform(6, &[6])], &[]).await;
+        // A pre-existing meta both plans capture as their replace condition —
+        // seeded under the identity both fixture plans carry.
+        let seeded = b"{\"seeded\":true}".to_vec();
+        seed_meta(
+            &fixture.state_store(),
+            "default",
+            &first.index_id,
+            1,
+            &seeded,
+        )
+        .await;
         for plan in [&mut first, &mut second] {
             plan.publish_condition = PublishCondition::Replace { base_version: 1 };
             let bytes = serde_json::to_vec(&*plan).unwrap();
             overwrite(
                 &fixture.state_store(),
-                &plan_key("default", INDEX, &plan.plan_id),
+                &plan_key("default", &plan.index_id, &plan.plan_id),
                 &bytes,
             )
             .await;
@@ -5936,20 +6022,20 @@ mod tests {
 
         let winner = fixture
             .driver
-            .resume("default", INDEX, &first.plan_id)
+            .resume("default", &first.index_id, &first.plan_id)
             .await
             .unwrap();
         let BuildState::Published { created: false, .. } = winner.state else {
             panic!("expected the winner to replace the seeded meta: {winner:?}")
         };
-        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
             .await
             .unwrap()
             .expect("winner meta");
 
         let loser = fixture
             .driver
-            .resume("default", INDEX, &second.plan_id)
+            .resume("default", &second.index_id, &second.plan_id)
             .await
             .unwrap();
         let BuildState::PublishConflict = loser.state else {
@@ -5957,7 +6043,7 @@ mod tests {
         };
         // The winner's meta is untouched.
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
                 .await
                 .unwrap()
                 .expect("winner meta survives"),
@@ -5967,7 +6053,11 @@ mod tests {
         let intent: PublishIntent = serde_json::from_slice(
             &fixture
                 .state_store()
-                .read_plain(&publish_intent_key("default", INDEX, &second.plan_id))
+                .read_plain(&publish_intent_key(
+                    "default",
+                    &second.index_id,
+                    &second.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("loser intent"),
@@ -5981,14 +6071,14 @@ mod tests {
         // history — and preserves the winner all the same.
         let again = fixture
             .driver
-            .resume("default", INDEX, &second.plan_id)
+            .resume("default", &second.index_id, &second.plan_id)
             .await
             .unwrap();
         let BuildState::PublishUnknown { .. } = again.state else {
             panic!("a repeated resume of a conflicted build cannot prove its history: {again:?}")
         };
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
                 .await
                 .unwrap()
                 .expect("winner meta survives the resume"),
@@ -6006,13 +6096,13 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { manifest_id, .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let published_meta = meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
             .await
             .unwrap()
             .expect("published meta");
@@ -6085,7 +6175,7 @@ mod tests {
                 .state_store()
                 .read_plain(&map_record_key(
                     "default",
-                    INDEX,
+                    &plan.index_id,
                     &plan.plan_id,
                     task_id,
                     attempt,
@@ -6102,7 +6192,7 @@ mod tests {
         }
         overwrite(
             &fixture.state_store(),
-            &map_record_key("default", INDEX, &plan.plan_id, task_id, attempt),
+            &map_record_key("default", &plan.index_id, &plan.plan_id, task_id, attempt),
             &serde_json::to_vec(&record).unwrap(),
         )
         .await;
@@ -6113,14 +6203,14 @@ mod tests {
         }
         overwrite(
             &fixture.state_store(),
-            &accepted_manifest_key("default", INDEX, &plan.plan_id, &manifest_id),
+            &accepted_manifest_key("default", &plan.index_id, &plan.plan_id, &manifest_id),
             &serde_json::to_vec(&manifest).unwrap(),
         )
         .await;
 
         let tampered = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Failed {
@@ -6138,7 +6228,7 @@ mod tests {
         // The published meta is preserved — validation never re-publishes
         // over a failed audit.
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6154,13 +6244,13 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { segments, .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let published_meta = meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
             .await
             .unwrap()
             .expect("published meta");
@@ -6174,7 +6264,7 @@ mod tests {
 
         let tampered = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         // The frozen output list's recovery verification (the reduce
@@ -6189,7 +6279,7 @@ mod tests {
             "corruption fails the frozen output recheck: {reason}"
         );
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6207,7 +6297,7 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(8, &[4, 4])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { segments, .. } = outcome.state else {
@@ -6239,7 +6329,7 @@ mod tests {
 
         let tampered = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Failed { stage, reason, .. } = tampered.state else {
@@ -6259,13 +6349,13 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { .. } = outcome.state else {
             panic!("expected a published build: {outcome:?}")
         };
-        let published_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let published_meta = meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
             .await
             .unwrap()
             .expect("published meta");
@@ -6281,7 +6371,7 @@ mod tests {
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Invalidated { reason, .. } = resumed.state else {
@@ -6292,7 +6382,7 @@ mod tests {
             "{reason}"
         );
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
                 .await
                 .unwrap()
                 .expect("meta preserved"),
@@ -6308,7 +6398,7 @@ mod tests {
         let plan = persist_plan(&fixture, &[], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published {
@@ -6320,7 +6410,7 @@ mod tests {
             panic!("expected a scan-only publication: {outcome:?}")
         };
         let meta: IndexMeta = serde_json::from_slice(
-            &meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            &meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
                 .await
                 .unwrap()
                 .expect("published meta"),
@@ -6347,24 +6437,24 @@ mod tests {
         let plan = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { created: true, .. } = outcome.state else {
             panic!("expected a first publication: {outcome:?}")
         };
-        let published_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let published_meta = meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
             .await
             .unwrap()
             .expect("published meta");
 
         // The crash: the result record never made it to disk.
-        let result_path = root.join(publish_result_key("default", INDEX, &plan.plan_id));
+        let result_path = root.join(publish_result_key("default", &plan.index_id, &plan.plan_id));
         std::fs::remove_file(&result_path).expect("the fs store keeps objects as files");
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &plan.plan_id)
+            .resume("default", &plan.index_id, &plan.plan_id)
             .await
             .unwrap();
         let BuildState::Published { created: true, .. } = resumed.state else {
@@ -6372,7 +6462,7 @@ mod tests {
         };
         // The meta was never rewritten, and the result record is back.
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &plan.index_id)
                 .await
                 .unwrap()
                 .expect("meta unchanged"),
@@ -6401,7 +6491,7 @@ mod tests {
         let first = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &first.plan_id)
+            .resume("default", &first.index_id, &first.plan_id)
             .await
             .unwrap();
         let BuildState::Published { created: true, .. } = outcome.state else {
@@ -6409,8 +6499,12 @@ mod tests {
         };
 
         // The winner's result record is lost, then a newer build wins.
-        std::fs::remove_file(root.join(publish_result_key("default", INDEX, &first.plan_id)))
-            .expect("result record is a file");
+        std::fs::remove_file(root.join(publish_result_key(
+            "default",
+            &first.index_id,
+            &first.plan_id,
+        )))
+        .expect("result record is a file");
         let successor = fixture
             .driver
             .run(&mount_path(), build_config())
@@ -6419,7 +6513,7 @@ mod tests {
         let BuildState::Published { created: false, .. } = successor.state else {
             panic!("expected the successor to replace: {:?}", successor.state)
         };
-        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
             .await
             .unwrap()
             .expect("successor meta");
@@ -6432,7 +6526,7 @@ mod tests {
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &first.plan_id)
+            .resume("default", &first.index_id, &first.plan_id)
             .await
             .unwrap();
         let BuildState::PublishUnknown { detail } = resumed.state else {
@@ -6441,7 +6535,7 @@ mod tests {
         assert_ne!(detail, "");
         // The winner is preserved, byte for byte.
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
                 .await
                 .unwrap()
                 .expect("winner meta"),
@@ -6469,7 +6563,7 @@ mod tests {
         let first = persist_plan(&fixture, &[TestFile::uniform(6, &[6])], &[]).await;
         let outcome = fixture
             .driver
-            .resume("default", INDEX, &first.plan_id)
+            .resume("default", &first.index_id, &first.plan_id)
             .await
             .unwrap();
         let BuildState::Published { .. } = outcome.state else {
@@ -6484,21 +6578,21 @@ mod tests {
         let BuildState::Published { created: false, .. } = successor.state else {
             panic!("expected the successor to replace: {:?}", successor.state)
         };
-        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", INDEX)
+        let winner_meta = meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
             .await
             .unwrap()
             .expect("successor meta");
 
         let resumed = fixture
             .driver
-            .resume("default", INDEX, &first.plan_id)
+            .resume("default", &first.index_id, &first.plan_id)
             .await
             .unwrap();
         let BuildState::Published { created: true, .. } = resumed.state else {
             panic!("the result record proves the build's own history: {resumed:?}")
         };
         assert_eq!(
-            meta_head_bytes(&fixture.state_store(), "default", INDEX)
+            meta_head_bytes(&fixture.state_store(), "default", &first.index_id)
                 .await
                 .unwrap()
                 .expect("winner meta"),

@@ -317,7 +317,7 @@ mod tests {
             tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
-            index_id: "idx".to_owned(),
+            index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),
             binding: PlanBinding {
                 mount_path: "/x".to_owned(),
                 mount_revision: "m".to_owned(),

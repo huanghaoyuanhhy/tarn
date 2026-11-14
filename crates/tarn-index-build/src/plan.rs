@@ -169,7 +169,8 @@ pub struct BuildPlanRecord {
     pub plan_id: String,
     /// The generation this build will publish.
     pub index_generation: String,
-    /// The stable logical index identity: the mount path's key component.
+    /// The stable logical index identity: the mount's engine-minted,
+    /// write-once system binding (a `UUIDv7` string).
     pub index_id: String,
     pub binding: PlanBinding,
     /// The table root (the mount's subpath) and the exact metadata document
@@ -217,6 +218,7 @@ impl BuildPlanRecord {
             return Err("tenant is not a valid path-segment id".to_owned());
         }
         for (what, id) in [
+            ("index_id", &self.index_id),
             ("plan_id", &self.plan_id),
             ("index_generation", &self.index_generation),
         ] {
@@ -485,11 +487,13 @@ impl<R: BuildResolver> IndexBuildService<R> {
         let n_plan = sum_plan_rows(input_files.iter().map(|file| file.record_count))
             .map_err(|err| PlanError::Overflow(err.to_string()))?;
 
-        // The tenant the build's workspace and the index plane hang under,
-        // carried by the resolved mount. The stable logical index identity
-        // of the first implementation is still one index per mount path.
+        // The tenant and the engine-minted index identity, both carried by
+        // the resolved mount. The id was minted once at the mount's first
+        // creation and is write-once, so delete-and-recreate of the mount —
+        // which invalidates the build through the revision gate regardless —
+        // can never publish into this index again.
         let tenant = mount.tenant.clone();
-        let index_id = path.key_component();
+        let index_id = mount.index_id.clone();
         let meta_versions = index_meta_versions_prefix(&tenant, &index_id);
         let keys = self.catalog.store().list(&meta_versions).await?;
         let publish_condition = match index_meta_head_from_keys(&tenant, &index_id, &keys) {
@@ -810,7 +814,9 @@ mod tests {
     use tarn_format_iceberg::fixtures::{DeleteShape, sample_table, sample_table_with_deletes};
     use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError};
 
-    const INDEX: &str = "%2Ffinance%2Freports";
+    /// A fixed identity for tests that compose plan keys without a captured
+    /// mount; the UUID shape keeps `validate`'s id checks honest.
+    const INDEX: &str = "01927441-8ea5-7f47-a2b5-6f42a2f79c1f";
 
     #[derive(Clone)]
     struct TestResolver {
@@ -985,7 +991,10 @@ mod tests {
         let plan = &captured.record;
         assert_eq!(plan.binding.mount_path, "/finance/reports");
         assert_eq!(plan.binding.source_name, "lake");
-        assert_eq!(plan.index_id, INDEX);
+        // The identity is the mount's engine-minted system binding — capture
+        // consumes it verbatim instead of deriving anything from the path.
+        let mount = service.catalog.mounts().get(&mount_path()).await.unwrap();
+        assert_eq!(plan.index_id, mount.index_id);
         assert_eq!(plan.table_root, "table");
         assert_eq!(plan.metadata_location, "table/metadata/v1.metadata.json");
         assert_eq!(plan.snapshot_id, Some(1));
@@ -1006,7 +1015,6 @@ mod tests {
         assert_eq!(plan.input_files[0].record_count, 3);
         assert_eq!(plan.publish_condition, PublishCondition::CreateNew);
         // The revisions match the catalog records the capture resolved.
-        let mount = service.catalog.mounts().get(&mount_path()).await.unwrap();
         let source = service
             .catalog
             .sources()
@@ -1018,7 +1026,7 @@ mod tests {
 
         // The persisted object decodes to the same record.
         let reloaded = service
-            .load_plan("default", INDEX, &plan.plan_id)
+            .load_plan("default", &captured.record.index_id, &plan.plan_id)
             .await
             .unwrap();
         assert_eq!(reloaded, *plan);
@@ -1036,7 +1044,7 @@ mod tests {
 
         // Recovery passes the gate and returns the pinned inputs untouched.
         let Recovery::Ready(recovered) = service
-            .recover("default", INDEX, &plan.plan_id)
+            .recover("default", &captured.record.index_id, &plan.plan_id)
             .await
             .unwrap()
         else {
@@ -1096,7 +1104,11 @@ mod tests {
         );
 
         match service
-            .recover("default", INDEX, &captured.record.plan_id)
+            .recover(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap()
         {
@@ -1238,7 +1250,11 @@ mod tests {
 
         // Recovery stays valid and returns the pinned inputs exactly.
         match service
-            .recover("default", INDEX, &captured.record.plan_id)
+            .recover(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap()
         {
@@ -1317,6 +1333,7 @@ mod tests {
     /// explicit errors — the gate never consumes a plan that fails its
     /// self-checks.
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // one invariant table, walked once
     async fn missing_or_invalid_plan_objects_are_explicit_errors() {
         /// Persist a doctored record under a fresh plan key.
         async fn persist(
@@ -1365,13 +1382,20 @@ mod tests {
             mutate(&mut value);
             serde_json::to_vec(&value).unwrap()
         };
+        // The record-derived cases persist under the captured identity, so
+        // the key/record index_id match holds and each case under test is
+        // the first (and only) violated invariant.
+        let index_id = &captured.record.index_id;
         // Broken input_file_id mapping.
         let id = plan_id(2);
         let bytes = mutate_for(&id, &|value| {
             value["input_files"][0]["input_file_id"] = json!(7);
         });
-        persist(&service, INDEX, &id, &bytes).await;
-        let err = service.load_plan("default", INDEX, &id).await.unwrap_err();
+        persist(&service, index_id, &id, &bytes).await;
+        let err = service
+            .load_plan("default", index_id, &id)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("input_file_id")),
             "{err}"
@@ -1379,8 +1403,11 @@ mod tests {
         // Vector identity contradicting the pinned schema.
         let id = plan_id(3);
         let bytes = mutate_for(&id, &|value| value["vector_field_id"] = json!(99));
-        persist(&service, INDEX, &id, &bytes).await;
-        let err = service.load_plan("default", INDEX, &id).await.unwrap_err();
+        persist(&service, index_id, &id, &bytes).await;
+        let err = service
+            .load_plan("default", index_id, &id)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("vector_field_id")),
             "{err}"
@@ -1389,8 +1416,11 @@ mod tests {
         // the key/record match holds and `validate` owns the rejection.
         let id = "deadbeef";
         let bytes = mutate_for(id, &|_value| {});
-        persist(&service, INDEX, id, &bytes).await;
-        let err = service.load_plan("default", INDEX, id).await.unwrap_err();
+        persist(&service, index_id, id, &bytes).await;
+        let err = service
+            .load_plan("default", index_id, id)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("not a UUID")),
             "{err}"
@@ -1398,8 +1428,11 @@ mod tests {
         // n_plan inconsistent with the pinned files.
         let id = plan_id(5);
         let bytes = mutate_for(&id, &|value| value["n_plan"] = json!(999));
-        persist(&service, INDEX, &id, &bytes).await;
-        let err = service.load_plan("default", INDEX, &id).await.unwrap_err();
+        persist(&service, index_id, &id, &bytes).await;
+        let err = service
+            .load_plan("default", index_id, &id)
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("n_plan")),
             "{err}"
@@ -1418,11 +1451,11 @@ mod tests {
         );
         // A record whose plan_id contradicts the key it is stored under.
         let other_plan_id = plan_id(9);
-        let key = plan_key("default", INDEX, &other_plan_id);
+        let key = plan_key("default", &captured.record.index_id, &other_plan_id);
         let bytes = serde_json::to_vec(&captured.record).unwrap();
         store.create_new(&key, &bytes).await.unwrap();
         let err = service
-            .load_plan("default", INDEX, &other_plan_id)
+            .load_plan("default", &captured.record.index_id, &other_plan_id)
             .await
             .unwrap_err();
         assert!(
@@ -1468,7 +1501,11 @@ mod tests {
         );
         assert_eq!(captured.record.position_deletes[0].record_count, 1);
         match service
-            .recover("default", INDEX, &captured.record.plan_id)
+            .recover(
+                "default",
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap()
         {

@@ -545,7 +545,7 @@ mod tests {
             tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
-            index_id: "idx".to_owned(),
+            index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),
             binding: PlanBinding {
                 mount_path: "/x".to_owned(),
                 mount_revision: "m".to_owned(),
@@ -671,7 +671,14 @@ mod tests {
     async fn a_replacement_publishes_through_the_captured_head() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed_meta(&store, "default", "idx", 1, &seeded).await;
+        seed_meta(
+            &store,
+            "default",
+            "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
+            1,
+            &seeded,
+        )
+        .await;
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":2}".to_vec();
 
@@ -686,10 +693,24 @@ mod tests {
     async fn a_stale_head_conflicts_and_preserves_the_winner() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed_meta(&store, "default", "idx", 1, &seeded).await;
+        seed_meta(
+            &store,
+            "default",
+            "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
+            1,
+            &seeded,
+        )
+        .await;
         // Another writer wins between the capture and this build's commit.
         let winner = b"{\"winner\":1}".to_vec();
-        seed_meta(&store, "default", "idx", 2, &winner).await;
+        seed_meta(
+            &store,
+            "default",
+            "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
+            2,
+            &winner,
+        )
+        .await;
 
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":3}".to_vec();
@@ -709,7 +730,14 @@ mod tests {
     async fn a_create_condition_conflicts_with_an_existing_meta() {
         let store = ram_store();
         let existing = b"{\"existing\":1}".to_vec();
-        seed_meta(&store, "default", "idx", 1, &existing).await;
+        seed_meta(
+            &store,
+            "default",
+            "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
+            1,
+            &existing,
+        )
+        .await;
         let plan = plan_fixture(PublishCondition::CreateNew);
         let candidate = b"{\"meta\":4}".to_vec();
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
