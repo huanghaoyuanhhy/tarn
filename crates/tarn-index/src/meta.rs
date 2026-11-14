@@ -49,16 +49,37 @@ pub const TRAINING_DESCRIPTOR_VERSION: u32 = 1;
 /// honor.
 pub const DELETE_POLICY: &str = "position_deletes_applied";
 
-/// The index plane's subtree in the Tarn-owned storage: every build input,
-/// staging object, output and published record lives under it.
-pub const INDEXES_PREFIX: &str = "_tarn/v1/indexes/";
+/// The per-tenant root in the shared Tarn-owned storage: the catalog chain,
+/// the index plane and the build workspace are siblings inside one tenant
+/// subtree.
+#[must_use]
+pub fn tenant_root(tenant: &str) -> String {
+    format!("_tarn/v1/tenants/{tenant}/")
+}
+
+/// Prefix of one tenant's index plane: every published meta chain, training
+/// artifact and segment object lives under it. Published data only — the
+/// build workspace sits beside it under [`staging_root`].
+#[must_use]
+pub fn indexes_prefix(tenant: &str) -> String {
+    format!("{}indexes/", tenant_root(tenant))
+}
+
+/// Prefix of one tenant's build workspace: every intermediate artifact of
+/// every build lives under it, keyed by index and plan. Nothing here is
+/// referenced by a published meta chain, so the whole prefix is safe to
+/// sweep by age.
+#[must_use]
+pub fn staging_root(tenant: &str) -> String {
+    format!("{}staging/", tenant_root(tenant))
+}
 
 /// Prefix of one index's meta version chain: one immutable `IndexMeta`
 /// snapshot per published generation, committed by atomically creating the
 /// next version (the same protocol the catalog plane runs per tenant).
 #[must_use]
-pub fn index_meta_versions_prefix(index_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/meta/versions/")
+pub fn index_meta_versions_prefix(tenant: &str, index_id: &str) -> String {
+    format!("{}{index_id}/meta/versions/", indexes_prefix(tenant))
 }
 
 /// Object key of one published meta version. Versions start at 1; the name
@@ -67,22 +88,15 @@ pub fn index_meta_versions_prefix(index_id: &str) -> String {
 ///
 /// Returns `None` for version 0, which no chain ever contains.
 #[must_use]
-pub fn index_meta_version_key(index_id: &str, version: u64) -> Option<String> {
-    tarn_core::chain::version_object_key(&index_meta_versions_prefix(index_id), version)
-}
-
-/// Rebuild the version number of a meta-chain key. Only keys under the
-/// index's own `meta/versions/` prefix decode.
-#[must_use]
-pub fn parse_index_meta_version(index_id: &str, key: &str) -> Option<u64> {
-    tarn_core::chain::parse_version_object(&index_meta_versions_prefix(index_id), key)
+pub fn index_meta_version_key(tenant: &str, index_id: &str, version: u64) -> Option<String> {
+    tarn_core::chain::version_object_key(&index_meta_versions_prefix(tenant, index_id), version)
 }
 
 /// The newest published meta version of an index from a listing under its
 /// chain prefix, or `None` when nothing was published yet.
 #[must_use]
-pub fn index_meta_head_from_keys(index_id: &str, keys: &[String]) -> Option<u64> {
-    tarn_core::chain::head_from_keys(&index_meta_versions_prefix(index_id), keys)
+pub fn index_meta_head_from_keys(tenant: &str, index_id: &str, keys: &[String]) -> Option<u64> {
+    tarn_core::chain::head_from_keys(&index_meta_versions_prefix(tenant, index_id), keys)
 }
 
 /// The binding block: names, paths and revisions plus the deeper identities

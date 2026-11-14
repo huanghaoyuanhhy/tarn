@@ -84,11 +84,11 @@ use tarn_index::tidx::{SectionKind, TRAILER_LEN};
 use tarn_index::training::{Training, TrainingLimits};
 use tarn_index_build::{
     AcceptedManifest, AcceptedOutput, AcceptedScanFile, AuditBudget, AuditWorker, BuildPlanRecord,
-    INDEXES_PREFIX, IndexBuildConfig, META_SCHEMA_VERSION, MapAssignment, MapBudget, MapRouting,
-    MapTaskRecord, MapWorker, MetaSegmentInput, OutputsManifest, PLAN_SCHEMA_VERSION, PlanBinding,
-    PlanInputFile, PlanRouting, PublicationOutcome, PublishCondition, PublishIntent, PublishResult,
-    ReduceBudget, ReduceOutcome, ReduceTaskRecord, ReduceWorker, SampleOutcome, SampleSummary,
-    StageCheckpoint, StageStop, build_index_meta, rotate, segment_object_key, train,
+    IndexBuildConfig, META_SCHEMA_VERSION, MapAssignment, MapBudget, MapRouting, MapTaskRecord,
+    MapWorker, MetaSegmentInput, OutputsManifest, PLAN_SCHEMA_VERSION, PlanBinding, PlanInputFile,
+    PlanRouting, PublicationOutcome, PublishCondition, PublishIntent, PublishResult, ReduceBudget,
+    ReduceOutcome, ReduceTaskRecord, ReduceWorker, SampleOutcome, SampleSummary, StageCheckpoint,
+    StageStop, build_index_meta, indexes_prefix, rotate, segment_object_key, staging_root, train,
     training_artifact_key, validate_index_meta,
 };
 use tarn_index_build::{attempt_publication, publish_intent_key, publish_result_key};
@@ -480,6 +480,7 @@ async fn main() -> Result<(), StageStop> {
     let chunk_target = chunk_payload_len(CHUNK_ROWS, DIMENSION).expect("chunk target computes");
     let plan = BuildPlanRecord {
         schema_version: PLAN_SCHEMA_VERSION,
+        tenant: "default".to_owned(),
         plan_id: uuid::Uuid::new_v4().to_string(),
         index_generation: uuid::Uuid::new_v4().to_string(),
         index_id: "correctness".to_owned(),
@@ -1263,8 +1264,12 @@ async fn main() -> Result<(), StageStop> {
         // worker persists the artifact before its completion record; this
         // harness held the bytes in memory, so persist them under the
         // generation-scoped key now, exactly where the meta will point.
-        let artifact_key =
-            training_artifact_key(&plan_index_id, &plan.index_generation, &training_id);
+        let artifact_key = training_artifact_key(
+            "default",
+            &plan_index_id,
+            &plan.index_generation,
+            &training_id,
+        );
         state_store
             .create_new(&artifact_key, &trained.artifact)
             .await
@@ -1281,7 +1286,12 @@ async fn main() -> Result<(), StageStop> {
         (
             Some((
                 training_id.clone(),
-                training_artifact_key(&plan_index_id, &plan.index_generation, &training_id),
+                training_artifact_key(
+                    "default",
+                    &plan_index_id,
+                    &plan.index_generation,
+                    &training_id,
+                ),
                 fit_u64(bytes.len()),
                 crc32c(&bytes),
             )),
@@ -1363,7 +1373,11 @@ async fn main() -> Result<(), StageStop> {
     assert_eq!(intent.condition, PublishCondition::CreateNew);
     let result: PublishResult = serde_json::from_slice(
         &state_store
-            .read_plain(&publish_result_key(&plan_index_id, &plan.plan_id))
+            .read_plain(&publish_result_key(
+                "default",
+                &plan_index_id,
+                &plan.plan_id,
+            ))
             .await
             .expect("result read")
             .expect("result record"),
@@ -1379,7 +1393,11 @@ async fn main() -> Result<(), StageStop> {
     assert_eq!(verdict, PublicationOutcome::Published { created: true });
     let intent: PublishIntent = serde_json::from_slice(
         &state_store
-            .read_plain(&publish_intent_key(&plan_index_id, &plan.plan_id))
+            .read_plain(&publish_intent_key(
+                "default",
+                &plan_index_id,
+                &plan.plan_id,
+            ))
             .await
             .expect("intent read")
             .expect("intent record"),
@@ -1422,8 +1440,10 @@ async fn dump_artifacts(
     std::fs::create_dir_all(dir)
         .map_err(|err| StageStop::Failed(format!("dump dir create failed: {err}")))?;
     let staging = format!(
-        "{INDEXES_PREFIX}{}/staging/{}/",
-        plan.index_id, plan.index_generation
+        "{}{}/{}/",
+        staging_root("default"),
+        plan.index_id,
+        plan.plan_id
     );
     let mut spill_keys = store
         .list(&staging)
@@ -1446,8 +1466,10 @@ async fn dump_artifacts(
             .map_err(|err| StageStop::Failed(format!("spill write failed: {err}")))?;
     }
     let segments_prefix = format!(
-        "{INDEXES_PREFIX}{}/generations/{}/segments/",
-        plan.index_id, plan.index_generation
+        "{}/{}/generations/{}/segments/",
+        indexes_prefix("default"),
+        plan.index_id,
+        plan.index_generation
     );
     let mut segment_keys = store
         .list(&segments_prefix)
@@ -1560,6 +1582,7 @@ async fn dump_artifacts(
         .expect("ordinal 0 has a segment");
     let bytes = store
         .read_plain(&segment_object_key(
+            "default",
             &plan.index_id,
             &plan.index_generation,
             &segment_id,

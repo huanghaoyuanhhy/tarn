@@ -60,7 +60,7 @@ use tarn_storage::opendal::ObjectStore;
 
 use crate::manifest::{AcceptedManifest, AcceptedSpill};
 use crate::map::MapRouting;
-use crate::plan::{BuildPlanRecord, INDEXES_PREFIX};
+use crate::plan::{BuildPlanRecord, indexes_prefix, staging_prefix};
 use crate::stage::{StageCheckpoint, StageStop, unix_now};
 
 /// Reduce completion-record schema version. Changing the layout changes the
@@ -78,37 +78,63 @@ const RUN_RECORD_FIXED_LEN: usize = 20;
 
 /// Prefix holding every Reduce attempt's completion records of one build.
 #[must_use]
-pub fn reduce_results_prefix(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/reduce-results/")
+pub fn reduce_results_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}reduce-results/",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Prefix holding one ordinal's completion records; recovery lists it to
 /// discover the attempts that ran.
 #[must_use]
-pub fn reduce_ordinal_prefix(index_id: &str, plan_id: &str, ordinal: u32) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/reduce-results/{ordinal}/")
+pub fn reduce_ordinal_prefix(tenant: &str, index_id: &str, plan_id: &str, ordinal: u32) -> String {
+    format!(
+        "{}reduce-results/{ordinal}/",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one Reduce attempt's completion record. The
 /// (ordinal, attempt) pair is the identity: retries never overwrite
 /// another attempt's record.
 #[must_use]
-pub fn reduce_record_key(index_id: &str, plan_id: &str, ordinal: u32, attempt: u32) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/reduce-results/{ordinal}/{attempt}.json")
+pub fn reduce_record_key(
+    tenant: &str,
+    index_id: &str,
+    plan_id: &str,
+    ordinal: u32,
+    attempt: u32,
+) -> String {
+    format!(
+        "{}reduce-results/{ordinal}/{attempt}.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one published segment object under its generation — the
 /// layout the eventual index meta references.
 #[must_use]
-pub fn segment_object_key(index_id: &str, index_generation: &str, segment_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/generations/{index_generation}/segments/{segment_id}.tidx")
+pub fn segment_object_key(
+    tenant: &str,
+    index_id: &str,
+    index_generation: &str,
+    segment_id: &str,
+) -> String {
+    format!(
+        "{}{index_id}/generations/{index_generation}/segments/{segment_id}.tidx",
+        indexes_prefix(tenant)
+    )
 }
 
 /// Object key of one build's frozen output list — the durable endpoint of
 /// this stage and the generation validation's binding.
 #[must_use]
-pub fn completed_outputs_key(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/completed-outputs.json")
+pub fn completed_outputs_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}completed-outputs.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// The Reduce-stage resource knobs. Driver-level runtime knobs like the
@@ -343,8 +369,12 @@ impl ReduceTaskRecord {
                 let Ok(uuid) = uuid::Uuid::parse_str(segment_id) else {
                     return Err("segment_id is not a UUID".to_owned());
                 };
-                let derived =
-                    segment_object_key(&plan.index_id, &plan.index_generation, &uuid.to_string());
+                let derived = segment_object_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.index_generation,
+                    &uuid.to_string(),
+                );
                 if *key != derived {
                     return Err(format!(
                         "segment key `{key}` does not match the derived key `{derived}`"
@@ -754,6 +784,7 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
         let bytes = serde_json::to_vec_pretty(record)
             .map_err(|err| StageStop::Failed(format!("record encoding failed: {err}")))?;
         let key = reduce_record_key(
+            &self.plan.tenant,
             &self.plan.index_id,
             &self.plan.plan_id,
             self.ordinal,
@@ -1074,6 +1105,7 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
 
         let tail = segment_tail_info(&path, length)?;
         let key = segment_object_key(
+            &self.plan.tenant,
             &self.plan.index_id,
             &self.plan.index_generation,
             &tail.segment_id,
@@ -1995,6 +2027,7 @@ mod tests {
     use crate::map::{MapFileDecision, SpillDescriptor};
     use crate::plan::{
         PLAN_SCHEMA_VERSION, PlanBinding, PlanInputFile, PlanRouting, PublishCondition,
+        indexes_prefix,
     };
     use crate::sampling::SampleOutcome;
     use crate::train::train;
@@ -2015,6 +2048,7 @@ mod tests {
         };
         let plan = BuildPlanRecord {
             schema_version: PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),
@@ -2155,8 +2189,9 @@ mod tests {
         }
         let (bytes, summary) = writer.finish().unwrap();
         let key = crate::map::spill_part_key(
+            &plan.tenant,
             &plan.index_id,
-            &plan.index_generation,
+            &plan.plan_id,
             task,
             attempt,
             ordinal,
@@ -2447,12 +2482,14 @@ mod tests {
         };
         assert!(reason.contains("no spill parts"), "{reason}");
         // The record exists; no segment object was produced.
-        let record_key = reduce_record_key(&plan.index_id, &plan.plan_id, 1, 1);
+        let record_key = reduce_record_key(&plan.tenant, &plan.index_id, &plan.plan_id, 1, 1);
         assert!(store.read_plain(&record_key).await.unwrap().is_some());
         let segments = store
             .list(&format!(
-                "{INDEXES_PREFIX}{}/generations/{}/segments/",
-                plan.index_id, plan.index_generation
+                "{}{}/generations/{}/segments/",
+                indexes_prefix(&plan.tenant),
+                plan.index_id,
+                plan.index_generation
             ))
             .await
             .unwrap();
@@ -2564,7 +2601,15 @@ mod tests {
         // A descriptor whose part does not exist is not an empty
         // contribution; the attempt fails.
         let ghost = SpillDescriptor {
-            key: crate::map::spill_part_key(&plan.index_id, &plan.index_generation, 0, 1, 0, 9),
+            key: crate::map::spill_part_key(
+                &plan.tenant,
+                &plan.index_id,
+                &plan.plan_id,
+                0,
+                1,
+                0,
+                9,
+            ),
             target_ordinal: 0,
             part_id: 9,
             record_count: 2,
@@ -2942,7 +2987,13 @@ mod tests {
         assert!(matches!(err, StageStop::Invalidated(_)), "{err}");
         assert!(
             store
-                .read_plain(&reduce_record_key(&plan.index_id, &plan.plan_id, 0, 1))
+                .read_plain(&reduce_record_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.plan_id,
+                    0,
+                    1,
+                ))
                 .await
                 .unwrap()
                 .is_none(),
@@ -3066,7 +3117,15 @@ mod tests {
         // The descriptor is fabricated: this test checks structural
         // validation only, no durable truth.
         let spill = SpillDescriptor {
-            key: crate::map::spill_part_key(&plan.index_id, &plan.index_generation, 0, 1, 0, 0),
+            key: crate::map::spill_part_key(
+                &plan.tenant,
+                &plan.index_id,
+                &plan.plan_id,
+                0,
+                1,
+                0,
+                0,
+            ),
             target_ordinal: 0,
             part_id: 0,
             record_count: 4,
@@ -3103,7 +3162,7 @@ mod tests {
         segment.manifest_id = manifest.manifest_id.clone();
         segment.outcome = ReduceOutcome::Segment {
             segment_id: id.clone(),
-            key: segment_object_key(&plan.index_id, &plan.index_generation, &id),
+            key: segment_object_key(&plan.tenant, &plan.index_id, &plan.index_generation, &id),
             length: MIN_FILE_LEN + 1024,
             total_vectors: 5,
             chunk_count: 1,

@@ -71,11 +71,12 @@ pub async fn run_build(config: &Config, mount: &str) -> Result<bool, Box<dyn std
 /// reported outcomes.
 pub async fn run_resume(
     config: &Config,
+    tenant: &str,
     index_id: &str,
     plan_id: &str,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let driver = compose(config)?;
-    let outcome = driver.resume(index_id, plan_id).await?;
+    let outcome = driver.resume(tenant, index_id, plan_id).await?;
     Ok(report_outcome(&outcome))
 }
 
@@ -362,7 +363,11 @@ mod tests {
         assert_eq!(pinned, "table/data/part-a.parquet");
 
         let Recovery::Ready(recovered) = build
-            .recover(&captured.record.index_id, &captured.record.plan_id)
+            .recover(
+                &captured.record.tenant,
+                &captured.record.index_id,
+                &captured.record.plan_id,
+            )
             .await
             .unwrap()
         else {

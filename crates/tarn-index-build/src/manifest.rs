@@ -21,22 +21,30 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use crate::map::{MapRouting, MapTaskRecord};
-use crate::plan::{BuildPlanRecord, INDEXES_PREFIX};
+use crate::plan::{BuildPlanRecord, staging_prefix};
 
 /// Manifest-record schema version. Changing the layout changes the version.
 pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 
 /// Object key of one build's frozen accepted manifest.
 #[must_use]
-pub fn accepted_manifest_key(index_id: &str, plan_id: &str, manifest_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/accepted/{manifest_id}.json")
+pub fn accepted_manifest_key(
+    tenant: &str,
+    index_id: &str,
+    plan_id: &str,
+    manifest_id: &str,
+) -> String {
+    format!(
+        "{}accepted/{manifest_id}.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Prefix holding the build's accepted manifests; a build freezes at most
 /// one, and recovery lists the prefix to find it.
 #[must_use]
-pub fn accepted_prefix(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/accepted/")
+pub fn accepted_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!("{}accepted/", staging_prefix(tenant, index_id, plan_id))
 }
 
 /// One winning task/attempt pair.
@@ -306,6 +314,7 @@ mod tests {
         };
         let plan = BuildPlanRecord {
             schema_version: PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),
@@ -392,8 +401,9 @@ mod tests {
     ) -> SpillDescriptor {
         SpillDescriptor {
             key: crate::map::spill_part_key(
+                &plan.tenant,
                 &plan.index_id,
-                &plan.index_generation,
+                &plan.plan_id,
                 task,
                 1,
                 ordinal,

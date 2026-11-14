@@ -77,7 +77,7 @@ pub async fn attempt_publication(
 ) -> Result<(PublicationOutcome, PublishIntent), StageStop> {
     let candidate_len = candidate.len() as u64;
     let candidate_crc32c = crc32c(candidate);
-    let versions_prefix = index_meta_versions_prefix(&plan.index_id);
+    let versions_prefix = index_meta_versions_prefix(&plan.tenant, &plan.index_id);
 
     // Milestone 2: the intent. An existing one is verified against this
     // plan and this candidate and reused verbatim — its condition is the
@@ -115,7 +115,8 @@ pub async fn attempt_publication(
             };
             let bytes = serde_json::to_vec_pretty(&intent)
                 .map_err(|err| StageStop::Failed(format!("intent encoding failed: {err}")))?;
-            let intent_key = crate::meta::publish_intent_key(&plan.index_id, &plan.plan_id);
+            let intent_key =
+                crate::meta::publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id);
             match state.create_new(&intent_key, &bytes).await {
                 Ok(()) => {
                     intent_was_fresh = true;
@@ -170,7 +171,7 @@ pub async fn attempt_publication(
     // died before its result record. The chain head holding exactly this
     // candidate is proof of success — re-running the create would be a
     // pointless write of our own bytes into a lower slot.
-    match read_head(state, &versions_prefix, &plan.index_id).await? {
+    match read_head(state, &versions_prefix, &plan.tenant, &plan.index_id).await? {
         Some((_, current)) if current == candidate => {
             persist_result(state, plan, &intent, candidate_len, candidate_crc32c).await;
             return Ok((
@@ -193,9 +194,10 @@ pub async fn attempt_publication(
             })?
         }
     };
-    let key = index_meta_version_key(&plan.index_id, target_version).ok_or_else(|| {
-        StageStop::Failed("the publication target is not a chain version".to_owned())
-    })?;
+    let key =
+        index_meta_version_key(&plan.tenant, &plan.index_id, target_version).ok_or_else(|| {
+            StageStop::Failed("the publication target is not a chain version".to_owned())
+        })?;
 
     // Milestone 3: one atomic create at the captured head's next slot.
     // `ConditionNotMatch` is a verdict, never a reason to refresh anything.
@@ -215,7 +217,9 @@ pub async fn attempt_publication(
                     "the meta chain could not be listed after the create: {err}"
                 ))
             })?;
-            if index_meta_head_from_keys(&plan.index_id, &keys) == Some(target_version) {
+            if index_meta_head_from_keys(&plan.tenant, &plan.index_id, &keys)
+                == Some(target_version)
+            {
                 // Definitive success. The result record is best-effort
                 // bookkeeping: a failure here does not un-publish, and the
                 // next resume confirms through the chain head.
@@ -348,8 +352,8 @@ async fn reconcile_after_fault(
     // verdict: a read that cannot answer after an ambiguous commit leaves
     // the outcome unprovable — `unknown`, not a stage failure the operator
     // would read as "not published".
-    let versions_prefix = index_meta_versions_prefix(&plan.index_id);
-    let current = match read_head(state, &versions_prefix, &plan.index_id).await {
+    let versions_prefix = index_meta_versions_prefix(&plan.tenant, &plan.index_id);
+    let current = match read_head(state, &versions_prefix, &plan.tenant, &plan.index_id).await {
         Ok(current) => current,
         Err(read_err) => {
             return Ok(PublicationOutcome::Unknown {
@@ -391,15 +395,16 @@ async fn reconcile_after_fault(
 async fn read_head(
     state: &ObjectStore,
     versions_prefix: &str,
+    tenant: &str,
     index_id: &str,
 ) -> Result<Option<(u64, Vec<u8>)>, StageStop> {
     let keys = state.list(versions_prefix).await.map_err(|err| {
         StageStop::Failed(format!("the index meta chain could not be listed: {err}"))
     })?;
-    let Some(head) = index_meta_head_from_keys(index_id, &keys) else {
+    let Some(head) = index_meta_head_from_keys(tenant, index_id, &keys) else {
         return Ok(None);
     };
-    let key = index_meta_version_key(index_id, head).expect("the head is a chain version");
+    let key = index_meta_version_key(tenant, index_id, head).expect("the head is a chain version");
     let bytes = state.read_plain(&key).await.map_err(|err| {
         StageStop::Failed(format!("the current index meta could not be read: {err}"))
     })?;
@@ -416,7 +421,7 @@ async fn load_intent(
     state: &ObjectStore,
     plan: &BuildPlanRecord,
 ) -> Result<Option<PublishIntent>, StageStop> {
-    let key = crate::meta::publish_intent_key(&plan.index_id, &plan.plan_id);
+    let key = crate::meta::publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id);
     let Some(bytes) = state
         .read_plain(&key)
         .await
@@ -442,7 +447,7 @@ async fn load_result(
     state: &ObjectStore,
     plan: &BuildPlanRecord,
 ) -> Result<Option<PublishResult>, StageStop> {
-    let key = crate::meta::publish_result_key(&plan.index_id, &plan.plan_id);
+    let key = crate::meta::publish_result_key(&plan.tenant, &plan.index_id, &plan.plan_id);
     let Some(bytes) = state
         .read_plain(&key)
         .await
@@ -484,7 +489,7 @@ async fn persist_result(
         tracing::warn!("publish result encoding failed; the result record is absent");
         return;
     };
-    let key = crate::meta::publish_result_key(&plan.index_id, &plan.plan_id);
+    let key = crate::meta::publish_result_key(&plan.tenant, &plan.index_id, &plan.plan_id);
     if let Err(err) = state.create_new(&key, &bytes).await {
         tracing::warn!(
             key = %key,
@@ -503,17 +508,31 @@ mod tests {
     use tarn_storage::opendal::ObjectStore;
 
     /// The head of an index's meta chain, if anything was published.
-    async fn meta_bytes(store: &ObjectStore, index_id: &str) -> Option<Vec<u8>> {
-        read_head(store, &index_meta_versions_prefix(index_id), index_id)
-            .await
-            .unwrap()
-            .map(|(_, bytes)| bytes)
+    async fn meta_bytes(store: &ObjectStore, plan: &BuildPlanRecord) -> Option<Vec<u8>> {
+        read_head(
+            store,
+            &index_meta_versions_prefix(&plan.tenant, &plan.index_id),
+            &plan.tenant,
+            &plan.index_id,
+        )
+        .await
+        .unwrap()
+        .map(|(_, bytes)| bytes)
     }
 
     /// Seed one meta version into the chain.
-    async fn seed_meta(store: &ObjectStore, index_id: &str, version: u64, bytes: &[u8]) {
+    async fn seed_meta(
+        store: &ObjectStore,
+        tenant: &str,
+        index_id: &str,
+        version: u64,
+        bytes: &[u8],
+    ) {
         store
-            .create_new(&index_meta_version_key(index_id, version).unwrap(), bytes)
+            .create_new(
+                &index_meta_version_key(tenant, index_id, version).unwrap(),
+                bytes,
+            )
             .await
             .unwrap();
     }
@@ -523,6 +542,7 @@ mod tests {
     fn plan_fixture(condition: PublishCondition) -> BuildPlanRecord {
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),
@@ -618,10 +638,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: true });
-        assert_eq!(meta_bytes(&store, &plan.index_id).await, Some(candidate));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate));
         let intent: PublishIntent = serde_json::from_slice(
             &store
-                .read_plain(&publish_intent_key(&plan.index_id, &plan.plan_id))
+                .read_plain(&publish_intent_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("intent"),
@@ -630,7 +654,11 @@ mod tests {
         assert_eq!(intent.condition, PublishCondition::CreateNew);
         let result: PublishResult = serde_json::from_slice(
             &store
-                .read_plain(&publish_result_key(&plan.index_id, &plan.plan_id))
+                .read_plain(&publish_result_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.plan_id,
+                ))
                 .await
                 .unwrap()
                 .expect("result"),
@@ -643,7 +671,7 @@ mod tests {
     async fn a_replacement_publishes_through_the_captured_head() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed_meta(&store, "idx", 1, &seeded).await;
+        seed_meta(&store, "default", "idx", 1, &seeded).await;
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":2}".to_vec();
 
@@ -651,17 +679,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: false });
-        assert_eq!(meta_bytes(&store, "idx").await, Some(candidate));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate));
     }
 
     #[tokio::test]
     async fn a_stale_head_conflicts_and_preserves_the_winner() {
         let store = ram_store();
         let seeded = b"{\"old\":1}".to_vec();
-        seed_meta(&store, "idx", 1, &seeded).await;
+        seed_meta(&store, "default", "idx", 1, &seeded).await;
         // Another writer wins between the capture and this build's commit.
         let winner = b"{\"winner\":1}".to_vec();
-        seed_meta(&store, "idx", 2, &winner).await;
+        seed_meta(&store, "default", "idx", 2, &winner).await;
 
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
         let candidate = b"{\"meta\":3}".to_vec();
@@ -670,7 +698,7 @@ mod tests {
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
         // The winner is preserved and the condition never refreshed.
-        assert_eq!(meta_bytes(&store, "idx").await, Some(winner));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(winner));
         assert_eq!(
             intent.condition,
             PublishCondition::Replace { base_version: 1 }
@@ -681,14 +709,14 @@ mod tests {
     async fn a_create_condition_conflicts_with_an_existing_meta() {
         let store = ram_store();
         let existing = b"{\"existing\":1}".to_vec();
-        seed_meta(&store, "idx", 1, &existing).await;
+        seed_meta(&store, "default", "idx", 1, &existing).await;
         let plan = plan_fixture(PublishCondition::CreateNew);
         let candidate = b"{\"meta\":4}".to_vec();
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
-        assert_eq!(meta_bytes(&store, "idx").await, Some(existing));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(existing));
     }
 
     /// A resume whose intent predates the call cannot turn a lost
@@ -703,12 +731,12 @@ mod tests {
         // generation holds the meta.
         seed(
             &store,
-            &publish_intent_key(&plan.index_id, &plan.plan_id),
+            &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
             &serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
         )
         .await;
         let foreign = b"{\"foreign\":1}".to_vec();
-        seed_meta(&store, &plan.index_id, 1, &foreign).await;
+        seed_meta(&store, &plan.tenant, &plan.index_id, 1, &foreign).await;
 
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
@@ -718,7 +746,7 @@ mod tests {
             "the history is unprovable: {verdict:?}"
         );
         // The foreign generation is preserved.
-        assert_eq!(meta_bytes(&store, &plan.index_id).await, Some(foreign));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(foreign));
     }
 
     #[tokio::test]
@@ -730,11 +758,11 @@ mod tests {
         // result, and the current meta already holds the candidate bytes.
         seed(
             &store,
-            &publish_intent_key(&plan.index_id, &plan.plan_id),
+            &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
             &serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
         )
         .await;
-        seed_meta(&store, &plan.index_id, 1, &candidate).await;
+        seed_meta(&store, &plan.tenant, &plan.index_id, 1, &candidate).await;
 
         let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
             .await
@@ -743,7 +771,11 @@ mod tests {
         // The result record is (re-)persisted by the confirmation.
         assert!(
             store
-                .read_plain(&publish_result_key(&plan.index_id, &plan.plan_id))
+                .read_plain(&publish_result_key(
+                    &plan.tenant,
+                    &plan.index_id,
+                    &plan.plan_id
+                ))
                 .await
                 .unwrap()
                 .is_some()
@@ -773,7 +805,7 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("provably did not land"), "{err}");
         assert!(
-            meta_bytes(&store, &plan.index_id).await.is_none(),
+            meta_bytes(&store, &plan).await.is_none(),
             "nothing was written by reconciliation"
         );
 
@@ -795,7 +827,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
-        assert!(meta_bytes(&store, &plan.index_id).await.is_none());
+        assert!(meta_bytes(&store, &plan).await.is_none());
 
         // A reconciliation read that cannot answer: unknown, not a
         // fabricated verdict.
@@ -825,7 +857,7 @@ mod tests {
         intent.candidate_crc32c ^= 1;
         seed(
             &store,
-            &publish_intent_key(&plan.index_id, &plan.plan_id),
+            &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
             &serde_json::to_vec(&intent).unwrap(),
         )
         .await;
@@ -835,7 +867,7 @@ mod tests {
         // The refusal surfaces as a stage failure naming the binding.
         assert!(format!("{err}").contains("binds candidate"), "{err}");
         assert!(
-            meta_bytes(&store, &plan.index_id).await.is_none(),
+            meta_bytes(&store, &plan).await.is_none(),
             "nothing was published"
         );
     }

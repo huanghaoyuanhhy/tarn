@@ -49,7 +49,7 @@ use tarn_storage::opendal::ObjectStore;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-use crate::plan::{BuildPlanRecord, INDEXES_PREFIX, PlanInputFile};
+use crate::plan::{BuildPlanRecord, PlanInputFile, staging_prefix};
 use crate::sampling::deleted_rows_for;
 use crate::stage::{StageCheckpoint, StageStop, unix_now};
 use tarn_index::preprocess::rotate;
@@ -65,38 +65,55 @@ pub const MAP_ASSIGNMENT_RULE: &str = "WHOLE_FILE_CONTIGUOUS_V1";
 
 /// Object key of one build's frozen Map task assignment.
 #[must_use]
-pub fn map_assignment_key(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/map-assignment.json")
+pub fn map_assignment_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}map-assignment.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Prefix holding one Map task's per-attempt completion records.
 #[must_use]
-pub fn map_results_prefix(index_id: &str, plan_id: &str, task_id: u32) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/map-results/{task_id}/")
+pub fn map_results_prefix(tenant: &str, index_id: &str, plan_id: &str, task_id: u32) -> String {
+    format!(
+        "{}map-results/{task_id}/",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one Map attempt's completion record. The (task, attempt)
 /// pair is the identity: retries never overwrite another attempt's record.
 #[must_use]
-pub fn map_record_key(index_id: &str, plan_id: &str, task_id: u32, attempt: u32) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/map-results/{task_id}/{attempt}.json")
+pub fn map_record_key(
+    tenant: &str,
+    index_id: &str,
+    plan_id: &str,
+    task_id: u32,
+    attempt: u32,
+) -> String {
+    format!(
+        "{}map-results/{task_id}/{attempt}.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one spill part. Every identity field is part of the key, so
 /// two attempts never share an object and a finished part is immutable by
-/// construction (`create_new`).
+/// construction (`create_new`). Deterministic names keep a retried attempt
+/// idempotent: the same (task, attempt, part) rewrites the same key.
 #[must_use]
 pub fn spill_part_key(
+    tenant: &str,
     index_id: &str,
-    index_generation: &str,
+    plan_id: &str,
     task_id: u32,
     attempt_id: u32,
     target_ordinal: u32,
     part_id: u32,
 ) -> String {
     format!(
-        "{INDEXES_PREFIX}{index_id}/staging/{index_generation}/seg_{target_ordinal}/\
-         from_task_{task_id}_{attempt_id}_{part_id}.spill"
+        "{}seg_{target_ordinal}/from_task_{task_id}_{attempt_id}_{part_id}.spill",
+        staging_prefix(tenant, index_id, plan_id)
     )
 }
 
@@ -490,8 +507,9 @@ impl MapTaskRecord {
                 ));
             }
             let derived = spill_part_key(
+                &plan.tenant,
                 &plan.index_id,
-                &plan.index_generation,
+                &plan.plan_id,
                 self.task_id,
                 self.attempt,
                 spill.target_ordinal,
@@ -698,7 +716,13 @@ impl<C: StageCheckpoint> MapWorker<C> {
             })?;
         let bytes = serde_json::to_vec_pretty(&record)
             .map_err(|err| StageStop::Failed(format!("record encoding failed: {err}")))?;
-        let key = map_record_key(&plan.index_id, &plan.plan_id, task.task_id, attempt);
+        let key = map_record_key(
+            &plan.tenant,
+            &plan.index_id,
+            &plan.plan_id,
+            task.task_id,
+            attempt,
+        );
         state
             .create_new(&key, &bytes)
             .await
@@ -1218,8 +1242,9 @@ impl<'a> PartPersister<'a> {
             "the byte accounting must match the serialized part"
         );
         let key = spill_part_key(
+            &self.plan.tenant,
             &self.plan.index_id,
-            &self.plan.index_generation,
+            &self.plan.plan_id,
             self.task_id,
             self.attempt,
             ordinal,
@@ -1408,6 +1433,7 @@ mod tests {
         };
         let plan = BuildPlanRecord {
             schema_version: PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),
@@ -1495,8 +1521,9 @@ mod tests {
     ) -> SpillDescriptor {
         SpillDescriptor {
             key: spill_part_key(
+                &plan.tenant,
                 &plan.index_id,
-                &plan.index_generation,
+                &plan.plan_id,
                 task,
                 attempt,
                 ordinal,
@@ -1906,14 +1933,14 @@ mod tests {
 
     #[test]
     fn spill_keys_are_closed_and_attempt_unique() {
-        let first = spill_part_key("idx", "gen", 1, 2, 3, 4);
+        let first = spill_part_key("default", "idx", "p", 1, 2, 3, 4);
         assert_eq!(
             first,
-            "_tarn/v1/indexes/idx/staging/gen/seg_3/from_task_1_2_4.spill"
+            "_tarn/v1/tenants/default/staging/idx/p/seg_3/from_task_1_2_4.spill"
         );
-        let second = spill_part_key("idx", "gen", 1, 2, 3, 5);
+        let second = spill_part_key("default", "idx", "p", 1, 2, 3, 5);
         assert_ne!(first, second, "a new part never reuses a key");
-        let other_attempt = spill_part_key("idx", "gen", 1, 3, 3, 4);
+        let other_attempt = spill_part_key("default", "idx", "p", 1, 3, 3, 4);
         assert_ne!(first, other_attempt, "a retry never reuses a key");
     }
 }

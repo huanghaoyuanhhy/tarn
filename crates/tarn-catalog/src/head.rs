@@ -124,7 +124,7 @@ mod tests {
         let tenant = tenant();
         let keys = vec![
             version_key(&tenant, 3).unwrap(),
-            "_tarn/v1/catalog/tenants/default/versions/junk.json".to_owned(),
+            "_tarn/v1/tenants/default/catalog/versions/junk.json".to_owned(),
             version_key(&tenant, 7).unwrap(),
             version_key(&tenant, 5).unwrap(),
         ];

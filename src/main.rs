@@ -58,6 +58,9 @@ enum Command {
     /// attempt identities.
     #[command(name = "index-resume")]
     Resume {
+        /// The tenant the build's workspace lives under.
+        #[arg(long, default_value = "default", value_name = "TENANT")]
+        tenant: String,
         /// The index identity the build reported.
         #[arg(long, value_name = "INDEX")]
         index: String,
@@ -95,9 +98,11 @@ async fn try_main() -> Result<bool, Box<dyn std::error::Error>> {
     match args.command {
         None | Some(Command::Serve) => serve(config).await.map(|()| true),
         Some(Command::Build { mount }) => index_build::run_build(&config, &mount).await,
-        Some(Command::Resume { index, plan }) => {
-            index_build::run_resume(&config, &index, &plan).await
-        }
+        Some(Command::Resume {
+            tenant,
+            index,
+            plan,
+        }) => index_build::run_resume(&config, &tenant, &index, &plan).await,
     }
 }
 

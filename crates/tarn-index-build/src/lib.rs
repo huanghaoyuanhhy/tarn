@@ -54,10 +54,10 @@ pub use meta::{
     schema_identity, validate as validate_index_meta,
 };
 pub use plan::{
-    BuildPlanRecord, CapturedPlan, INDEXES_PREFIX, IndexBuildConfig, IndexBuildService,
-    InvalidationReason, PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile,
-    PlanRouting, PlanValidity, PublishCondition, RecoveredBuild, Recovery,
-    index_meta_head_from_keys, index_meta_versions_prefix, plan_key,
+    BuildPlanRecord, CapturedPlan, IndexBuildConfig, IndexBuildService, InvalidationReason,
+    PLAN_SCHEMA_VERSION, PlanBinding, PlanDeleteFile, PlanError, PlanInputFile, PlanRouting,
+    PlanValidity, PublishCondition, RecoveredBuild, Recovery, index_meta_head_from_keys,
+    index_meta_versions_prefix, indexes_prefix, plan_key, staging_prefix, staging_root,
 };
 pub use publish::{PublicationOutcome, attempt_publication};
 pub use reduce::{

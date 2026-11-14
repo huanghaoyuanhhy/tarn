@@ -740,6 +740,7 @@ mod tests {
     fn plan(dimension: u32, k: u32, s: u32, metric: DistanceMetric) -> BuildPlanRecord {
         let plan = BuildPlanRecord {
             schema_version: PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),

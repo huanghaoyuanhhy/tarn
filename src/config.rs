@@ -1,13 +1,13 @@
 //! Startup configuration.
 //!
 //! The `storage` section describes Tarn's own object storage, shared by both
-//! planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`,
-//! and the index plane keeps its objects (segments, manifest, `current`
-//! pointer) here under its own key prefix. Its shape mirrors the Source API
-//! request body (`PUT /v1/sources/{source_name}`) from the design document, so
-//! the same storage can later be registered as a Source verbatim. The `vault`
-//! section uses the same provider-tagged shape and controls how Source
-//! credentials are sealed at rest in the catalog.
+//! planes: every tenant's subtree under `_tarn/v1/tenants/<tenant>/` holds
+//! the catalog's version chain (`catalog/versions/`), the index plane's
+//! published objects (`indexes/`) and the build workspace (`staging/`). Its
+//! shape mirrors the Source API request body (`PUT /v1/sources/{source_name}`)
+//! from the design document, so the same storage can later be registered as a
+//! Source verbatim. The `vault` section uses the same provider-tagged shape
+//! and controls how Source credentials are sealed at rest in the catalog.
 
 use std::path::{Path, PathBuf};
 
@@ -24,8 +24,8 @@ pub struct Config {
     /// HTTP listener settings.
     #[serde(default)]
     pub server: ServerConfig,
-    /// Tarn's own object storage, shared by both planes: catalog records
-    /// under `_tarn/v1/catalog/`, index-plane objects under their own prefix.
+    /// Tarn's own object storage, shared by both planes: every tenant's
+    /// subtree under `_tarn/v1/tenants/<tenant>/`.
     pub storage: SourceSpec,
     /// Credentials vault sealing Source secrets at rest. Defaults to
     /// [`VaultConfig::Noop`] — plain JSON — when the section is absent.

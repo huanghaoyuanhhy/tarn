@@ -30,7 +30,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::plan::{BuildPlanRecord, INDEXES_PREFIX};
+use crate::plan::{BuildPlanRecord, indexes_prefix, staging_prefix};
 
 /// Completion-record schema version. Changing the layout changes the
 /// version.
@@ -42,28 +42,42 @@ pub const STATUS_SCHEMA_VERSION: u32 = 1;
 /// number is the identity: retries never overwrite another attempt's
 /// record, so recovery can always tell which attempt a record belongs to.
 #[must_use]
-pub fn training_record_key(index_id: &str, plan_id: &str, attempt: u32) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/training-results/{attempt}.json")
+pub fn training_record_key(tenant: &str, index_id: &str, plan_id: &str, attempt: u32) -> String {
+    format!(
+        "{}training-results/{attempt}.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// The prefix holding every training attempt's completion record of one
 /// build; recovery lists it to discover the attempts that ran.
 #[must_use]
-pub fn training_results_prefix(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/training-results/")
+pub fn training_results_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}training-results/",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one frozen training artifact under its generation
 /// (design §3): the key the published index meta will reference.
 #[must_use]
-pub fn training_artifact_key(index_id: &str, index_generation: &str, training_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/generations/{index_generation}/training/{training_id}")
+pub fn training_artifact_key(
+    tenant: &str,
+    index_id: &str,
+    index_generation: &str,
+    training_id: &str,
+) -> String {
+    format!(
+        "{}{index_id}/generations/{index_generation}/training/{training_id}",
+        indexes_prefix(tenant)
+    )
 }
 
 /// Object key of one build's informational status document.
 #[must_use]
-pub fn status_key(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/status.json")
+pub fn status_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!("{}status.json", staging_prefix(tenant, index_id, plan_id))
 }
 
 /// The current unix time. Every record's completion timestamp comes from
@@ -234,6 +248,7 @@ impl TrainingRecord {
                     return Err("training_id is not a UUID".to_owned());
                 };
                 let derived = training_artifact_key(
+                    &plan.tenant,
                     &plan.index_id,
                     &plan.index_generation,
                     &uuid.to_string(),
@@ -305,6 +320,7 @@ mod tests {
         let index_id = "idx".to_owned();
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: plan_id.clone(),
             index_generation: generation.clone(),
             index_id: index_id.clone(),
@@ -373,6 +389,7 @@ mod tests {
             outcome: TrainingOutcome::Trained {
                 training_id: training_id.clone(),
                 artifact_key: training_artifact_key(
+                    &plan.tenant,
                     &plan.index_id,
                     &plan.index_generation,
                     &training_id,
@@ -484,16 +501,16 @@ mod tests {
     #[test]
     fn keys_follow_the_documented_layout() {
         assert_eq!(
-            training_record_key("idx", "p", 3),
-            "_tarn/v1/indexes/idx/builds/p/training-results/3.json"
+            training_record_key("default", "idx", "p", 3),
+            "_tarn/v1/tenants/default/staging/idx/p/training-results/3.json"
         );
         assert_eq!(
-            training_artifact_key("idx", "g", "t"),
-            "_tarn/v1/indexes/idx/generations/g/training/t"
+            training_artifact_key("default", "idx", "g", "t"),
+            "_tarn/v1/tenants/default/indexes/idx/generations/g/training/t"
         );
         assert_eq!(
-            status_key("idx", "p"),
-            "_tarn/v1/indexes/idx/builds/p/status.json"
+            status_key("default", "idx", "p"),
+            "_tarn/v1/tenants/default/staging/idx/p/status.json"
         );
     }
 }

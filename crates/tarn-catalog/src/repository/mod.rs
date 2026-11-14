@@ -72,6 +72,9 @@ pub struct SourceEntity {
 /// The published state of a Mount, as returned by reads and writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MountEntity {
+    /// The tenant the entity belongs to, carried so the index plane can
+    /// scope its keys without re-deriving it.
+    pub tenant: String,
     pub path: MountPath,
     pub spec: MountSpec,
     pub revision: String,
@@ -489,7 +492,7 @@ impl MountRepository {
             .mounts
             .get(path.as_str())
             .ok_or(RepoError::NotFound)?;
-        Ok(mount_entity(path, entry))
+        Ok(mount_entity(&request_tenant(), path, entry))
     }
 
     /// List all active Mounts, ordered by logical path.
@@ -507,7 +510,7 @@ impl MountRepository {
                     key: path.clone(),
                     detail: "snapshot mount key is not a valid mount path".into(),
                 })?;
-                Ok(mount_entity(&path, entry))
+                Ok(mount_entity(&request_tenant(), &path, entry))
             })
             .collect()
     }
@@ -539,7 +542,7 @@ impl MountRepository {
             .await?;
         let entry = snapshot_entry(applied.snapshot.mounts.get(path.as_str()), path.as_str())?;
         Ok(PutOutcome {
-            entity: mount_entity(path, entry),
+            entity: mount_entity(&request_tenant(), path, entry),
             created: applied.created,
         })
     }
@@ -580,8 +583,9 @@ fn source_entity(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEn
     }
 }
 
-fn mount_entity(path: &MountPath, entry: &MountEntry) -> MountEntity {
+fn mount_entity(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
     MountEntity {
+        tenant: tenant.to_string(),
         path: path.clone(),
         spec: entry.spec.clone(),
         revision: entry.revision.clone(),
@@ -599,10 +603,11 @@ pub fn source_from_snapshot(name: &SourceName, entry: &EntityEntry<SourceSpec>) 
     source_entity(name, entry)
 }
 
-/// Rebuild a Mount view from an entry of a resolved snapshot.
+/// Rebuild a Mount view from an entry of a resolved snapshot. The tenant is
+/// the one the snapshot was resolved under — pass [`Catalog::tenant`].
 #[must_use]
-pub fn mount_from_snapshot(path: &MountPath, entry: &MountEntry) -> MountEntity {
-    mount_entity(path, entry)
+pub fn mount_from_snapshot(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
+    mount_entity(tenant, path, entry)
 }
 
 /// Mint the next entity revision. The value is opaque — compared for
@@ -664,6 +669,14 @@ impl Catalog {
     #[must_use]
     pub fn store(&self) -> &ObjectStore {
         &self.state.store
+    }
+
+    /// The tenant every request resolves to today. Consumers that build
+    /// index-plane keys from published entities carry the tenant from here
+    /// instead of re-deriving it.
+    #[must_use]
+    pub fn tenant(&self) -> TenantId {
+        request_tenant()
     }
 
     /// Resolve the current snapshot once for a whole request: every entity a

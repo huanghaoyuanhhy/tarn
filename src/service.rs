@@ -7,6 +7,7 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use std::sync::Arc;
+use tarn_catalog::layout::TenantId;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
 use tarn_catalog::snapshot::CatalogSnapshot;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
@@ -157,7 +158,8 @@ impl MountService {
         // One snapshot per request: the mount and its Source are read from
         // the same committed catalog version, so they can never disagree.
         let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
-        let entity = catalog_mount(&catalog, path).ok_or(MountError::NotFound)?;
+        let entity =
+            catalog_mount(&self.catalog.tenant(), &catalog, path).ok_or(MountError::NotFound)?;
 
         let observation = match entity.spec.format {
             TableFormat::Iceberg => self
@@ -272,7 +274,8 @@ impl MountService {
         meter: Arc<ReadMeter>,
     ) -> Result<ResolvedMount, MountError> {
         let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
-        let entity = catalog_mount(&catalog, path).ok_or(MountError::NotFound)?;
+        let entity =
+            catalog_mount(&self.catalog.tenant(), &catalog, path).ok_or(MountError::NotFound)?;
         let declared = entity.spec.vector_schema.dimension;
         if declared as usize != query.vector.len() {
             return Err(MountError::DimensionMismatch {
@@ -339,7 +342,7 @@ impl MountService {
             .snapshot()
             .await
             .map_err(tarn_index_build::BuildResolveError::Repo)?;
-        let entity = catalog_mount(&catalog, path)
+        let entity = catalog_mount(&self.catalog.tenant(), &catalog, path)
             .ok_or(tarn_index_build::BuildResolveError::MountMissing)?;
         if matches!(
             entity.spec.format,
@@ -375,10 +378,17 @@ fn map_reader_error(err: ReaderError) -> ResolveFault {
 
 /// The Mount entity a resolved snapshot carries under `path`. The snapshot's
 /// keys are validated at decode, so the entry is rebuilt against the stored
-/// canonical key, not the request's spelling.
-fn catalog_mount(snapshot: &CatalogSnapshot, path: &MountPath) -> Option<MountEntity> {
+/// canonical key, not the request's spelling. The tenant is the one the
+/// snapshot was resolved under.
+fn catalog_mount(
+    tenant: &TenantId,
+    snapshot: &CatalogSnapshot,
+    path: &MountPath,
+) -> Option<MountEntity> {
     let (_, entry) = snapshot.mounts.get_key_value(path.as_str())?;
-    Some(tarn_catalog::repository::mount_from_snapshot(path, entry))
+    Some(tarn_catalog::repository::mount_from_snapshot(
+        tenant, path, entry,
+    ))
 }
 
 /// The Source record a mount names, read from the request's resolved

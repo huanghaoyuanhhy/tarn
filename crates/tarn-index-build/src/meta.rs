@@ -13,13 +13,13 @@ use serde::{Deserialize, Serialize};
 use tarn_index::meta::{BindingView, metric_name, normalization_name};
 
 pub use tarn_index::meta::{
-    DELETE_POLICY, INDEXES_PREFIX, IndexMeta, META_SCHEMA_VERSION, MetaBinding, MetaFileRef,
-    MetaIndexedFile, MetaQueryConfig, MetaRouting, MetaSegment, MetaSnapshot, MetaTraining,
+    DELETE_POLICY, IndexMeta, META_SCHEMA_VERSION, MetaBinding, MetaFileRef, MetaIndexedFile,
+    MetaQueryConfig, MetaRouting, MetaSegment, MetaSnapshot, MetaTraining,
     TRAINING_DESCRIPTOR_VERSION, schema_identity,
 };
 
 use crate::map::MapRouting;
-use crate::plan::{BuildPlanRecord, PublishCondition};
+use crate::plan::{BuildPlanRecord, PublishCondition, staging_prefix};
 
 /// Construct the publication candidate from validated build facts. The
 /// caller has proved every input: the plan passed its gate, the training
@@ -281,6 +281,7 @@ pub fn validate(
     }
     for segment in &meta.segments {
         let derived = crate::reduce::segment_object_key(
+            &plan.tenant,
             &plan.index_id,
             &plan.index_generation,
             &segment.segment_id,
@@ -294,6 +295,7 @@ pub fn validate(
     }
     if let Some(training) = &meta.training {
         let derived = crate::stage::training_artifact_key(
+            &plan.tenant,
             &plan.index_id,
             &plan.index_generation,
             &training.training_id,
@@ -455,14 +457,20 @@ pub const PUBLISH_RESULT_SCHEMA_VERSION: u32 = 2;
 
 /// Object key of one build's publish intent.
 #[must_use]
-pub fn publish_intent_key(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/publish-intent.json")
+pub fn publish_intent_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}publish-intent.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 /// Object key of one build's publish result.
 #[must_use]
-pub fn publish_result_key(index_id: &str, plan_id: &str) -> String {
-    format!("{INDEXES_PREFIX}{index_id}/builds/{plan_id}/publish-result.json")
+pub fn publish_result_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+    format!(
+        "{}publish-result.json",
+        staging_prefix(tenant, index_id, plan_id)
+    )
 }
 
 #[cfg(test)]
@@ -474,6 +482,7 @@ mod tests {
     fn plan_fixture() -> BuildPlanRecord {
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
+            tenant: "default".to_owned(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "idx".to_owned(),
@@ -550,6 +559,7 @@ mod tests {
     fn trained_facts(plan: &BuildPlanRecord) -> (Option<TrainedDescriptor>, Option<MapRouting>) {
         let training_id = uuid::Uuid::new_v4().to_string();
         let key = crate::stage::training_artifact_key(
+            &plan.tenant,
             &plan.index_id,
             &plan.index_generation,
             &training_id,
@@ -568,6 +578,7 @@ mod tests {
             ordinal,
             segment_id: id.to_owned(),
             object_key: crate::reduce::segment_object_key(
+                &plan.tenant,
                 &plan.index_id,
                 &plan.index_generation,
                 id,

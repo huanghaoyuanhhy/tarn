@@ -1,16 +1,18 @@
 //! Control-plane object keys.
 //!
-//! `_tarn/v1` is tarn's namespace in the shared storage: the catalog plane
-//! keeps its objects in the `_tarn/v1/catalog/` subtree, and the index plane
-//! sits beside it under its own prefix. The catalog's own state is one JSON
-//! snapshot per tenant version under `tenants/<tenant>/versions/`, named
-//! `{u64::MAX - version:020}.json` after Lance V2 so the lexicographically
-//! first key of an ascending listing is the newest version.
+//! `_tarn/v1` is tarn's namespace in the shared storage, and every tenant
+//! owns one subtree under `_tarn/v1/tenants/<tenant>/`: the catalog chain,
+//! the index plane and the build workspace are siblings inside it. The
+//! catalog's own state is one JSON snapshot per tenant version under
+//! `catalog/versions/`, named `{u64::MAX - version:020}.json` after Lance V2
+//! so the lexicographically first key of an ascending listing is the newest
+//! version.
 
 pub const CATALOG_PREFIX: &str = "_tarn/v1";
 
-/// Root of the per-tenant version chains.
-pub const TENANTS_PREFIX: &str = "_tarn/v1/catalog/tenants/";
+/// Root of the per-tenant subtrees: the catalog version chain, the index
+/// plane and the build workspace are siblings under one tenant.
+pub const TENANTS_PREFIX: &str = "_tarn/v1/tenants/";
 
 /// The tenant every request resolves to until multi-tenancy lands.
 pub const DEFAULT_TENANT: &str = "default";
@@ -70,7 +72,7 @@ impl std::fmt::Display for TenantId {
 /// Prefix of one tenant's version chain.
 #[must_use]
 pub fn versions_prefix(tenant: &TenantId) -> String {
-    format!("{TENANTS_PREFIX}{}/versions/", tenant.as_str())
+    format!("{TENANTS_PREFIX}{}/catalog/versions/", tenant.as_str())
 }
 
 /// Object key of one catalog version. Versions start at 1 (the genesis
@@ -124,11 +126,11 @@ mod tests {
         // Hand-derived: version 1 encodes to u64::MAX - 1, 20 digits wide.
         assert_eq!(
             version_key(&tenant, 1).unwrap(),
-            "_tarn/v1/catalog/tenants/default/versions/18446744073709551614.json"
+            "_tarn/v1/tenants/default/catalog/versions/18446744073709551614.json"
         );
         assert_eq!(
             version_key(&tenant, 2).unwrap(),
-            "_tarn/v1/catalog/tenants/default/versions/18446744073709551613.json"
+            "_tarn/v1/tenants/default/catalog/versions/18446744073709551613.json"
         );
         // Version 0 is not part of any chain.
         assert_eq!(version_key(&tenant, 0), None);
@@ -157,16 +159,16 @@ mod tests {
 
         // Full keys, bare names, foreign objects, tampered digits.
         assert_eq!(
-            parse_version("_tarn/v1/catalog/tenants/default/versions/18446744073709551615.json"),
+            parse_version("_tarn/v1/tenants/default/catalog/versions/18446744073709551615.json"),
             None,
             "encoded u64::MAX is version 0, which no chain contains"
         );
         assert_eq!(parse_version("18446744073709551614.json"), Some(1));
         for rejected in [
-            "_tarn/v1/catalog/tenants/default/versions/1844674407370955161.json",
-            "_tarn/v1/catalog/tenants/default/versions/184467440737095516140.json",
-            "_tarn/v1/catalog/tenants/default/versions/1844674407370955161x.json",
-            "_tarn/v1/catalog/tenants/default/versions/current.json",
+            "_tarn/v1/tenants/default/catalog/versions/1844674407370955161.json",
+            "_tarn/v1/tenants/default/catalog/versions/184467440737095516140.json",
+            "_tarn/v1/tenants/default/catalog/versions/1844674407370955161x.json",
+            "_tarn/v1/tenants/default/catalog/versions/current.json",
         ] {
             assert_eq!(parse_version(rejected), None, "{rejected}");
         }
