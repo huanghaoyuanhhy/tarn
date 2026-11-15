@@ -194,13 +194,7 @@ pub fn plan(
     let bound = bind(source, query, limits)?;
 
     if query.mode.unwrap_or_default() == SearchMode::Exact {
-        return Ok(SearchPlan {
-            bound,
-            access: AccessPlan::Scan {
-                files: all_files(source),
-            },
-            reason: PlanReason::ExactRequested,
-        });
+        return Ok(scan_all(source, bound, PlanReason::ExactRequested));
     }
 
     // `auto`: rules over the published-meta candidate the composition layer
@@ -213,13 +207,7 @@ pub fn plan(
             PublishedIndex::Unreadable { detail } => PlanReason::IndexUnreadable(detail.clone()),
             PublishedIndex::Parsed(_) => unreachable!("handled by the branch above"),
         };
-        return Ok(SearchPlan {
-            bound,
-            access: AccessPlan::Scan {
-                files: all_files(source),
-            },
-            reason,
-        });
+        return Ok(scan_all(source, bound, reason));
     };
 
     if let Err(detail) = meta.validate_structure() {
@@ -276,7 +264,7 @@ fn scan_all(source: &ScanSource, bound: BoundQuery, reason: PlanReason) -> Searc
     SearchPlan {
         bound,
         access: AccessPlan::Scan {
-            files: all_files(source),
+            files: all_file_refs(source),
         },
         reason,
     }
@@ -449,10 +437,6 @@ pub(crate) fn all_file_refs(source: &ScanSource) -> Vec<FileRef> {
     (0..source.files.len())
         .map(|file_idx| FileRef { file_idx })
         .collect()
-}
-
-fn all_files(source: &ScanSource) -> Vec<FileRef> {
-    all_file_refs(source)
 }
 
 fn compile_filter(
