@@ -7,7 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+bytes = "1"
+foyer = "0.22"
 opendal = { version = "0.59", features = ["services-s3", "services-fs", "services-memory"] }
+serde = { version = "1", features = ["derive"] }
 tarn-core = { path = "../tarn-core" }
 thiserror = "2"
 tokio = { version = "1", features = ["rt", "sync"] }
