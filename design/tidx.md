@@ -15,13 +15,16 @@ and verified with fixed-format test fixtures. Phase 1 of the
 [index build plan](index-build.md) (§15) implemented the pure-vector slice of
 this format in [tarn-index](../crates/tarn-index/README.md): the tail anchors
 (§3), the pure-vector chunk layout (§4), `VectorConfig`, `FileManifest`,
-`Centroids`, `Transform`, `ClusterDirectory` and `ChunkDirectory` (§6.4, §5,
-§8), a streaming segment writer and a fully validating reader, pinned by
-committed fixed-format fixtures. The scalar sections (§7), the cache
-integration (§9) remain a design; the query path landed in 2026-11 (bounded
-range reads over the shared validation logic — see the [search
-design](search.md) §14.3 and `tarn-index::tidx::bounded`). There are no deployed
-TIDX files to migrate.
+`ClusterDirectory` and `ChunkDirectory` (§6.4, §5, §8), a streaming segment
+writer and a fully validating reader, pinned by committed fixed-format
+fixtures. The scalar sections (§7), the cache integration (§9) remain a
+design; the query path landed in 2026-11 (bounded range reads over the shared
+validation logic — see the [search design](search.md) §14.3 and
+`tarn-index::tidx::bounded`). Format major 2 deletes the per-segment
+Centroids/Transform sections — the shared training artifact becomes the sole
+authority for centroids and rotation — renumbers the section kinds densely,
+and gives every chunk an SQ8 refine extent (§6.5, §8.2). No TIDX files were
+ever deployed, so there is nothing to migrate.
 
 ## 1 Core design principles and specification boundaries
 
@@ -34,10 +37,10 @@ TIDX files to migrate.
 | Publication entry point | An independent index meta JSON atomically switches the complete index generation through CAS |
 | Read and cache unit | Chunk is the I/O, CRC32C, and Foyer data-cache unit; a nonempty Cluster may contain multiple Chunks |
 | Cluster ownership | Each nonempty global cluster belongs wholly to one segment; a segment may contain several complete clusters |
-| Alignment | Chunk absolute offsets align to 4 KiB; hot arrays align to 64 B relative to the Chunk start; memory-base alignment is guaranteed separately |
+| Alignment | Chunk absolute offsets align to 4 KiB; hot arrays align to 64 B relative to the Chunk start; each chunk's SQ8 refine extent starts on its own 4 KiB boundary; memory-base alignment is guaranteed separately |
 | Scalar filter semantics | Preserve the query layer's three-valued logic; exact support for =, !=, and AND/OR/NOT, retaining NULL and NaN masks |
 | Unsupported predicates | Discard this request's ANN candidates and scan its complete pinned snapshot; evaluate the complete predicate before Top-K |
-| Vector quantization | RaBitQ 1-bit, two f32 factors b and m per vector, SoA within each chunk |
+| Vector quantization | RaBitQ 1-bit, two f32 factors b and m per vector, SoA within each chunk; a second per-chunk SQ8 refine extent (one signed 8-bit residual code per dimension plus a per-vector scale) rescores candidates against the dequantized reconstruction |
 | Correctness | Exact scalar filtering; cluster-level coarse pruning may have false positives; vector Top-K is approximate, and refinement cannot recover candidates that were not retrieved |
 
 Chunk size and compute tile size are separate tuning parameters with explicit
@@ -158,18 +161,21 @@ chain.)
 | segment_ordinal, segment_id, object key, byte length, referenced_files, and optional footer-range hint | index meta JSON | Map each nonempty partition to its immutable object and validate local file references |
 | Logical configuration such as vector field, metric, dimension, and scalar index fields | index meta JSON | Describe the logical index the user requested |
 | Current file's index_generation and segment_id | .tidx Footer, also registered in JSON | Verify that the expected object was loaded and constrain cache identity |
-| Physical VectorConfig, actual centroids, transform, and codec/layout | .tidx | Decoding a segment requires its actual build parameters |
+| Physical VectorConfig and codec/layout | .tidx | Decoding a segment requires its actual build parameters; centroids and rotation are not among them (see below) |
 | Local mapping from file_id to file identity/path, dictionaries, cluster and chunk directories, and CRCs | .tidx | Make file-local IDs and byte interpretation self-describing |
 
 The JSON logical configuration must agree with repeated field IDs, metric,
 dimension, and preprocessing rules in .tidx. JSON cannot override physical decoding
-parameters. The immutable training artifact holds all global centroids and the
-actual rotation. Each segment retains that same rotation and the exact centroid
-subset it uses, bound by training_id, so it remains independently decodable.
-Scalar dictionaries and file_id numbering remain local to each segment.
-FileManifest's source-file set and identities must equal that segment's
-referenced_files; every reference belongs to indexed_files. References may overlap
-between segments without duplicating rows.
+parameters. The immutable training artifact — referenced by
+VectorConfig.training_id and by the published meta's training descriptor — is
+the sole authority for the global centroid table C[K,D] and the rotation
+R[D,D]: since format major 2 the .tidx carries no centroid or rotation bytes.
+A segment decodes against the training rows its cluster interval selects,
+bound by training_id, so the parameters it needs are still frozen and
+recoverable. Scalar dictionaries and file_id numbering remain local to each
+segment. FileManifest's source-file set and identities must equal that
+segment's referenced_files; every reference belongs to indexed_files.
+References may overlap between segments without duplicating rows.
 
 The training descriptor contains version, object_key, file_len, crc32c, and
 training_id. crc32c is eight hexadecimal digits over the complete artifact bytes.
@@ -293,7 +299,8 @@ actual values from validated metadata, never from compile-time profile constants
 
 ~~~text
 code_len(D) = ceil(D*B/8) = ceil(D/8)
-row_base_bytes(D) = code_len(D) + 4 + 4 + 8
+refine_code_len(D) = D                        // SQ8 refine plane, §6.5
+row_base_bytes(D) = code_len(D) + refine_code_len(D) + 4 + 4 + 4 + 8
 K_recommended = clamp(next_power_of_two(ceil(4*sqrt(N_plan))), 256, 16384)
 K = min(K_recommended, floor_power_of_two(N_sample_accepted))
 S = clamp(ceil(N_plan*row_base_bytes(D)/T_seg), 1, min(S_max,K))
@@ -329,30 +336,28 @@ cache value. All arithmetic is checked, and working sets remain bounded.
 The builder sequentially writes Data Chunks, Metadata Sections, and the Footer,
 then the fixed Trailer, without rewriting the beginning of the file. Given
 file_len, a single read of the final min(file_len, 64 KiB) retrieves the complete
-root directory. Centroids, dictionaries, and large directories are still loaded
-separately through their references.
+root directory. The shared training artifact's centroid table, dictionaries, and
+large directories are still loaded separately through their references.
 
 ~~~text
 offset 0
 Prefix 16 B                           TIDX + version
 Zero Padding                          To the first Chunk's 4 KiB boundary
 Data Chunks Region                    Each Chunk starts independently aligned
-  Cluster 0 / Chunk 0                  payload + trailing padding
-  Cluster 0 / Chunk 1                  payload + trailing padding
+  Cluster 0 / Chunk 0                  coarse payload + refine extent + padding
+  Cluster 0 / Chunk 1                  coarse payload + refine extent + padding
   Cluster 1 / Chunk ...
 Metadata Sections Region              Independent addressing and checksums
   VectorConfig             kind=1     Dimension, metric, quantization config
   FileManifest             kind=2     Segment-local file_id → Parquet path
-  Centroids                kind=3     Rotated-space f32 centroids [local_cluster_count, D]
-  Transform                kind=4     f32 rotation matrix [D, D]
-  ScalarFieldDir           kind=5     Field and scalar-component directory
-  ScalarDicts              kind=6     Sorted dictionaries per field in segment
-  ClusterEquality          kind=7     Cluster-level equality-presence bitmaps
-  ClusterDirectory         kind=8     Cluster → Chunks
-  ChunkDirectory           kind=9     Chunk → offset / lengths / CRC
-  ClusterMinMax            kind=10    Reserved, optional
-  ChunkMinMax              kind=11    Reserved, optional
-  ScalarValues             kind=12    Reserved future exact-filtering component
+  ClusterDirectory         kind=3     Cluster → Chunks
+  ChunkDirectory           kind=4     Chunk → offsets / lengths / CRCs (v2)
+  ScalarFieldDir           kind=5     Reserved, not written
+  ScalarDicts              kind=6     Reserved, not written
+  ClusterEquality          kind=7     Reserved, optional coarse pruning
+  ClusterMinMax            kind=8     Reserved, optional
+  ChunkMinMax              kind=9     Reserved, optional
+  ScalarValues             kind=10    Reserved future exact-filtering component
 Footer                                64 B header + SectionEntry[N]
 Trailer 64 B                          Footer range, CRC, final TIDX
 EOF
@@ -361,8 +366,10 @@ EOF
 The diagram shows the recommended physical order. Readers use directories to
 locate data and do not depend on metadata section order. The Footer is the entry
 point to the current .tidx file's complete byte directory; large tables reside in
-independent sections. Centroids and Transform use 64 B alignment. Other metadata
-sections use 8 B alignment, and the Footer start is also aligned to 8 B.
+independent sections. All metadata sections use 8 B alignment, and the Footer
+start is also aligned to 8 B; the former 64 B hot-section alignment existed only
+for the deleted Centroids/Transform sections. Chunk-internal hot subsections
+keep their 64 B alignment (§4).
 
 File-level section and chunk directories use absolute file offsets. Chunk
 subsection directories use offsets relative to the Chunk start. Each component
@@ -382,8 +389,8 @@ directory in one tail read.
 
 | Offset | Field | Type | Description |
 | ---: | --- | --- | --- |
-| 0 | format_major | u16 | 1 in the first version |
-| 2 | format_minor | u16 | 0 in the first version |
+| 0 | format_major | u16 | 2 in this version; major 1 was never published |
+| 2 | format_minor | u16 | 0 in this version |
 | 4 | trailer_len | u32 | Fixed at 64 |
 | 8 | footer_offset | u64 | Absolute file offset of the Footer |
 | 16 | footer_len | u64 | Footer byte length |
@@ -437,7 +444,7 @@ window.
 | 6 | version | u16 | Component format version |
 | 8 | flags | u32 | Bit 0 is REQUIRED; all other bits are zero in the first version |
 | 12 | codec | u16 | 0, or NONE, in the first version |
-| 14 | alignment_log2 | u8 | Only 3 or 6 in the first version |
+| 14 | alignment_log2 | u8 | Only 3 (8 B) in this version; the 64 B value belonged to the deleted Centroids/Transform sections |
 | 15 | reserved_0 | u8 | Written as zero |
 | 16 | offset | u64 | Absolute file offset |
 | 24 | payload_len | u64 | Valid byte count |
@@ -454,26 +461,38 @@ offset % alignment == 0
 stored_len = align_up(payload_len, alignment)
 ~~~
 
-The first version allows at most one section per kind. VectorConfig, FileManifest,
-Centroids, Transform, ClusterDirectory, and ChunkDirectory are
+The first version allows at most one section per kind, and the kind codes are
+dense: `ALL[i].code() == i + 1`, from VectorConfig = 1 through ScalarValues = 10.
+VectorConfig, FileManifest,
+ClusterDirectory, and ChunkDirectory are
 required. ScalarFieldDir and ScalarDicts are also required when scalar indexing is
-declared. ClusterEquality provides optional coarse pruning. Kinds 10, 11, and 12
-are reserved and are not written in the first version. Future use follows the
+declared. ClusterEquality provides optional coarse pruning. Kinds 5 through 10
+carry the numbering above but are not written in this release: the scalar
+sections and coarse-pruning components remain design-only, and ClusterMinMax,
+ChunkMinMax, and ScalarValues are reserved outright. Future use follows the
 corresponding version and capability declarations.
+
+Format major 2 renumbered these codes after deleting the per-segment
+Centroids/Transform sections. Without the bump, an old file's kind-3 section
+(the old Centroids) would silently decode as the new ClusterDirectory; the
+major version makes that epoch loud, and major-1 files are rejected at the
+envelope.
 
 ### 3.4 Prefix binary specification
 
 | Offset | Field | Type | Description |
 | ---: | --- | --- | --- |
 | 0 | magic | u8[4] | ASCII TIDX |
-| 4 | format_major | u16 | 1 in the first version |
-| 6 | format_minor | u16 | 0 in the first version |
+| 4 | format_major | u16 | 2 in this version; major 1 was never published |
+| 6 | format_minor | u16 | 0 in this version |
 | 8 | prefix_len | u32 | Fixed at 16 |
 | 12 | reserved | u32 | Written as zero |
 
 The Prefix identifies the format. The normal tail-read path does not issue an
 additional request for it. Full-file validation checks that its version matches
-the Trailer. Internal components are identified by kind and version.
+the Trailer. An unknown major version is an envelope-level rejection: files
+written under major 1 are never reinterpreted under the new kind numbering.
+Internal components are identified by kind and version.
 
 ### 3.5 Opening validation and version compatibility
 
@@ -489,8 +508,9 @@ All ranges are bounded by the external length. Complete validation before fillin
 caches or restoring quantization contexts: a valid CRC can still belong to a
 different complete file.
 
-The occupied ranges [offset, offset + stored_len) of Sections and Chunks must lie
-after the Prefix and before the Footer, without overlapping one another. Validate
+The occupied ranges [offset, offset + stored_len) of Sections, the coarse
+payloads of Chunks, and each Chunk's SQ8 refine extent (§8.2) must lie after
+the Prefix and before the Footer, without overlapping one another. Validate
 checked arithmetic, directory lengths, duplicate IDs, alignment values, and
 resource limits before allocating and parsing. Subsection and array checks are
 covered in sections 4 and 8.
@@ -530,7 +550,9 @@ arbitrary slice.
 A valid payload target of 2 MiB (2,097,152 bytes) is the default, not a format
 constant. Compare 1, 2, and 4 MiB chunks with whole-cluster reads in benchmarks.
 The target includes the header, subsection directory, local scalar index, codes,
-both factors, locators, and internal padding, excluding trailing alignment padding.
+both factors, locators, and internal padding, excluding trailing alignment
+padding and the separate SQ8 refine extent, which is budgeted by its own derived
+length (§8.2).
 Small clusters may use small chunks; do not add invalid rows to reach the target.
 The directory always determines the actual Chunk length.
 
@@ -577,6 +599,14 @@ This is the recommended write order; readers locate subsections through the
 directory. LocalScalarIndex is required when scalar coverage is declared and may
 otherwise be absent. Alignment of offsets to 64 bytes and alignment of the loaded
 buffer's memory address are handled separately, as described in section 6.
+
+Since format major 2 each chunk also carries a second extent outside
+`payload_len`: the SQ8 refine block (§6.5, §8.2). It is not a subsection and has
+no directory entry; its absolute offset and CRC32C live in the v2
+ChunkDirectoryEntry, its length derives from row_count and dimension, and its
+trailing 4 KiB padding sits outside its CRC. The chunk's cached value remains
+the valid coarse payload; the refine block is addressed and fetched as its own
+range.
 
 ### 4.3 ChunkHeader Structure
 
@@ -691,6 +721,10 @@ does not replace the following structural checks:
   physical_row_offset must be within the file manifest and its physical row
   counts. Quantized bit patterns, finite factors, and context must satisfy the
   contract in section 6.1.
+- The chunk's SQ8 refine extent (§8.2) is 4 KiB aligned, starts at or after the
+  coarse span's end, holds exactly row_count × (D + 4) bytes in codes-then-factors
+  SoA order, and passes its own CRC32C; its occupied span takes part in the
+  file-level disjointness checks.
 
 Implementations follow the endianness and byte-encoding rules in section 1.3.
 Unvalidated bytes must not be directly reinterpreted as Rust structures or numeric
@@ -767,7 +801,7 @@ P(v) = v / ||v||             for cosine, when ||v|| > 0
 
 x_rot = R * P(x)
 q_rot = R * P(q)
-c_rot = Centroids[cluster_id]
+c_rot = C[global_cluster_id]    // from the shared training artifact (§6.4)
 r = x_rot - c_rot
 u = q_rot - c_rot
 
@@ -787,8 +821,9 @@ IP / cosine:
 ~~~
 
 Ordinary L2/IP does not normalize vectors to unit length, which would change the
-target distance or inner product. Centroids are already in the rotated space;
-c_rot read from storage must not be multiplied by R again. Factors, query norms,
+target distance or inner product. Centroids are already stored in the rotated
+space; the c_rot taken from the training artifact must not be multiplied by R
+again. Factors, query norms,
 and dot products all use the same coordinate convention above. Cosine uses the
 IP path after normalization.
 
@@ -809,7 +844,8 @@ errors in the general formula.
 
 A compute tile is a CPU batch, for example 32 vectors; a chunk is the read and
 cache unit. One chunk read brings in codes, both factors, the scalar index, and
-locators. Factors are used once per candidate score, not repeatedly loaded inside
+locators; the chunk's SQ8 refine extent is a separate bounded range (§8.2).
+Factors are used once per candidate score, not repeatedly loaded inside
 the per-dimension loop, and do not cause per-vector I/O.
 
 ~~~text
@@ -891,6 +927,7 @@ implicitly from reader compilation options:
 | code_layout, code_layout_version | ROW_MAJOR_LSB in the first version |
 | factor_codec | F32_BIAS_MULTIPLIER_SOA in the first version |
 | locator_codec | FILE_U32_ROW_U32 in the first version |
+| refine_encoding | 1 = Sq8ResidualScale: the chunk's SQ8 refine extent carries one signed 8-bit residual code per dimension plus a per-vector scale; 0 is invalid |
 | transform_kind, transform_version | Rotation representation and application convention |
 | global_num_clusters, num_segments, segment_ordinal | Frozen K, S, and this object's logical partition; must match meta |
 | num_clusters, total_vectors | u32 assigned cluster count including empty clusters, and u64 segment row count |
@@ -901,23 +938,26 @@ in the pinned index meta; local parameters cannot override the external source
 binding. In particular, the local metric must remain present because b has
 different meanings for L2 and IP.
 
-Centroids is a separate kind=3 section storing the c_rot values actually used
-during construction, in local cluster_id order. It contains every centroid in the
-partition's interval from §8.4, including empty clusters, with shape
-[num_clusters, dimension], occupying
-num_clusters × dimension × 4 B. This local_cluster_count is end(j)-start(j),
-not the generation's K. ClusterDirectory maps each local row to a
-global_cluster_id. Local values must exactly match the corresponding frozen
-training values; independently retraining a segment is forbidden. The full global
-table is in the shared training artifact and is used for query cluster selection;
-this local subset is used for q_rot-c_rot and independent file decoding. A full
+Centroids are not stored in the segment. Format major 2 deleted the kind=3
+Centroids section: the shared training artifact named by training_id is the
+sole authority for the c_rot values used during construction. A segment's local
+cluster_id j decodes against training row start(j) + j (§8.4), including empty
+clusters, so the effective table has shape [num_clusters, dimension] with
+num_clusters = end(j)-start(j), never the generation's K. ClusterDirectory maps
+each local row to its
+global_cluster_id. Independently retraining a segment is forbidden. The full global
+table is in the shared training artifact and is used for query cluster selection
+and per-cluster context restore; a segment reads its interval slice of that one
+table. A full
 4096 × 768 f32 table occupies 12 MiB. Centroids must not be reduced to f16 after
 encoding; final parameter values are fixed before encoding and reused by queries.
 
-Transform is a separate kind=4 section. The first version stores a row-major f32
-matrix identical to the shared training artifact, applies P before R, and fixes
-the numerical implementation convention for
-y[i] = sum_j R[i,j]*v[j]. A seed alone is insufficient to recover the same transform
+The rotation is likewise not stored in the segment; the kind=4 Transform
+section is deleted. The training artifact's row-major f32 matrix R is the sole
+authority. Preprocessing P is applied before R, and the numerical
+implementation convention for
+y[i] = sum_j R[i,j]*v[j] is fixed by the shared kernels in `tarn-index`. A seed
+alone is insufficient to recover the same transform
 across random number generators and library versions. Tests may use an explicit
 IDENTITY type, but that does not justify claims about the statistical properties
 of random rotation. Structured rotations, FastScan tile rearrangement, query
@@ -949,7 +989,7 @@ little-endian layout:
  34  factor_codec u16              // 0=F32_BIAS_MULTIPLIER_SOA
  36  locator_codec u16             // 0=FILE_U32_ROW_U32
  38  transform_kind u8             // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
- 39  reserved_0 u8 = 0
+ 39  refine_encoding u8            // 1=Sq8ResidualScale; 0 is invalid
  40  transform_version u16         // 1
  42  reserved_1 u16 = 0
  44  global_num_clusters u32
@@ -967,8 +1007,33 @@ little-endian layout:
 entry is `global_cluster_id u32`, `first_chunk_id u32`, `chunk_count u32`,
 `reserved u32=0`, `vector_count u64` (24 B, section 8.1); directory
 sections open with `count u32` + `reserved u32=0`. `ChunkDirectory`
-entries keep the 64-byte layout of section 8.2 unchanged. The
+entries moved to version 2 (section 8.2): the former 12 reserved bytes now
+hold `refine_offset` and `refine_crc32c` for the SQ8 refine extent. The
 `tarn-index` fixed-format fixtures pin all of these layouts.
+
+### 6.5 The SQ8 refine plane
+
+Beyond the 1-bit code and the two factors b and m, every encoded vector
+carries an SQ8 refine row: one signed 8-bit code per dimension of the rotated
+residual r = x_rot − c_rot (two's-complement bytes) plus one f32 scale
+s = max|residual_d| / 127. The maximum-magnitude dimension quantizes to
+exactly ±127 by construction, so no clamping ever fires. A zero residual
+degrades to a sentinel: s = 0 with all-zero code bytes, agreeing with the
+coarse zero-residual multiplier m = 0.
+
+The format does not store Σq8². The query side derives it from the code bytes
+in f64 at scoring time; a stored s²·Σq8² factor could underflow f32 at
+subnormal scales, so no second refine factor exists.
+
+The refine stage scores the exact metric against the dequantized
+reconstruction x̂ = c + s·q8. For squared L2, ‖r̂‖² + ‖u‖² − 2·s·⟨q8, u⟩ is
+that true squared distance; for IP and cosine it is ⟨q_rot, c_rot⟩ +
+s·(⟨q8, u⟩ + ⟨q8, c_rot⟩). Ranking noise is therefore only ‖x̂ − x‖: the
+returned ANN score is an estimate of the true metric, not an exact f32
+distance to the source vector. The coarse 1-bit scores remain
+candidate-generation-only estimates and are never returned. The refine stage
+re-scores the retained candidate pool (§9.2 step 7); the on-disk layout of the
+per-chunk refine extent is specified in §8.2.
 
 ## 7 Scalar Filtering Semantics (Three-Valued Logic)
 
@@ -1109,8 +1174,8 @@ types; it does not write empty placeholder tables:
 
 | Component | Statistics Scope | Purpose |
 | --- | --- | --- |
-| ClusterMinMax, section kind=10 | field_id, local cluster_id | Prune a complete routed cluster |
-| ChunkMinMax, section kind=11 | field_id, chunk_id | Prune before reading chunks |
+| ClusterMinMax, section kind=8 | field_id, local cluster_id | Prune a complete routed cluster |
+| ChunkMinMax, section kind=9 | field_id, chunk_id | Prune before reading chunks |
 | LocalMinMax, subsection kind=6 | field_id, local_id_start, row_count | Finer-grained pruning after a chunk is read |
 
 These IDs are interpreted within the current segment; LocalMinMax row ranges must
@@ -1125,7 +1190,7 @@ For example, price < 100 can exclude an entire statistics scope on this basis
 only when its valid min >= 100. Other cases still require exact row-level
 filtering. MinMax does not directly produce an exact row bitmap. Future range
 filtering may binary-search the sorted dictionary for a term interval and union
-its postings, or read optional ScalarValues (section kind=12, local subsection
+its postings, or read optional ScalarValues (section kind=10, local subsection
 kind=7) to evaluate comparisons. Without exact filtering support, a complete scan
 is required even when MinMax exists; filtering must not be deferred until after
 Top-K.
@@ -1141,7 +1206,7 @@ modified in place.
 
 ### 8.1 ClusterDirectory
 
-ClusterDirectory (kind=8) is indexed by consecutive segment-local cluster_id:u32
+ClusterDirectory (kind=3) is indexed by consecutive segment-local cluster_id:u32
 values. It contains every cluster in the partition's assigned interval, including
 empty clusters. Each entry represents one complete global cluster and records:
 
@@ -1162,7 +1227,7 @@ is emitted; its ordinal is recorded in meta instead (§8.4).
 
 ### 8.2 ChunkDirectoryEntry
 
-Each ChunkDir (kind=9) entry is exactly 64 bytes:
+Each ChunkDir (kind=4) entry is version 2 and exactly 64 bytes:
 
 | Offset | Field | Type | Description |
 | ---: | --- | --- | --- |
@@ -1170,18 +1235,34 @@ Each ChunkDir (kind=9) entry is exactly 64 bytes:
 | 4 | cluster_id | u32 | Owning cluster ID within the current segment |
 | 8 | cluster_row_start | u64 | Row offset within the complete owning cluster |
 | 16 | row_count | u32 | Number of vectors in the chunk |
-| 20 | chunk_version | u16 | 1 in the first version |
+| 20 | chunk_version | u16 | 2; the v1 layout is gone with format major 1 |
 | 22 | flags | u16 | 0 in the first version |
 | 24 | offset | u64 | Absolute file offset; offset % 4096 == 0 |
-| 32 | payload_len | u64 | Effective chunk payload length |
-| 40 | stored_len | u64 | Occupied span; align_up(payload_len, 4096) |
+| 32 | payload_len | u64 | Effective coarse payload length, excluding the refine extent |
+| 40 | stored_len | u64 | Occupied coarse span; align_up(payload_len, 4096) |
 | 48 | payload_crc32c | u32 | Effective payload CRC32C |
-| 52 | reserved | u8[12] | Reserved; write zero |
+| 52 | refine_offset | u64 | Absolute offset of the SQ8 refine extent; 4096-aligned, at or after offset + stored_len |
+| 60 | refine_crc32c | u32 | CRC32C over the refine extent's derived length |
 
-Reading payload_len bytes starting at offset is sufficient for exact filtering,
-scoring, and row location within the chunk. The CRC covers the effective payload,
-including internal padding but excluding trailing padding. stored_len is used
-only to determine occupied ranges and validate the layout. ChunkDirectory itself
+The coarse block keeps the version-1 fields; the writer places the refine
+extent directly after the coarse block's alignment padding, on its own 4 KiB
+boundary. The SQ8 refine extent (§6.5) is headerless, and its length is
+derived, never stored:
+
+~~~text
+refine_region_len = row_count * (D + 4)
+~~~
+
+The region holds codes-then-factors SoA over the chunk's rows: first all
+row_count signed SQ8 code blocks (one i8 two's-complement byte per dimension,
+rows × D bytes), then row_count little-endian f32 refine scales. The CRC covers
+exactly the derived length; the trailing padding to 4 KiB is outside it.
+Reading payload_len bytes at offset serves exact filtering, coarse scoring, and
+row location; refine rescoring (§9.2 step 7) additionally reads the refine
+extent as its own bounded range. The extent's occupied span
+[refine_offset, refine_offset + align_up(refine_region_len, 4096)) participates
+in the same disjointness and footer-bound checks as sections and coarse
+payloads (§3.5, §10.2). ChunkDirectory itself
 is verified as a metadata section; verification of its referenced chunk payloads
 cannot replace directory verification.
 
@@ -1199,8 +1280,9 @@ read unselected segments or source rows merely to repeat that audit.
 - The local FileManifest file set and object identities match the segment's
   referenced_files in index meta. All references belong to indexed_files, whose
   partition with scan_files satisfies §1.2.
-- Each local cluster's global_cluster_id is exactly interval_start + cluster_id,
-  and its centroid equals the shared training value. The directory contains the
+- Each local cluster's global_cluster_id is exactly interval_start + cluster_id;
+  the segment stores no centroid or rotation bytes, and the frozen values bind
+  through the validated training artifact (§6.4). The directory contains the
   complete assigned interval under §8.4; empty entries have the specified zero
   fields. Cross-segment file references may overlap, row records may not.
 - Every chunk belongs to exactly one cluster. All first_chunk_id/chunk_count
@@ -1213,7 +1295,8 @@ read unselected segments or source rows merely to repeat that audit.
   fields in ChunkHeader agree with the directory. All local bitmaps and arrays
   use the same [0, row_count) row domain.
 - offset is aligned to 4096 bytes, stored_len = align_up(payload_len, 4096), and
-  occupied chunk ranges do not overlap other chunks, metadata sections, the
+  occupied chunk ranges — each chunk's coarse span and its refine extent (§8.2) —
+  do not overlap other chunks, metadata sections, the
   prefix, or the footer/trailer.
 
 The u32 capacities of cluster_id, chunk_id, chunk_count, and file_id, and the u64
@@ -1246,8 +1329,10 @@ cluster_id(c) = c-start(segment_ordinal(c))
 
 Use checked widened integer arithmetic, including ceiling divisions. Partition j
 owns exactly [start(j),end(j)). Its TIDX has num_clusters = end(j)-start(j), and
-Centroids and ClusterDirectory contain this entire interval in order, including
-empty clusters. Every nonempty cluster has positive vector_count and chunk_count;
+ClusterDirectory contains this entire interval in order, including
+empty clusters. Centroid values are not stored in the segment: readers slice the
+shared training artifact's table by [start(j), end(j)) (§6.4). Every nonempty
+cluster has positive vector_count and chunk_count;
 all its Chunks cover [0,vector_count) contiguously without overlap. Empty local
 entries have vector_count = chunk_count = first_chunk_id = 0 and emit no Chunk.
 
@@ -1301,9 +1386,12 @@ generations can be evicted naturally; losing the cache must not lose
 authoritative data.
 
 Metadata and data have separate memory budgets. Prioritize the Footer,
-directories, and frequently used centroids for caching. Small dictionaries and
+directories, and the shared training artifact's centroid table for caching.
+Small dictionaries and
 cluster summaries can be prewarmed; load and retain large dictionaries and
-FileManifest within their budgets. Version 1 may read and validate large tables
+FileManifest within their budgets. The SQ8 refine extent is a second range of
+its chunk (§8.2); if it is cached at all, cache it under that chunk's identity,
+never as part of the payload value. Version 1 may read and validate large tables
 as whole sections. If paging is introduced later, each page must have its own
 directory entry and checksum. A whole-section CRC cannot validate an arbitrary
 slice.
@@ -1356,7 +1444,7 @@ The pipeline below describes the ANN path and its later scalar/cache extensions.
 3. **Route clusters to their owning segments.** Compute each selected cluster's
    ordinal through §8.4, skip declared empty partitions, and group by ordinal.
    Open each remaining TIDX once under §3.5; check UUIDs, lengths, training_id,
-   local centroids/rotation, and the arithmetic directory mapping. Skip empty
+   and the arithmetic directory mapping. Skip empty
    selected clusters after checking their local entries.
    Bind typed constants through each segment's own scalar dictionary; never move
    term IDs between segments. Apply available ClusterEquality to complete clusters,
@@ -1369,7 +1457,7 @@ The pipeline below describes the ANN path and its later scalar/cache extensions.
    in-flight bytes, and cache write bandwidth separately. Handle range merging
    separately from single-key deduplication. A bounded merged read for adjacent
    missing Chunks spans [first.offset,last.offset+last.payload_len), including any
-   intervening padding. Slice, validate, and cache each payload independently;
+   intervening padding and refine extents. Slice, validate, and cache each payload independently;
    trailing alignment padding is not cached.
 5. **Validate and apply complete scalar filtering.** Check Payload CRC32C and
    chapter 10 structural constraints. Evaluate the full predicate with chapter 7
@@ -1379,28 +1467,30 @@ The pipeline below describes the ANN path and its later scalar/cache extensions.
    skip Tiles with no matches. Initially each segment keeps at most candidate_limit
    candidates over all its selected clusters and matching rows. This is a candidate
    budget, not independent segment training. Do not globally truncate by estimated
-   scores before reranking. candidate_limit >= k, normally larger and chosen by
+   scores before rescoring. candidate_limit >= k, normally larger and chosen by
    recall/latency measurements; no multiplier is a format constant. Changing
    the frozen partition count can change this candidate budget's effective recall and must be
-   benchmarked. Candidates retain segment, chunk, local_id, and estimated score.
-7. **Rerank and merge.** Resolve each candidate's ParquetLocator through its
-   segment-local FileManifest. Coalesce original-vector reads by
-   source-file identity, RowGroup, and Page; segment-local file_id values alone
-   cannot group candidates across segments. Recompute scores using the scan path's metric
-   and numeric rules, then merge across segments and with the exact scan_files
+   benchmarked. Candidates retain segment, chunk, local_id, the estimated score,
+   and their refine row (code and scale, §6.5) captured at heap admission.
+7. **Refine-rescore and merge.** Rescore each segment's retained candidates
+   against their captured SQ8 refine rows under the owning cluster's prepared
+   query (§6.5); the score is the exact metric against the dequantized
+   reconstruction, so ranking noise is only ‖x̂−x‖. Merge across segments and
+   with the exact scan_files
    results. Fetch IDs and projection fields only for the final k results. On a
    full-snapshot fallback, abandon the ANN execution and all its candidates,
    including any supplemental results that would otherwise be counted a second time.
 
-The version 1 ANN path reranks candidates using original vectors so that
-their scores are comparable with scan results. Increasing candidate_limit or
+The ANN path's returned scores are exact only against each candidate's SQ8
+reconstruction x̂ (§6.5): they are estimates of the true metric whose ranking
+noise is ‖x̂−x‖, not exact f32 distances to the source vectors. The
+supplemental scan keeps exact scores. Increasing candidate_limit or
 nprobe only changes candidate recall. Rows that never enter the candidate set
-may still be missed; reranking does not turn approximate search into globally
+may still be missed; rescoring does not turn approximate search into globally
 exact Top-K. The existing RaBitQ kernel has no error bound suitable for safe
 pruning. An assumption that the estimated error should be small cannot justify
 skipping required source-data reads. Exact queries continue to use the existing
-scan path. Omitting reranking when only approximate scores are required needs
-a separately defined API contract.
+scan path.
 
 Network rounds depend on metadata prewarming, cache hits, nprobe, range merging,
 and source-data read requirements. They are not fixed at 2 RTT. Multiple
@@ -1534,7 +1624,7 @@ generations.
 | index-meta.json is missing or invalid, or its coverage validation fails | Do not use that index; run a full scan if the request snapshot can be pinned independently, otherwise return an explicit error |
 | The NVMe cache is corrupt or its Payload CRC fails | Discard the cache entry, fetch from the source, and validate again; if the source data is still invalid, handle it as source index corruption |
 | A valid Chunk exceeds the cache policy limit or is rejected from disk cache | Bypass the cache and read within executor resource limits; do not treat it as index corruption |
-| Required training, inline routing, a selected cluster entry, or remote .tidx is missing, corrupt, truncated, or inconsistent | Discard all candidates from this request's mixed index/scan path and scan the complete pinned snapshot; return an explicit error if that scan is unavailable |
+| Required training, inline routing, a selected cluster entry, a chunk's SQ8 refine extent, or remote .tidx is missing, corrupt, truncated, or inconsistent | Discard all candidates from this request's mixed index/scan path and scan the complete pinned snapshot; return an explicit error if that scan is unavailable |
 | The chain slot's conditional create fails (someone else committed) | Retain the current published generation without a blind overwrite; recheck configuration, snapshot, and coverage before deciding whether to retry |
 | A build check observes a changed Source/Mount revision or a missing/deleted/recreated record | End the build as invalidated; discard its unpublished work from reuse and publication, and reclaim it under the build cleanup rules |
 | A build cannot read the current Source/Mount records | Retry or fail the check; do not treat unavailable state as a match or as confirmed invalidation |
@@ -1580,8 +1670,10 @@ separate scopes defined in §8.3:
   with the format.
 - Shared training version, identity, length, and CRC match meta. Inline routing
   validates the complete ordinal partition; local configuration and directories
-  match its arithmetic mapping, including canonical empty entries. Local centroid
-  values and rotation equal the frozen parameters, with matching Chunk ranges and
+  match its arithmetic mapping, including canonical empty entries. The segment
+  carries no centroid or rotation bytes; the frozen parameters bind through the
+  validated training artifact (§6.4). Each chunk's refine extent matches its
+  derived length and CRC, with matching Chunk ranges and
   vector counts for every nonempty cluster.
 - field_id, term_id, cluster_id, file_id, and locator row numbers fall within
   their valid ranges in the corresponding segment. Quantization parameters,
@@ -1636,10 +1728,14 @@ Format and semantic acceptance must cover:
   after failures must not mix old and new generations.
 - Restoring the same quantization context per cluster; L2/IP factor semantics,
   cosine fallback, zero residuals, and extreme numeric values.
+- Refine extent alignment, derived length, CRC, and codes-then-factors SoA
+  layout; per-vector scales from the rotated residual with the ±127 argmax
+  coordinate, the zero-residual sentinel, and the query-side f64 Σq8²;
+  refine faults take the full-scan fallback under §10.1.
 - Score overflows in filtered-out rows of a dense tile must not affect matching
   rows or whether the query succeeds.
-- Separate each segment's candidate_limit from output k, rerank before merging
-  across segments and with supplemental scans, and ensure missed rows outside
+- Separate each segment's candidate_limit from output k, refine-rescore before
+  merging across segments and with supplemental scans, and ensure missed rows outside
   the approximate candidate set are not described as exact results.
 - Memory hits, NVMe hits, source fetches, concurrent deduplication for the same
   key, range merging, cache identity isolation, and consistent results after

@@ -11,12 +11,14 @@ NVMe 保存可丢弃缓存，对象存储保存权威索引。
 字段和编码约束，具体 record 编码随组件 version 冻结并用固定格式测试样本验证。
 [索引构建设计](index-build.zh-CN.md) §15 的第一期已在
 [tarn-index](../crates/tarn-index/README.md) 实现本文的纯向量切片：尾部双锚点
-（§3）、纯向量 Chunk 布局（§4）、`VectorConfig`/`FileManifest`/`Centroids`/
-`Transform`/`ClusterDirectory`/`ChunkDirectory`（§6.4、§5、§8）、流式 segment
+（§3）、纯向量 Chunk 布局（§4）、`VectorConfig`/`FileManifest`/
+`ClusterDirectory`/`ChunkDirectory`（§6.4、§5、§8）、流式 segment
 writer 与完整校验 reader，并由已提交的固定格式测试样本钉住。查询路径已于
 2026-11 接入（有界范围读取 + 共享校验逻辑，见 [search 设计](search.zh-CN.md) §14.3
-与 `tarn-index::tidx::bounded`）；标量 section（§7）与缓存接入（§9）仍是设计。
-当前没有已部署 TIDX 文件需要迁移。
+与 `tarn-index::tidx::bounded`）。格式 major 2 删除了 per-segment 的
+Centroids/Transform section——共享 training 产物成为质心与旋转的唯一权威——
+并将 section kind 密集重编号，同时给每个 Chunk 增加 SQ8 refine 区段
+（§6.5、§8.2）。从未部署过 TIDX 文件，无需迁移。
 
 ## 1 核心设计原则与规格边界
 
@@ -29,11 +31,11 @@ writer 与完整校验 reader，并由已提交的固定格式测试样本钉住
 | 发布入口 | 不可变 meta 版本链：原子创建下一版本提交完整的一代索引 |
 | Cluster 归属 | 每个非空 Cluster 完整归属一个 segment，禁止跨 segment；多个完整 Cluster 可共用一个 segment |
 | 读取与缓存单元 | Chunk 是 I/O、CRC32C 和 Foyer 数据缓存单元；非空 Cluster 可包含多个 Chunks |
-| 对齐规范 | Chunk 绝对起点按 4 KiB 对齐；热点数组相对 Chunk 起点按 64 B 对齐；内存基址另行保证 |
+| 对齐规范 | Chunk 绝对起点按 4 KiB 对齐；热点数组相对 Chunk 起点按 64 B 对齐；每个 Chunk 的 SQ8 refine 区段独立落在自己的 4 KiB 边界上；内存基址另行保证 |
 | 标量过滤语义 | 沿用查询层三值逻辑；精确支持 =、!= 和 AND/OR/NOT，保留 NULL 与 NaN 掩码 |
 | 不支持的谓词 | 丢弃本次 ANN 候选并扫描完整请求快照，完整谓词在 Top-K 前执行 |
-| 向量量化模型 | RaBitQ 1-bit，每向量两个 f32 因子 b、m，块内 SoA |
-| 正确性保证 | 标量精筛精确，簇级粗筛允许假阳性；向量 Top-K 近似，精排不能补回未召回候选 |
+| 向量量化模型 | RaBitQ 1-bit，每向量两个 f32 因子 b、m，块内 SoA；每个 Chunk 另有一个 SQ8 refine 区段（每维一个有符号 8-bit 残差 code 加每向量一个 scale），对反量化重建向量重打分 |
+| 正确性保证 | 标量精筛精确，簇级粗筛允许假阳性；向量 Top-K 近似，refine 重打分不能补回未召回候选 |
 
 Chunk 大小和 compute tile 大小是带单位的独立调优参数。Chunk payload 默认目标
 为 2 MiB，32 条向量 tile 仍是实验起点；两者都不是 reader 依赖的格式常量。
@@ -120,13 +122,15 @@ key 由 `tarn-index::meta` 的共享 helper 推导，不需要给 Mount 增加�
 | segment_ordinal、segment_id、对象 key、字节长度、referenced_files、可选 footer 范围提示 | index meta JSON | 将非空分区映射到不可变对象并核对局部文件引用 |
 | 向量字段、metric、维度、标量索引字段等逻辑配置 | index meta JSON | 表达用户请求构建的逻辑索引 |
 | 当前文件的 index_generation、segment_id | .tidx Footer，同时在 JSON 中登记 | 校验加载的是预期对象，约束缓存身份 |
-| 物理 VectorConfig、实际质心、旋转、codec/layout | .tidx | 解码该 segment 必须使用其实际构建参数 |
+| 物理 VectorConfig 与 codec/layout | .tidx | 解码该 segment 必须使用其实际构建参数；质心与旋转不在其中（见下） |
 | file_id 到文件身份/路径的局部映射、字典、簇和块目录、CRC | .tidx | 文件内编号与字节解释自描述 |
 
 JSON 的逻辑配置与 .tidx 中重复的字段 ID、metric、维度和预处理规则必须一致，
-不能覆盖物理解码参数。不可变 training 产物保存全部全局质心和实际旋转；每个
-segment 保留同一旋转及本文件使用的精确质心子集，以 training_id 绑定，因此仍可
-独立解码。标量字典和 file_id 编号保持 segment 局部作用域。FileManifest 的文件
+不能覆盖物理解码参数。不可变 training 产物——由 VectorConfig.training_id 与
+已发布 meta 的 training 描述符共同引用——是全局质心表 C[K,D] 与旋转 R[D,D] 的
+唯一权威：自格式 major 2 起，.tidx 不再携带任何质心或旋转字节。segment 解码时
+使用其簇区间选中的 training 行，以 training_id 绑定，因此所需参数仍然冻结且
+可恢复。标量字典和 file_id 编号保持 segment 局部作用域。FileManifest 的文件
 集合与身份必须等于该 segment 的 referenced_files，且每个引用属于 indexed_files。
 不同 segment 的引用可以重叠，行记录不能重复。
 
@@ -237,7 +241,8 @@ D 为非零向量维度，第一版位宽 B = 1，K 为全局质心数，S 为�
 
 ~~~text
 code_len(D) = ceil(D*B/8) = ceil(D/8)
-row_base_bytes(D) = code_len(D) + 4 + 4 + 8
+refine_code_len(D) = D                        // SQ8 refine 平面，§6.5
+row_base_bytes(D) = code_len(D) + refine_code_len(D) + 4 + 4 + 4 + 8
 K_recommended = clamp(next_power_of_two(ceil(4*sqrt(N_plan))), 256, 16384)
 K = min(K_recommended, floor_power_of_two(N_sample_accepted))
 S = clamp(ceil(N_plan*row_base_bytes(D)/T_seg), 1, min(S_max,K))
@@ -264,37 +269,37 @@ payload 大小切 Chunk，计入 header、目录、掩码、全部数组和内�
 
 构建器顺序输出 Data Chunks、Metadata Sections、Footer，最后写入固定 Trailer，
 无需回写文件开头。已知 file_len 时，一次读取末尾 min(file_len, 64 KiB) 可以
-取得完整根目录；质心、字典和大型目录仍按引用单独加载。
+取得完整根目录；共享 training 产物的质心表、字典和大型目录仍按引用单独加载。
 
 ~~~text
 offset 0
 Prefix 16 B                           TIDX + version
-Zero Padding                          至首个 Chunk 的 4 KiB 边界
-Data Chunks Region                    每个 Chunk 独立起始对齐
-  Cluster 0 / Chunk 0                  payload + trailing padding
-  Cluster 0 / Chunk 1                  payload + trailing padding
+Zero Padding                          To the first Chunk's 4 KiB boundary
+Data Chunks Region                    Each Chunk starts independently aligned
+  Cluster 0 / Chunk 0                  coarse payload + refine extent + padding
+  Cluster 0 / Chunk 1                  coarse payload + refine extent + padding
   Cluster 1 / Chunk ...
-Metadata Sections Region              各段独立寻址和校验
-  VectorConfig             kind=1     维度、metric、量化配置
-  FileManifest             kind=2     segment 内 file_id → Parquet 路径
-  Centroids                kind=3     旋转空间 f32 质心 [local_cluster_count, D]
-  Transform                kind=4     f32 旋转矩阵 [D, D]
-  ScalarFieldDir           kind=5     字段与标量组件目录
-  ScalarDicts              kind=6     segment 内各字段的排序字典
-  ClusterEquality          kind=7     簇级等值存在性位图
-  ClusterDirectory         kind=8     Cluster → Chunks
-  ChunkDirectory           kind=9     Chunk → offset / lengths / CRC
-  ClusterMinMax            kind=10    预留可选
-  ChunkMinMax              kind=11    预留可选
-  ScalarValues             kind=12    预留未来精筛组件
+Metadata Sections Region              Independent addressing and checksums
+  VectorConfig             kind=1     Dimension, metric, quantization config
+  FileManifest             kind=2     Segment-local file_id → Parquet path
+  ClusterDirectory         kind=3     Cluster → Chunks
+  ChunkDirectory           kind=4     Chunk → offsets / lengths / CRCs (v2)
+  ScalarFieldDir           kind=5     Reserved, not written
+  ScalarDicts              kind=6     Reserved, not written
+  ClusterEquality          kind=7     Reserved, optional coarse pruning
+  ClusterMinMax            kind=8     Reserved, optional
+  ChunkMinMax              kind=9     Reserved, optional
+  ScalarValues             kind=10    Reserved future exact-filtering component
 Footer                                64 B header + SectionEntry[N]
-Trailer 64 B                          Footer 范围、CRC、末尾 TIDX
+Trailer 64 B                          Footer range, CRC, final TIDX
 EOF
 ~~~
 
 图中是推荐物理顺序，reader 按目录寻址，不依赖 metadata sections 的排列。
-Footer 是当前 .tidx 的完整字节目录入口，大型表放在独立 section 中。Centroids 和 Transform
-使用 64 B 对齐；其他 metadata sections 使用 8 B 对齐，Footer 起点也按 8 B 对齐。
+Footer 是当前 .tidx 的完整字节目录入口，大型表放在独立 section 中。所有
+metadata sections 使用 8 B 对齐，Footer 起点也按 8 B 对齐；原先的 64 B
+热点 section 对齐只服务于已删除的 Centroids/Transform section。Chunk 内部的
+热点子段保持 64 B 对齐（§4）。
 
 文件级 section 和 chunk 目录使用文件绝对偏移；Chunk 子段目录使用相对 Chunk
 起点的偏移。其他嵌套目录的偏移基址由所属组件明确规定。
@@ -311,8 +316,8 @@ Footer，不能将该策略称为一次尾读获得根目录。
 
 | 偏移 | 字段 | 类型 | 说明 |
 | ---: | --- | --- | --- |
-| 0 | format_major | u16 | 第一版为 1 |
-| 2 | format_minor | u16 | 第一版为 0 |
+| 0 | format_major | u16 | 本版为 2；major 1 从未发布 |
+| 2 | format_minor | u16 | 本版为 0 |
 | 4 | trailer_len | u32 | 固定为 64 |
 | 8 | footer_offset | u64 | Footer 文件绝对偏移 |
 | 16 | footer_len | u64 | Footer 字节数 |
@@ -363,7 +368,7 @@ Trailer 之间没有间隙，Trailer 后没有附加数据。实际必需 sectio
 | 6 | version | u16 | 组件格式版本 |
 | 8 | flags | u32 | bit 0 为 REQUIRED，其余第一版写零 |
 | 12 | codec | u16 | 第一版为 0，即 NONE |
-| 14 | alignment_log2 | u8 | 第一版只接受 3 或 6 |
+| 14 | alignment_log2 | u8 | 本版只接受 3（8 B）；64 B 取值属于已删除的 Centroids/Transform section |
 | 15 | reserved_0 | u8 | 写零 |
 | 16 | offset | u64 | 文件绝对偏移 |
 | 24 | payload_len | u64 | 有效字节数 |
@@ -380,23 +385,32 @@ offset % alignment == 0
 stored_len = align_up(payload_len, alignment)
 ~~~
 
-第一版每个 kind 至多一个 section。VectorConfig、FileManifest、
-Centroids、Transform、ClusterDirectory 和 ChunkDirectory 必需；声明标量索引
+第一版每个 kind 至多一个 section，且 kind 编码密集：`ALL[i].code() == i + 1`，
+从 VectorConfig = 1 到 ScalarValues = 10。VectorConfig、FileManifest、
+ClusterDirectory 和 ChunkDirectory 必需；声明标量索引
 时 ScalarFieldDir、ScalarDicts 也必需。ClusterEquality 是可选粗筛。
-kind 10、11、12 只预留，第一版不写出；未来使用时遵循对应版本和能力声明。
+kind 5–10 保留上表编号但本版不写出：标量 section 与粗筛组件仍停留在设计，
+ClusterMinMax、ChunkMinMax、ScalarValues 则完全预留。未来使用时遵循对应版本
+和能力声明。
+
+格式 major 2 在删除 per-segment 的 Centroids/Transform section 后重编号了
+这些 kind 编码。若不升 major，旧文件的 kind-3 section（旧 Centroids）会被
+静默解码为新的 ClusterDirectory；major 版本让这个时代切换变得响亮，major-1
+文件在包络处直接拒绝。
 
 ### 3.4 Prefix 二进制规范
 
 | 偏移 | 字段 | 类型 | 说明 |
 | ---: | --- | --- | --- |
 | 0 | magic | u8[4] | ASCII TIDX |
-| 4 | format_major | u16 | 第一版为 1 |
-| 6 | format_minor | u16 | 第一版为 0 |
+| 4 | format_major | u16 | 本版为 2；major 1 从未发布 |
+| 6 | format_minor | u16 | 本版为 0 |
 | 8 | prefix_len | u32 | 固定为 16 |
 | 12 | reserved | u32 | 写零 |
 
 Prefix 用于格式探测，正常尾读流程不额外请求它。完整文件验证时核对其版本与
-Trailer 一致。内部组件通过 kind 和 version 识别。
+Trailer 一致。未知 major 版本在包络层拒绝：major 1 写出的文件不会按新的 kind
+编号重新解释。内部组件通过 kind 和 version 识别。
 
 ### 3.5 打开校验与版本兼容
 
@@ -408,7 +422,8 @@ Trailer 一致。内部组件通过 kind 和 version 识别。
 segment_id 等于 index meta 中的预期值。所有范围以外部长度为界，缓存填充和恢复
 量化上下文前完成验证；CRC 正确也可能读到另一份完整文件。
 
-Section 与 Chunk 的占用区间 [offset, offset + stored_len) 必须在 Prefix 之后、
+Section 与 Chunk 的占用区间 [offset, offset + stored_len)、每个 Chunk 的粗排
+payload 以及其 SQ8 refine 区段（§8.2）必须在 Prefix 之后、
 Footer 之前，互不重叠。验证 checked arithmetic、目录长度、重复 ID、对齐值和
 资源上限后再分配和解析。子段与数组检查见第 4、8 章。
 
@@ -437,7 +452,8 @@ Footer 之前，互不重叠。验证 checked arithmetic、目录长度、重复
 
 有效 payload 的默认目标为 2 MiB（2,097,152 字节），不是格式常量。基准应比较
 1、2、4 MiB Chunks 及整簇方案。目标大小包含 header、子段目录、局部标量索引、
-codes、两个因子、locators 和内部 padding，不含尾部对齐 padding。
+codes、两个因子、locators 和内部 padding，不含尾部对齐 padding，也不含独立的
+SQ8 refine 区段——后者按自己的派生长度单独预算（§8.2）。
 小簇允许小块，不为凑大小填充无效行；Chunk 的实际长度始终以目录为准。
 
 ### 4.2 Chunk 内部物理布局
@@ -481,6 +497,12 @@ Chunk 文件起点按 4 KiB 对齐
 这是推荐写出顺序；读取器按子段目录定位。声明标量覆盖时 LocalScalarIndex 必需，
 否则可以没有该子段。64 字节偏移对齐与读回 buffer 的内存地址对齐分别处理，见
 第 6 节。
+
+自格式 major 2 起，每个 Chunk 在 `payload_len` 之外还有第二个区段：SQ8 refine
+块（§6.5、§8.2）。它不是子段，没有目录项；其文件绝对偏移与 CRC32C 保存在 v2
+ChunkDirectoryEntry 中，长度由 row_count 和 dimension 推导，其 4 KiB 尾部
+padding 不参与 CRC。Chunk 的缓存 value 仍只含有效粗排 payload；refine 块按
+自己的范围独立寻址和读取。
 
 ### 4.3 ChunkHeader 结构
 
@@ -575,6 +597,9 @@ CRC32C。CRC 通过后仍须检查以下结构约束：
   Locators.length = N × 8；对应 item_count 均为 N。维度和长度先验证再分配。
 - 每个位图的 local_id 小于 N；locator 的 file_id 和 physical_row_offset 在其
   文件清单与物理行数范围内；量化位模式、有限因子及上下文满足第 6.1 节契约。
+- Chunk 的 SQ8 refine 区段（§8.2）按 4 KiB 对齐，起点不早于粗排跨度末尾，
+  恰好容纳 row_count × (D + 4) 字节、按 codes-then-factors SoA 排布，并通过
+  自身 CRC32C；其占用跨度参与文件级互不重叠检查。
 
 实现遵守第 1.3 节的端序和字节编解码规则。不得将未经验证的字节直接转为 Rust
 结构体或数值切片；读取资源上限与失败回退遵循第 10 节。
@@ -639,7 +664,7 @@ P(v) = v / ||v||             for cosine, when ||v|| > 0
 
 x_rot = R * P(x)
 q_rot = R * P(q)
-c_rot = Centroids[cluster_id]
+c_rot = C[global_cluster_id]    // 来自共享 training 产物（§6.4）
 r = x_rot - c_rot
 u = q_rot - c_rot
 
@@ -658,9 +683,9 @@ IP / cosine:
   if m == 0: Sim = dot(q_rot, c_rot)
 ~~~
 
-普通 L2/IP 不做单位长度归一化，否则会改变目标距离或内积。Centroids 已经处于
-旋转空间，不能对读出的 c_rot 再乘 R。因子、查询范数和点积都使用上面同一坐标
-约定；cosine 采用归一化后的 IP 路径。
+普通 L2/IP 不做单位长度归一化，否则会改变目标距离或内积。质心本来就以旋转空间
+形式保存，从 training 产物取出的 c_rot 不能再乘 R。因子、查询范数和点积都使用
+上面同一坐标约定；cosine 采用归一化后的 IP 路径。
 
 第一版 cosine 的 zero_vector_policy 为 RAW_SCAN_FALLBACK：含无法按该规则编码
 的向量的源文件整体补扫；零范数查询整体回退，保留现有 cosine 零分数语义。
@@ -674,7 +699,8 @@ IP 零残差直接使用 dot(q_rot, c_rot)，避免通用公式的抵消误差�
 ### 6.2 批量计算流水线
 
 compute tile 是 CPU 批次，例如 32 条向量；Chunk 是读取和缓存单元。
-一次读入 Chunk 带回 codes、两个因子、标量索引和 locators。因子在每次候选评分
+一次读入 Chunk 带回 codes、两个因子、标量索引和 locators；Chunk 的 SQ8 refine
+区段是独立的有界范围（§8.2）。因子在每次候选评分
 中使用一次，不在逐维循环里反复加载，也不产生逐向量 I/O。
 
 ~~~text
@@ -742,6 +768,7 @@ VectorConfig 至少记录以下字段，不能从 reader 编译选项隐式推�
 | code_layout、code_layout_version | 第一版为 ROW_MAJOR_LSB |
 | factor_codec | 第一版为 F32_BIAS_MULTIPLIER_SOA |
 | locator_codec | 第一版为 FILE_U32_ROW_U32 |
+| refine_encoding | 1 = Sq8ResidualScale：Chunk 的 SQ8 refine 区段每维携带一个有符号 8-bit 残差 code 加每向量一个 scale；0 非法 |
 | transform_kind、transform_version | 旋转表示与应用约定 |
 | global_num_clusters、num_segments、segment_ordinal | 冻结的 K、S 和本对象逻辑分区，须与 meta 一致 |
 | num_clusters、total_vectors | u32 分配簇数量（包含空簇）、u64 segment 行数 |
@@ -750,18 +777,21 @@ VectorConfig 至少记录以下字段，不能从 reader 编译选项隐式推�
 须与请求固定的 index meta 逻辑配置一致；本地参数不能覆盖外部源绑定。
 尤其不能删除本地 metric，L2 与 IP 的 b 具有不同含义。
 
-Centroids 是独立 kind=3 段，按局部 cluster_id 顺序保存构建时实际使用的 c_rot。
-它包含第 8.4 节分区区间内的全部质心，包括空簇，形状为 [num_clusters, dimension]，占
-num_clusters × dimension × 4 B。这个 local_cluster_count 等于 end(j)-start(j)，
-不是整代 K。ClusterDirectory 将每个局部条目映射到
-global_cluster_id；局部数值必须与冻结共享参数中的对应数值完全一致，禁止独立
-重训 segment。完整全局表位于共享 training 产物，供查询选簇；局部子集用于
-q_rot-c_rot 和独立文件解码。完整的 4096 × 768 f32 表占 12 MiB。不能编码后才
+质心不保存在 segment 内。格式 major 2 删除了 kind=3 的 Centroids section：
+以 training_id 命名的共享 training 产物是构建时实际使用的 c_rot 的唯一权威。
+segment 的局部 cluster_id j 解码时使用 training 的 start(j) + j 行（第 8.4 节），
+包括空簇，因此有效表形状为 [num_clusters, dimension]，其中
+num_clusters = end(j)-start(j)，不是整代 K。ClusterDirectory 将每个局部条目映射到
+global_cluster_id；禁止独立
+重训 segment。完整全局表位于共享 training 产物，供查询选簇和逐簇恢复上下文；
+segment 只读取该表自己区间内的切片。完整的 4096 × 768 f32 表占 12 MiB。不能编码后才
 把质心降成 f16；编码前固定最终参数，查询使用同一组值。
 
-Transform 是独立 kind=4 段。第一版保存与共享 training 产物相同的行优先 f32
-矩阵，应用顺序为先 P 再 R，
-并固定 y[i] = sum_j R[i,j]*v[j] 的数值实现约定。仅保存 seed 不足以跨随机数
+旋转同样不保存在 segment 内；kind=4 的 Transform section 已删除。
+training 产物的行优先 f32 矩阵 R 是唯一权威。
+应用顺序为先 P 再 R，
+y[i] = sum_j R[i,j]*v[j] 的数值实现约定由 `tarn-index` 的共享 kernel 固定。
+仅保存 seed 不足以跨随机数
 生成器和库版本恢复同一变换。测试可使用显式 IDENTITY 类型，但不能由此宣称随机
 旋转的统计性质。结构化旋转、FastScan tile 重排、查询量化和因子压缩分别通过
 新组件版本或 code_layout/codec 扩展并验证精度。
@@ -789,7 +819,7 @@ Faiss 也支持分离保存符号码与因子，见
  34  factor_codec u16              // 0=F32_BIAS_MULTIPLIER_SOA
  36  locator_codec u16             // 0=FILE_U32_ROW_U32
  38  transform_kind u8             // 0=IDENTITY 1=DENSE_F32_ROW_MAJOR
- 39  reserved_0 u8 = 0
+ 39  refine_encoding u8            // 1=Sq8ResidualScale; 0 is invalid
  40  transform_version u16         // 1
  42  reserved_1 u16 = 0
  44  global_num_clusters u32
@@ -805,8 +835,27 @@ Faiss 也支持分离保存符号码与因子，见
 UTF-8 bytes、`byte_len u64`、`physical_row_count u64`、`sequence_number i64`。
 `ClusterDirectory` 条目为 `global_cluster_id u32`、`first_chunk_id u32`、
 `chunk_count u32`、`reserved u32=0`、`vector_count u64`（24 B，§8.1）；目录
-节以 `count u32` + `reserved u32=0` 开头。`ChunkDirectory` 条目保持 §8.2 的
-64 B 布局不变。上述布局由 `tarn-index` 的固定格式测试样本冻结。
+节以 `count u32` + `reserved u32=0` 开头。`ChunkDirectory` 条目升级到
+version 2（§8.2）：原 12 个保留字节改为保存 SQ8 refine 区段的
+`refine_offset` 与 `refine_crc32c`。上述布局由 `tarn-index` 的固定格式测试样本冻结。
+
+### 6.5 SQ8 refine 平面
+
+除 1-bit code 与两个因子 b、m 之外，每条编码向量还携带一个 SQ8 refine 行：
+旋转残差 r = x_rot − c_rot 每维一个有符号 8-bit code（二补码字节）加一个
+f32 scale s = max|residual_d| / 127。幅值最大的维度按构造恰好量化到 ±127，
+永远不会触发截断。零残差退化为哨兵值：s = 0 且 code 字节全零，与粗排零残差
+乘数 m = 0 的约定一致。
+
+格式不保存 Σq8²。查询侧在评分时从 code 字节以 f64 推导；若保存 s²·Σq8²
+因子，在非规格化 scale 下会发生 f32 下溢，因此不存在第二个 refine 因子。
+
+refine 阶段对反量化重建向量 x̂ = c + s·q8 计算精确 metric。对平方 L2，
+‖r̂‖² + ‖u‖² − 2·s·⟨q8, u⟩ 就是到重建向量的真实平方距离；对 IP 与 cosine
+为 ⟨q_rot, c_rot⟩ + s·(⟨q8, u⟩ + ⟨q8, c_rot⟩)。因此排名噪声只有
+‖x̂ − x‖：返回的 ANN 分数是对真实 metric 的估计，不是对源向量的精确 f32
+距离。粗排 1-bit 分数仅用于候选生成，从不对外返回。refine 阶段对保留的候选
+池重打分（§9.2 第 7 步）；每 Chunk refine 区段的磁盘布局见 §8.2。
 
 ## 7 标量过滤语义（三值逻辑）
 
@@ -912,8 +961,8 @@ MinMax 采用独立可选组件，第一版只预留类型，不生成空表占�
 
 | 组件 | 统计域 | 用途 |
 | --- | --- | --- |
-| ClusterMinMax，section kind=10 | field_id、局部 cluster_id | 对已路由的完整簇剪枝 |
-| ChunkMinMax，section kind=11 | field_id、chunk_id | 读取 Chunk 前剪枝 |
+| ClusterMinMax，section kind=8 | field_id、局部 cluster_id | 对已路由的完整簇剪枝 |
+| ChunkMinMax，section kind=9 | field_id、chunk_id | 读取 Chunk 前剪枝 |
 | LocalMinMax，subsection kind=6 | field_id、local_id_start、row_count | Chunk 读入后的更细粒度剪枝 |
 
 这些 ID 均在当前 segment 内解释，LocalMinMax 的行范围还必须位于当前 Chunk。
@@ -924,7 +973,7 @@ bounds_valid。只有可比较值进入边界；全部为 NULL 或 NaN 时不伪
 
 例如 price < 100 只有在有效 min >= 100 时才可据此排除整个统计域；其余情况
 仍需逐行精筛。MinMax 不直接产生精确行位图。未来范围精筛可二分排序字典得到
-term 区间并合并 postings，或读取可选 ScalarValues（section kind=12，局部
+term 区间并合并 postings，或读取可选 ScalarValues（section kind=10，局部
 subsection kind=7）执行比较。缺少精筛能力时，即使存在 MinMax，也必须回退
 完整扫描，不得在 Top-K 之后补过滤。
 
@@ -937,7 +986,7 @@ MinMax，但尚不支持的范围谓词仍走扫描。增加统计须发布新�
 
 ### 8.1 ClusterDirectory
 
-ClusterDirectory（kind=8）按 segment 内连续的 cluster_id:u32 索引，包含分区
+ClusterDirectory（kind=3）按 segment 内连续的 cluster_id:u32 索引，包含分区
 所分配区间内的全部簇，包括空簇。每项表示一个完整全局簇，记录：
 
 - global_cluster_id:u32，冻结 training 产物中的质心下标。
@@ -955,7 +1004,7 @@ vector_count = chunk_count = first_chunk_id = 0，不输出 Chunk。整个分区
 
 ### 8.2 ChunkDirectoryEntry
 
-ChunkDir（kind=9）每项固定 64 字节：
+ChunkDir（kind=4）每项为 version 2，固定 64 字节：
 
 | 偏移 | 字段 | 类型 | 说明 |
 | ---: | --- | --- | --- |
@@ -963,17 +1012,31 @@ ChunkDir（kind=9）每项固定 64 字节：
 | 4 | cluster_id | u32 | 当前 segment 内的所属 Cluster ID |
 | 8 | cluster_row_start | u64 | 所属完整簇内的行偏移 |
 | 16 | row_count | u32 | 块内向量条数 |
-| 20 | chunk_version | u16 | 第一版为 1 |
+| 20 | chunk_version | u16 | 2；v1 布局随格式 major 1 一并废弃 |
 | 22 | flags | u16 | 第一版为 0 |
 | 24 | offset | u64 | 文件绝对偏移，offset % 4096 == 0 |
-| 32 | payload_len | u64 | Chunk 有效载荷长度 |
-| 40 | stored_len | u64 | 占位跨度，align_up(payload_len, 4096) |
+| 32 | payload_len | u64 | 粗排 payload 有效长度，不含 refine 区段 |
+| 40 | stored_len | u64 | 粗排占位跨度，align_up(payload_len, 4096) |
 | 48 | payload_crc32c | u32 | 有效载荷 CRC32C |
-| 52 | reserved | u8[12] | 保留位，填 0 |
+| 52 | refine_offset | u64 | SQ8 refine 区段的文件绝对偏移；按 4096 对齐，不早于 offset + stored_len |
+| 60 | refine_crc32c | u32 | refine 区段派生长度上的 CRC32C |
 
-读取 offset 开始的 payload_len 个字节即可完成该 Chunk 的精筛、评分和定位。
-CRC 覆盖有效 payload，包括内部 padding，不含尾部 padding；stored_len 只用于
-确定占位区间与验证布局。ChunkDirectory 自身作为 metadata section 校验，不能
+粗排块保留 version-1 字段；writer 把 refine 区段紧接在粗排块的对齐 padding
+之后，落在独立的 4 KiB 边界上。SQ8 refine 区段（§6.5）没有 header，长度是
+推导值，不落盘：
+
+~~~text
+refine_region_len = row_count * (D + 4)
+~~~
+
+区段按 codes-then-factors SoA 组织 Chunk 的各行：先保存全部 row_count 个有符号
+SQ8 code 块（每维一个 i8 二补码字节，共 rows × D 字节），再保存 row_count 个
+小端 f32 refine scale。CRC 恰好覆盖派生长度；补齐到 4 KiB 的尾部 padding 在
+其之外。读取 offset 起的 payload_len 字节即可完成该 Chunk 的精筛、粗排评分和
+定位；refine 重打分（§9.2 第 7 步）还要把 refine 区段作为独立有界范围读取。
+区段的占用跨度 [refine_offset, refine_offset + align_up(refine_region_len, 4096))
+与 section、粗排 payload 一样参与互不重叠和 Footer 边界检查（§3.5、§10.2）。
+ChunkDirectory 自身作为 metadata section 校验，不能
 用被引用的 Chunk payload 校验替代目录校验。
 
 ### 8.3 拓扑与容量校验
@@ -987,8 +1050,9 @@ CRC 覆盖有效 payload，包括内部 padding，不含尾部 padding；stored_
 - 本地 FileManifest 的文件集合及对象身份与 index meta 为该 segment 声明的
   referenced_files 一致，且引用都属于 indexed_files；该集合与 scan_files 的划分
   满足第 1.2 节。
-- 局部簇的 global_cluster_id 必须等于 interval_start + cluster_id，质心等于
-  共享参数中的对应值；目录完整包含第 8.4 节分配的区间，空条目使用约定零值。
+- 局部簇的 global_cluster_id 必须等于 interval_start + cluster_id；segment 不
+  保存质心或旋转字节，冻结数值通过已验证的 training 产物绑定（§6.4）。目录完整
+  包含第 8.4 节分配的区间，空条目使用约定零值。
   跨 segment 的源文件引用可重叠，簇归属和行记录不可重复。
 - 每个 Chunk 恰好属于一个 Cluster；各 first_chunk_id、chunk_count 范围完整，
   互不重叠，合起来覆盖当前 segment 的全部 Chunks。
@@ -997,7 +1061,8 @@ CRC 覆盖有效 payload，包括内部 padding，不含尾部 padding；stored_
 - ChunkHeader 中重复的 chunk_id、cluster_id、cluster_row_start、row_count、
   payload_len 与目录一致；所有局部位图及数组使用同一 [0, row_count) 行域。
 - offset 按 4096 字节对齐，stored_len = align_up(payload_len, 4096)，各 Chunk
-  的占位范围不与其他 Chunk、metadata section、Prefix 或 Footer/Trailer 重叠。
+  的占位范围——粗排跨度与其 refine 区段（§8.2）——不与其他 Chunk、metadata
+  section、Prefix 或 Footer/Trailer 重叠。
 
 cluster_id、chunk_id、chunk_count、file_id 的 u32 容量及行范围的 u64 容量均不得
 回绕。writer 保持冻结的算术分区归属，大簇仍与同分区其他簇共存，其 Chunks 在
@@ -1022,8 +1087,9 @@ cluster_id(c) = c-start(segment_ordinal(c))
 ~~~
 
 乘法和向上取整除法使用检查溢出的宽整数运算。分区 j 恰好拥有 [start(j),end(j))。
-对应 TIDX 的 num_clusters = end(j)-start(j)，Centroids 与 ClusterDirectory
-按顺序包含整个区间，包括空簇。非空簇 vector_count、chunk_count 都大于零，全部
+对应 TIDX 的 num_clusters = end(j)-start(j)，ClusterDirectory
+按顺序包含整个区间，包括空簇。质心数值不保存在 segment 内：reader 按
+[start(j), end(j)) 切片共享 training 产物的表（§6.4）。非空簇 vector_count、chunk_count 都大于零，全部
 Chunks 无缺口、无重叠地覆盖 [0,vector_count)。空局部条目的 vector_count、
 chunk_count、first_chunk_id 均为零，不输出 Chunk。
 
@@ -1067,8 +1133,11 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
 持久格式不记录 NVMe 地址或 Foyer 内部位置。旧代可自然淘汰，缓存丢失不能丢失
 权威数据。
 
-元数据和数据使用不同的内存预算。Footer、目录及常用质心优先缓存；小字典和簇级
-摘要可预热，大字典与 FileManifest 按预算加载和保留。第一版大表可整段读取并
+元数据和数据使用不同的内存预算。Footer、目录及共享 training 产物的质心表优先
+缓存；小字典和簇级
+摘要可预热，大字典与 FileManifest 按预算加载和保留。SQ8 refine 区段是其 Chunk
+的第二个范围（§8.2）；若缓存，必须以该 Chunk 的身份为键，不能并入 payload
+value。第一版大表可整段读取并
 校验；后续若分页，每页必须有独立目录和 checksum，不能用整段 CRC 验证任意切片。
 
 统一通过 get_or_fetch 查询内存、NVMe 和源对象，同 key 并发请求利用 Foyer 的
@@ -1105,7 +1174,7 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
    全局精确召回。局部 ClusterEquality 在所属 segment 元数据载入后使用。
 3. **路由并打开所属 segment。** 按第 8.4 节计算选中簇的 ordinal，跳过已声明
    为空的分区，按 ordinal 分组。其余每个 TIDX 只打开一次，按第 3.5 节核对
-   UUID、长度、training_id、本地质心/旋转及算术目录映射；校验局部条目后跳过
+   UUID、长度、training_id 及算术目录映射；校验局部条目后跳过
    选中的空簇。
    每个 segment 使用自己的标量字典绑定类型化常量，不跨 segment 传递 term_id。
    对完整簇应用可用 ClusterEquality，再经 ClusterDirectory、ChunkDirectory
@@ -1114,27 +1183,30 @@ chunk_id 仅在当前 segment 内有效，cache_repr_version 区分缓存 adapte
 4. **调度与载入。** 通过 Foyer 获取 Payload，未命中时并发、有界地回源。分别限制
    并发任务数、在途字节数和缓存写入带宽；range 合并与单 key 去重分别处理。
    相邻缺失 Chunks 的有界合并范围是 [first.offset,last.offset+last.payload_len)，
-   包括中间 padding；随后逐块切出 payload、校验和缓存，尾部对齐 padding 不入缓存。
+   包括中间 padding 与 refine 区段；随后逐块切出 payload、校验和缓存，尾部对齐
+   padding 不入缓存。
 5. **校验与完整标量精筛。** 验证 Payload CRC32C 和第 10 章结构约束，按第 7 章
    三值逻辑计算完整谓词，仅最终 TRUE 行进入候选集；过滤先于候选 Top-K 截断。
 6. **批量评分与候选维护。** 使用第 6 章有界 Tile 路径，跳过无命中 Tile。第一版
    每个 segment 对其全部选中簇中的命中行保留最多 candidate_limit 条候选。
-   这是候选预算，不表示 segment 独立训练；精排前不按估计分数做全局截断。
+   这是候选预算，不表示 segment 独立训练；重打分前不按估计分数做全局截断。
    candidate_limit >= k，通常更大，由召回与延迟实测决定，格式不固定倍数。
    改变冻结分区数会改变该预算的实际召回行为，需要基准验证。候选保留
-   segment、chunk、local_id 和估计分数。
-7. **回表精排与合并。** 经 segment 局部 FileManifest 解析候选 ParquetLocator，
-   按源文件身份、RowGroup、Page 合并原始向量读取，不能只凭 segment 局部
-   file_id 跨段分组。用扫描路径相同的 metric
-   和数值规则重算分数，再跨 segment 并与 scan_files 的精确结果合并。只为最终 k
+   segment、chunk、local_id、估计分数，以及入堆时捕获的 refine 行（code 与
+   scale，§6.5）。
+7. **refine 重打分与合并。** 在候选所属簇的 prepared query 下，用其捕获的
+   SQ8 refine 行对每个 segment 的保留候选重打分（§6.5）；分数是对反量化重建
+   向量的精确 metric，排名噪声只有 ‖x̂−x‖。跨 segment 并与 scan_files 的精确
+   结果合并。只为最终 k
    行读取 ID 与投影字段。触发完整快照回退时，放弃本次 ANN 执行及其全部候选，
    包括可能被再次计数的已完成补扫结果。
 
-第一版 ANN 路径对候选进行原始向量精排，使其分数与扫描结果可比。
-candidate_limit 和 nprobe 的扩大只改变候选召回；未进入候选集的行仍可能遗漏，
-精排不会把近似检索变成全局精确 Top-K。现有 RaBitQ 内核没有可用于安全剪枝的
-误差界，不能据“估计误差应当很小”跳过必要回表。精确查询继续走现有扫描路径。
-仅要求近似分数时，省略精排需要另行定义 API 契约。
+ANN 路径返回的分数只对候选自身的 SQ8 重建向量 x̂（§6.5）精确：它们是对真实
+metric 的估计，排名噪声为 ‖x̂−x‖，不是对源向量的精确 f32 距离。补扫保留精确
+分数。candidate_limit 和 nprobe 的扩大只改变候选召回；未进入候选集的行仍可能
+遗漏，重打分不会把近似检索变成全局精确 Top-K。现有 RaBitQ 内核没有可用于安全
+剪枝的误差界，不能据“估计误差应当很小”跳过必要回表。精确查询继续走现有扫描
+路径。
 
 网络轮数取决于元数据是否预热、缓存命中、nprobe、range 合并和回表需求，不固定为
 2 RTT。S3 并发多个 GET 也不等于一次请求。
@@ -1231,7 +1303,7 @@ JSON 的原子替换不是多对象事务，因此所有引用对象必须先完
 | index-meta.json 缺失、不合法或覆盖验证失败 | 不使用该索引；能独立固定请求快照时完整扫描，否则返回明确错误 |
 | NVMe 缓存损坏或 Payload CRC 校验失败 | 丢弃缓存条目，回源并重新校验；源数据仍不合法时按源索引损坏处理 |
 | 合法 Chunk 超出缓存策略上限或被缓存拒绝入盘 | 绕过缓存，在执行器资源上限内读取；不视为索引损坏 |
-| 必需 training、内联路由、选中簇条目或远端 .tidx 缺失、损坏、截断或不一致 | 丢弃本次混合索引/扫描的全部候选并扫描完整固定快照；无法扫描时明确报错 |
+| 必需 training、内联路由、选中簇条目、Chunk 的 SQ8 refine 区段或远端 .tidx 缺失、损坏、截断或不一致 | 丢弃本次混合索引/扫描的全部候选并扫描完整固定快照；无法扫描时明确报错 |
 | 链槽位的条件创建失败（已有人提交） | 保留当前发布代，不盲目覆盖；重新核对配置、快照和覆盖后再决定重试 |
 | 构建检查发现 Source/Mount revision 改变或记录缺失、删除、重建 | 构建结束为 invalidated；其未发布工作不得复用或发布，按构建清理规则回收 |
 | 构建无法读取当前 Source/Mount 记录 | 重试或报错；不可用状态既不算匹配，也不算确认失效 |
@@ -1262,8 +1334,9 @@ Chunk 都有自己的 CRC；CRC 验证后仍须对已载入对象执行以下结
 - 同簇行范围完整且不重叠，bitmap ID 小于 row_count，数组长度与维度、行数和
   codec 一致；代码末字节未使用位、保留字节和 padding 满足格式约定。
 - 共享参数版本、身份、长度、CRC 与 meta 一致；内联路由验证完整 ordinal 划分，
-  本地配置与目录符合算术映射，包括规范的空条目。本地质心和旋转等于冻结参数，
-  每个非空簇的 Chunk 范围及向量计数匹配。
+  本地配置与目录符合算术映射，包括规范的空条目。segment 不携带质心或旋转字节，
+  冻结参数通过已验证的 training 产物绑定（§6.4）。每个 Chunk 的 refine 区段
+  匹配其派生长度与 CRC，每个非空簇的 Chunk 范围及向量计数匹配。
 - field_id、term_id、cluster_id、file_id 和 locator 行号落在对应 segment 的合法
   范围内；量化参数、上下文及覆盖关系满足各自约束。
 
@@ -1299,8 +1372,12 @@ Chunk 都有自己的 CRC；CRC 验证后仍须对已载入对象执行以下结
 - index meta 的首次条件创建、更新 CAS 冲突、完整代原子切换，以及在途查询和
   meta 缓存仍引用旧代时的对象保留；失败补扫不混用新旧代。
 - 每簇恢复相同量化上下文；L2/IP 因子语义、cosine 回退、零残差和极端数值。
+- refine 区段的对齐、派生长度、CRC 与 codes-then-factors SoA 布局；由旋转
+  残差推导的每向量 scale 与 ±127 argmax 维度、零残差哨兵，以及查询侧 f64 的
+  Σq8²；refine 故障按第 10.1 节走完整扫描回退。
 - 稠密 Tile 中被过滤行的评分溢出不会影响命中行或查询成功状态。
-- 每个 segment 的 candidate_limit 与输出 k 的分离、先精排再跨 segment 及补扫
+- 每个 segment 的 candidate_limit 与输出 k 的分离、先 refine 重打分再跨
+  segment 及补扫
   合并，以及近似候选集之外的漏召回不会被描述为精确结果。
 - 内存命中、NVMe 命中、回源、同 key 并发去重、范围合并、缓存身份隔离，以及
   丢弃缓存后的结果一致性。

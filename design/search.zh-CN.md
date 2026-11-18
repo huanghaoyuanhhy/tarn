@@ -4,8 +4,9 @@
 
 状态：扫描路径与第一版 ANN 查询链路均已实现（2026-11）。构建侧贯通采样、训练、
 Map、Reduce、整代校验与 index meta 版本链发布；查询侧已落地规则 planner
-（Scan/Ann）、有界 TIDX 范围读取、RaBitQ 候选生成、原向量精排、scan_files 补扫
-归并、请求级回退与 mode/ann HTTP 词汇。缓存接入、page-index 精排定位与自适应
+（Scan/Ann）、有界 TIDX 范围读取、RaBitQ 候选生成、索引内 SQ8 refine 重打分、
+scan_files 补扫
+归并、请求级回退与 mode/ann HTTP 词汇。缓存接入、page-index 读取与自适应
 探测仍是后续项（§13、§15）。基础 API 见 [MVP 设计](ch.md) §3.3/§4；crate 边界见
 [架构文档](arch.zh-CN.md) §4。
 
@@ -22,7 +23,7 @@ Map、Reduce、整代校验与 index meta 版本链发布；查询侧已落地�
 
 查询有两种访问计划：`Scan` 与 `Ann`。现有**暴力向量扫描**负责精确查询和
 正确性基线：统计剪枝、按需取列、向量化距离、有界 Top-K、最终 k 行延迟投影。
-ANN 通过候选生成接入：全局选簇、读取 TIDX、RaBitQ 候选、Parquet 原向量精排，
+ANN 通过候选生成接入：全局选簇、读取 TIDX、RaBitQ 候选、索引内 SQ8 refine 重打分候选池，
 再与同快照 `scan_files` 的扫描结果合并（§14）。补扫是 `Ann` 内部的覆盖处理，
 不引入独立的 `Hybrid` 计划或查询模式。
 
@@ -60,10 +61,10 @@ Parquet 对浮点负载压缩率很差（约 1.2–1.5×），所以对象存储
 ```text
 tarn-core        查询、schema、源文件、Mount 等领域词汇
 tarn-index       共享 IndexMeta/绑定、训练预处理/选簇、RaBitQ、TIDX codec/校验
-tarn-query       绑定、规则规划、Scan/Ann 执行、精排、Top-K、投影与回退
+tarn-query       绑定、规则规划、Scan/Ann 执行、SQ8 refine 重打分、Top-K、投影与回退
                  └─ 依赖：tarn-core、tarn-index；不依赖 tarn-index-build
 tarn-format-parquet
-                 扫描、类型化候选向量读取、标量投影
+                 扫描、标量投影
                  └─ 依赖：tarn-query、tarn-storage、tarn-core
 tarn-storage     ObjectStore 范围读、缓存与 I/O 计量接缝
 tarn-format-iceberg  源表快照、schema、文件和删除可见性
@@ -209,7 +210,8 @@ manifest 与 footer 统计全程按字段 ID 键控。schema 未内嵌 ID 的文
   LIST 以 `Unsupported` 拒绝。
 - **Page index（offset index）存在时提供子 chunk 粒度：**只取覆盖目标行区间的页
   （§6），过滤后跳过全空的向量页。这是后续优化，当前实现读取整个 column chunk。
-  缺 index 时使用 chunk 粒度；正确性从不依赖它。ANN 精排的候选向量接口见 §14.5。
+  缺 index 时使用 chunk 粒度；正确性从不依赖它。ANN 不再回表取向量：候选在索引内
+  用捕获的 SQ8 refine 块重打分（§14.5）。
 
 ### 4.4 `RowBatch` —— Vector 的对应物
 
@@ -315,7 +317,7 @@ Planner 输入是组合层给出的 absent/unusable/validated 索引状态，无
 
 `Scan.files` 通常为整个固定快照的文件；只有经过验证的零索引行代，才可直接只扫描
 其 `scan_files`。ANN 中的 `scan_files` 表示同快照未索引文件的精确补扫，不是额外的
-`Hybrid` 分支，也不是“旧快照索引加新文件”。扫描、精排后的 Top-K 和投影共用实现。
+`Hybrid` 分支，也不是“旧快照索引加新文件”。扫描、重打分后的 Top-K 和投影共用实现。
 
 ### 5.3 决策顺序与首版边界
 
@@ -448,8 +450,10 @@ metric，不属于引擎。
 默认候选预算必须至少为 `top_k`；无法满足资源上限时返回明确错误，不能偷偷缩小 R。
 默认数值与资源配置位置仍待评测，格式不固定候选倍数。
 
-`auto` 允许近似召回及回退，第一版不增加严格 `ann` 模式。返回分数总是按原向量
-精确计算；召回仍是近似的，`nprobe = K` 加量化候选截断也不等于全局精确 Top-K。
+`auto` 允许近似召回及回退，第一版不增加严格 `ann` 模式。ANN 返回的分数是对
+候选 SQ8 重建向量 `x̂ = c + s·q8` 的精确 metric（§14.5）——排名噪声只有
+‖x̂ − x‖ 的估计，不是对源向量的精确 f32 距离；补扫命中保留扫描路径的精确分数。
+召回仍是近似的，`nprobe = K` 加量化候选截断也不等于全局精确 Top-K。
 固定探测得到不足 k 条候选时，允许返回少于 k 条，不暗中扩大探测或触发补足全扫。
 
 请求级失败沿用既有类别：
@@ -489,11 +493,11 @@ ANN 接入新增如下观测项；具体 DTO 分组随实现落地，含义在�
   generation；失败的 ANN 尝试另记录 generation，不能把回退标成 ANN 成功。
   有效零行代可能帮助生成 `Scan(scan_files)`，这时也记录用于覆盖证明的 generation。
 - 实际 `nprobe`、每 segment 候选上限、已探测簇/segments/Chunks、评分行数、保留
-  候选数、精排行数及精排涉及的源文件/row groups、补扫文件数。
-- 源数据与索引读取分开计量，保留总 I/O；索引的 meta/training/目录/Chunk 与源
-  Parquet 精排读取可按阶段细分，缓存记录命中/未命中。两个存储句柄分别绑定本请求
+  候选数、refine 重打分行数及涉及的 row groups、补扫文件数。
+- 源数据与索引读取分开计量，保留总 I/O；索引的 meta/training/目录/Chunk/refine
+  读取可按阶段细分，缓存记录命中/未命中。两个存储句柄分别绑定本请求
   meter，不能因索引和 catalog 共用 backend 就漏算索引读取。
-- 绑定/规划、training 与选簇、索引读取/评分、精排、补扫、归并、投影耗时。
+- 绑定/规划、training 与选簇、索引读取/评分、refine 重打分、补扫、归并、投影耗时。
   总耗时和 I/O 包括最终被放弃的 ANN 工作，回退不重置计数、deadline 或资源预算。
 
 ## 12. 测试
@@ -514,16 +518,17 @@ ANN 验收把正确性与召回质量分开：
   声明的补扫文件。改变统计或缓存状态不会引入未声明的成本决策。
 - **身份和评分：**三个 metric 共用预处理规则；跨 segment 的相同源文件、局部
   file ID 冲突、跨 row-group locator、并列分数和 position deletes 正确；与扫描
-  对拍候选的原向量分数和最终投影。NULL、零范数和不支持向量沿用源路径语义。
+  oracle 对拍命中的 id 集合和最终投影——ANN 返回分数是 SQ8 重建估计，不比较
+  精确分值。NULL、零范数和不支持向量沿用源路径语义。
 - **覆盖和回退：**indexed/scan 集合不交且覆盖快照，零行代、空簇、空分区、全补扫
   都有 fixture；索引对象缺失、截断、CRC/身份错误、版本不支持、快照/revision
   变化不漏行、不重复。执行中失败须丢弃补扫的已完成结果；源故障/超时/取消不重扫。
 - **确定性和边界：**异步完成次序与 Chunk 切分不影响固定候选策略；`R >= k`、
   有效 nprobe、资源上限和不足 k 条结果都有验证。全簇探测且预算能保留所有索引行的
-  小 fixture 应与 exact 相同；候选截断时不宣称这一性质。
+  小 fixture 的命中 id 集合应与 exact 相同；候选截断时不宣称这一性质。
 - **召回与性能：**固定数据集及独立查询，以 exact 为 oracle 测 recall@k，扫描
-  nprobe/R 组合，报告冷/热缓存延迟、吞吐、请求数、精排 row groups/字节和资源
-  峰值。每 segment 与全局候选预算如作比较，使用相同精排行数/读取字节，单列布局
+  nprobe/R 组合，报告冷/热缓存延迟、吞吐、请求数、重打分行数/row groups 和资源
+  峰值。每 segment 与全局候选预算如作比较，使用相同重打分行数，单列布局
   影响；索引回退次数必须可见，不能混入 ANN 成功样本。
 
 ## 13. 实施顺序
@@ -549,7 +554,7 @@ ANN 按以下顺序落地，每一步保持扫描路径可用：
    的 recall 套件），预算调优、缓存与 range 合并仍待实测。
 2. 拆清查询绑定与规则选择，保留源身份，加入 `Scan / Ann` 计划及决策原因。
 3. 实现复用 codec 校验的有界 TIDX 范围 reader，加载共享 training 并全局选簇。
-4. 打通每 segment 候选、类型化 Parquet 向量读取、精排、补扫归并和最终 k 行投影。
+4. 打通每 segment 候选（入堆时捕获 refine 块）、索引内 SQ8 refine 重打分、补扫归并和最终 k 行投影。
 5. 接入请求级回退、HTTP 模式/参数和观测，完成故障与绑定变更的端到端验收。
 6. 用扫描 oracle 测召回和真实 I/O，再调整预算、缓存、range 合并及 page-index。
 
@@ -562,9 +567,12 @@ ANN 按以下顺序落地，每一步保持扫描路径可用：
 ```text
 固定源快照 → 绑定请求 → 规则 planner
   Scan ─────────────────→ 精确扫描 ─────────────────────────┐
-  Ann → training/全局选簇 → TIDX Chunks → RaBitQ 候选 → 精排 ├→ Top-K → 最终投影
+  Ann → training/全局选簇 → TIDX Chunks → RaBitQ 候选 → refine 重打分 ├→ Top-K → 最终投影
       └────────────────→ scan_files 精确扫描 ───────────────┘
 ```
+
+候选分数只对各自的 SQ8 重建向量精确；补扫保留精确分数。两个访问分支互为替代，
+补扫属于选中的 ANN 分支。
 
 ### 14.1 索引发现、绑定与覆盖
 
@@ -641,10 +649,10 @@ segment、Chunk 和表示版本，精确规则见 TIDX §9.1。缓存缺失只�
 首版每个参与 segment 对全部选中簇保留最多 `R = candidate_limit >= k` 条候选。
 使用恢复自同一 training 的 RaBitQ 上下文，按已验证的 Chunk 借用/批量评分；
 避免热路径逐行复制 code、分配对象。近似分数统一为内部高者更优，仅用于候选排序。
-所有保留下来的候选都进入精排，精排前不再按估计分数做一次全局截断。
+所有保留下来的候选都进入重打分，重打分前不再按估计分数做一次全局截断。
 
 参与 segment 数为 P 时，总候选数最多 P×R，计数乘法须检查溢出并受预算约束。
-允许有界分批精排后归并精确 Top-K，不允许因临时内存不足丢弃候选。每 segment
+允许有界分批重打分后归并精确 Top-K，不允许因临时内存不足丢弃候选。每 segment
 预算使召回受 S/分区布局影响；全请求共用 R 是未来需单独评测的策略变化。
 
 locator 先由 segment-local file ID 映射为固定快照的源文件身份和物理行号。
@@ -656,39 +664,39 @@ locator 先由 segment-local file ID 映射为固定快照的源文件身份和�
 行入候选；不能以 Top-R 后回表过滤替代。可选 ClusterEquality 缺失可跳过粗筛；
 其存在时也须先载入所属 segment 的完整摘要，不能假定全局路由已提供它。
 
-### 14.5 Parquet 精排、补扫与投影
+### 14.5 索引内 refine 重打分、补扫与投影
 
-TIDX locator 是文件内绝对物理行号。先核对文件身份/行号范围，用 Parquet footer
-确定 row group，再按源文件、row group 合并候选向量读取。不能跨 segment 直接用
-局部 file ID 分组，也不能按业务 `id_column` 去重不同的物理行。
+Phase B 在补扫文件精确扫描的同时，用索引内 SQ8 refine 距离对候选池重打分；
+任何候选都不触碰源数据文件。
 
-现有 `fetch_rows` 返回标量投影，不能作为向量精排接口。需要在 `FileScanner` 上
-补类型化接口，例如以下概念形态（行号排序去重，返回行号与向量一一对应）：
+每个进入 per-segment 候选堆的候选都捕获其 refine 块行——所在 Chunk 的 SQ8
+有符号 code 字节与每向量 scale（TIDX 设计 §6.5、§8.2）。因此重打分从不读取
+源向量：捕获的块就是评分所需的全部。按源文件分组候选只是为了用该文件的
+footer 为每个 locator 定位 row group，供延迟投影使用——每个候选文件一次元数据
+读取，不解码向量。评分前对行号排序、去重并剔除 position deletes。不能跨
+segment 直接用局部 file ID 分组，也不能按业务 `id_column` 去重不同的物理行。
 
-```rust
-fn fetch_vectors(&mut self, row_group: usize, rows: &[usize])
-    -> impl Future<Output = Result<VectorRows, ScanError>> + Send;
-```
+重打分通过 `PreparedQuery::estimate_sq8_code(refine_code, refine_scale)` 在
+候选所属全局簇的 prepared query 下进行；该 query 按簇缓存在本阶段内，旋转查询
+与质心上下文只重建一次。分数是对反量化重建向量 `x̂ = c + s·q8` 的精确 metric：
+L2 是真实平方距离，IP/cosine 是对应内积形式——排名噪声只有 ‖x̂ − x‖。数值
+溢出只让该行离开候选集；其余 refine 故障都是索引故障，走 §14.6 回退。
 
-首版将同一 row group 的候选合并，整 vector column chunk 读取/解码一次，再取
-所需向量。候选跨很多 row groups 时仍可能读大量字节；不能把精排行数 R 等同于
-R×D×4 的实际 I/O。Page-index 定位与稀疏页解码后续优化，接口保持类型化。
-
-用扫描路径相同的原向量 metric/数值规则重算候选分数，L2 对外为正的平方距离。
 `scan_files` 使用相同 `BoundQuery`、快照 position deletes、行资格和扫描内核，
-保留精确 Top-K。两个集合的结果进入同一个全局 Top-K，最后只为存活 k 行读取 id
-和投影列；尽量保留仍需使用的 scanner/footer，避免重开。精排读向量与最终投影
-读取分别计量，不能为了复用接口提前物化所有候选的 payload。
+保留精确 Top-K。其精确 Top-K 与重打分后的候选归并进同一个全局 Top-K。
+整代的整文件不交覆盖保证两者无重叠；补扫文件是本 ANN 计划的一部分，不是单独的
+`Hybrid` 计划或跨快照更新机制。
 
-补扫处理同快照的完整覆盖；精排修正候选分数。两者都找不回未访问簇或已被候选
-预算丢弃的 indexed 行，因此 ANN 仍不保证全局精确 Top-K，也不保证返回满 k 条。
+归并后才为存活 k 行读取 id 和投影列；不为任何候选物化 payload。重打分找不回
+未访问簇或已被候选预算丢弃的 indexed 行，且 ANN 返回分数是量化重建估计——
+正确性 oracle 比较命中 id 集合，不比较精确分数（§12）。
 
 ### 14.6 执行失败与请求级回退
 
 规划前就知道索引不可用时直接选择全扫。执行中发生索引存储读取失败、必需索引产物
 缺失/损坏、身份/版本不符或精确过滤能力不可用，则进行一次请求级状态转换：
 
-1. 停止并收束 ANN 与补扫任务，丢弃全部候选、精排结果和已完成补扫结果。
+1. 停止并收束 ANN 与补扫任务，丢弃全部候选、重打分结果和已完成补扫结果。
 2. 复用固定 view 和 `BoundQuery`，对整个源快照执行 `Scan`，保留正常统计剪枝。
 3. 不重新解析 catalog/源快照，不换 generation，不重置 deadline、取消状态、
    已消耗的资源预算、耗时和 I/O。剩余资源不足时返回错误。
@@ -706,7 +714,7 @@ R×D×4 的实际 I/O。Page-index 定位与稀疏页解码后续优化，接口
    （`metadata_ttl_seconds`、`-1` 固定）；牵涉"current"快照可容忍多旧。
 2. **配置面与默认值** —— nprobe/R 默认值、最大候选量、元数据/解码预算和超时
    的实测值，以及 `[search]` TOML 的具体表达。
-3. **读取优化** —— Page-index 精排、邻接范围合并、缓存后端与预热、CPU 调度。
+3. **读取优化** —— Page-index 读取、邻接范围合并、缓存后端与预热、CPU 调度。
 4. **标量 ANN** —— 完整三值谓词和截断前过滤能力落地后，再开放对应计划。
 5. **候选策略** —— 全局候选预算、自适应探测需独立验证召回与资源语义。
 6. **跨快照复用** —— 另行定义文件移除/重写、新增 deletes 和新文件补扫协议；

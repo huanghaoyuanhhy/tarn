@@ -6,9 +6,10 @@ Status: the brute-force scan path and the first ANN query chain are both
 implemented (2026-11). The build side runs sampling, training, Map, Reduce,
 whole-generation validation and publication through the immutable index-meta
 version chain; the query side lands the rule planner (Scan/Ann), bounded TIDX
-range reads, RaBitQ candidate generation, original-vector rerank, the
+range reads, RaBitQ candidate generation, in-index SQ8 refine rescoring of the
+candidate pool, the
 `scan_files` supplement merge, request-level fallback, and the mode/ann HTTP
-vocabulary. Cache integration, page-index rerank placement and adaptive
+vocabulary. Cache integration, page-index reads and adaptive
 probing remain future work (§13, §15). The scan model takes DuckDB as its
 reference. See the [MVP design](en.md) §3.3/§4 and [architecture](arch.md) §4
 for the original API and crate layout.
@@ -30,7 +31,8 @@ fetch only the columns a query needs, compute distances vectorized, keep a
 bounded Top-K, and fetch payload columns only for the surviving k rows. This is
 deliberately the same role DuckDB gives a plain scan: the execution model, not
 an ANN index, is the correctness and performance baseline. The ANN path adds
-global IVF cluster selection, TIDX candidate generation, source-vector reranking
+global IVF cluster selection, TIDX candidate generation, in-index SQ8 refine
+rescoring of the candidate pool,
 and exact scanning of uncovered files (§14). Both paths share exact distance
 kernels, final Top-K and late projection.
 
@@ -77,11 +79,11 @@ generation. One engine, one query shape — done well.
 tarn-core        | request/response vocabulary, schema, file identity, MountSpec
 tarn-index       | pure index algorithms and persistent codecs;
                  | proposed shared IndexMeta/binding and query preprocessing
-tarn-query       | binding / rule planning / scan / ANN / rerank /
+tarn-query       | binding / rule planning / scan / ANN / SQ8 refine rescoring /
                  | filter / distance / topk / projection / search
                  └─ depends on: tarn-core, tarn-index (proposed)
 tarn-format-parquet
-                 | footer + column-chunk reader, typed candidate-vector fetch;
+                 | footer + column-chunk reader;
                  | implements tarn-query's scanner seam
                  └─ depends on: tarn-query, tarn-storage, tarn-core
 tarn-storage     | object/range reads, metering and byte limits
@@ -223,8 +225,9 @@ pub fn fetch_rows(&mut self, row_group: usize, rows: &[usize],
 ```
 
 These signatures illustrate the contract; the implemented `FileScanner` uses
-async methods with static dispatch. ANN adds a typed vector-fetch operation
-(§14.5); the current scalar `fetch_rows` cannot supply reranking vectors.
+async methods with static dispatch. The ANN path does not fetch source vectors:
+candidates are rescored in-index from their captured SQ8 refine blocks (§14.5),
+so `fetch_rows` serves only scalar projection.
 
 **Projection by field id.** The read contract's column identity is the
 field's stable id, carried on the domain `Field` (`tarn-core`): the plan
@@ -595,8 +598,11 @@ Invalid explicitly supplied controls are errors even if no index is available.
 The first release uses a fixed probe count and may return fewer than k hits;
 it does not silently increase probes to fill the response. `nprobe = K` still
 does not guarantee exact Top-K when candidates are truncated by estimated
-scores. Every returned ANN score is recomputed from the source vector, with the
-same metric semantics as scanning (§7); exact scores do not imply exact recall.
+scores. Every returned ANN score is the exact metric against the candidate's
+SQ8 reconstruction `x̂ = c + s·q8` (§14.5) — an estimate whose only ranking
+noise is ‖x̂ − x‖, not an exact f32 distance to the source vector; supplement
+hits keep the scan path's exact scores. Estimate scores do not imply exact
+recall.
 
 Request-level failures follow the established categories:
 
@@ -629,9 +635,9 @@ successful ANN executions. Proposed response/tracing fields include:
   unsupported filter, unencodable query, or invalid required artifact.
 - Effective `nprobe` and per-segment `candidate_limit`; probed clusters, opened
   segments, read Chunks, scored rows, retained candidates and supplemented files.
-- Reranked rows, source files and row groups, and timings for binding, index
-  preparation, probing, candidate generation, reranking, supplement scanning,
-  merge and projection.
+- Refine-rescored rows and touched row groups, and timings for binding, index
+  preparation, probing, candidate generation, refine rescoring, supplement
+  scanning, merge and projection.
 - Source and index I/O separately, plus metadata/Chunk cache hits and misses.
   Cached bytes are not reported as object-store bytes read.
 
@@ -663,22 +669,26 @@ object-store range-read checks. Add ANN acceptance at distinct levels:
   `indexed_files`/`scan_files` cover the snapshot exactly. Physical locators
   survive multiple segments, local file-ID differences and row-group boundaries.
 - **Execution correctness:** restored preprocessing/quantizer contexts match the
-  build, every selected cluster's Chunks are searched, candidates obey budgets,
-  and final scores/ties/projection match exact execution over those candidates
-  plus supplement files. Null/deleted rows and same-snapshot whole-file fallback
-  preserve the scan contract. An exhaustive candidate fixture can match global
-  exact Top-K; ordinary ANN is not required to do so.
-- **Fallback:** missing/truncated/corrupt required artifacts, version/CRC failures
-  and late errors discard all ANN and supplement results before scanning the
+  build, every selected cluster's Chunks are searched, candidates obey budgets
+  and capture their refine blocks, and final hit ids/ties/projection agree with
+  exact execution over those candidates
+  plus supplement files; returned ANN scores are SQ8-reconstruction estimates,
+  so oracles compare hit id sets rather than exact score equality.
+  Null/deleted rows and same-snapshot whole-file fallback
+  preserve the scan contract. An exhaustive candidate fixture can match the
+  exact oracle's id set; ordinary ANN is not required to do so.
+- **Fallback:** missing/truncated/corrupt required artifacts, version/CRC failures,
+  refine-block validation faults and late errors discard all ANN and supplement
+  results before scanning the
   original snapshot. Do not resolve new metadata or mix generations. Source
   errors, cancellation and deadlines fail rather than restarting work. Include
   attempted work in accounting and prove no duplicate results.
 - **Quality and performance:** measure recall against the scan oracle separately
   from the correctness checks. Sweep `nprobe` and per-segment R, reporting latency,
-  GETs, bytes, candidate/rerank counts, touched row groups and peak memory under
+  GETs, bytes, candidate/refine-rescored counts, touched row groups and peak memory under
   cold and warm cache conditions. Cover skewed clusters, empty probes and
   candidates spread over many source row groups. Compare global and per-segment
-  budgets only as a separate experiment at comparable rerank cost.
+  budgets only as a separate experiment at comparable rescoring cost.
 
 ## 13. Implementation order
 
@@ -694,8 +704,9 @@ execution, Top-K/projection and the HTTP service. ANN builds on those pieces:
 3. Implement bounded TIDX range reads using the existing pure codecs and
    validation. Load shared training, select global clusters and read their
    Chunks; establish immutable metadata/Chunk cache boundaries.
-4. Add candidate scoring and per-segment heaps, typed Parquet vector fetching,
-   exact reranking, supplement scan and shared final merge/projection.
+4. Add candidate scoring and per-segment heaps that capture each candidate's
+   refine block, in-index SQ8 refine rescoring, supplement scan and shared
+   final merge/projection.
 5. Wire HTTP/service composition, request-level fallback, resource accounting
    and observability. Exercise published artifacts end to end.
 6. Run correctness, recall and I/O evaluations before choosing default budgets.
@@ -713,12 +724,13 @@ Top-K and late projection:
 ```text
 Fixed source view → bind query → rule planner
   Scan ─────────────────────→ exact scan ────────────────────────┐
-  Ann → training/global probes → TIDX Chunks → candidates → rerank ├→ Top-K → projection
+  Ann → training/global probes → TIDX Chunks → candidates → refine rescore ├→ Top-K → projection
       └─────────────────────→ scan_files exact scan ─────────────┘
 ```
 
-The final merge compares exact scores; ANN scores become exact only after
-reranking. The two access branches are alternatives, while supplement scanning
+Candidate scores become exact only against each candidate's SQ8
+reconstruction; the supplement scan keeps exact scores. The two access branches
+are alternatives, while supplement scanning
 belongs to the selected ANN branch.
 
 ### 14.1 Discover and validate a published generation
@@ -834,7 +846,7 @@ Use the persisted code and correction terms; a borrowed or batched scoring seam
 should avoid allocating and copying an encoded vector for every row.
 
 Keep the existing per-segment budget contract: **do not truncate globally by
-estimated score before reranking**. Across P participating segments, at most
+estimated score before rescoring**. Across P participating segments, at most
 `P * R` candidates survive. The product must be overflow-checked and covered by
 the configured candidate/work budget; execution may process bounded batches but
 must not silently drop a segment's retained candidates to fit memory. A global R
@@ -852,48 +864,48 @@ truncation. Fetching only the retained candidates to filter them later is not an
 implementation of that contract. Optional cluster summaries cannot replace exact
 row filtering.
 
-### 14.5 Fetch source vectors, rerank and merge
+### 14.5 Rescore candidates in-index, scan the supplement and merge
 
-The same source file may contribute rows to multiple segments. Resolve all local
-file IDs first, group candidates by source file, then use the Parquet footer to
-map physical row offsets to row groups. Reuse scanners and metadata across
-reranking and final projection. Never use segment-local `file_id` alone as the
-cross-segment grouping key.
+Phase B re-scores the candidate pool with in-index SQ8 refine distances while
+the supplement files scan exactly; no candidate touches the source data files.
 
-Add a typed vector-fetch seam, conceptually:
+Each candidate admitted by a per-segment heap captures its refine block row —
+the signed SQ8 code bytes and the per-vector scale of its chunk's refine extent
+(TIDX design §6.5, §8.2). Rescoring therefore never reads source vectors: the
+captured block is everything the scorer needs. Group the candidates by source
+file only to resolve each locator's row group from the file's footer for the
+late projection — one metadata read per candidate file, no vector decoding.
+Sort, dedupe, and drop position-deleted rows before scoring. Never use
+segment-local `file_id` alone as the cross-segment grouping key.
 
-```rust
-fn fetch_vectors(&mut self, row_group: usize, rows: &[usize])
-    -> impl Future<Output = Result<VectorRows, ScanError>> + Send;
-```
+Rescore through `PreparedQuery::estimate_sq8_code(refine_code, refine_scale)`
+under the candidate's own global cluster's prepared query, cached per cluster
+across the phase so the rotated query and centroid context are rebuilt once.
+The score is the exact metric against the dequantized reconstruction
+`x̂ = c + s·q8`: the true squared distance for L2, the inner-product analog for
+IP/cosine — ranking noise is only ‖x̂ − x‖. A numeric overflow drops that one
+row from the candidate set; any other refine fault is an index fault and takes
+the §14.6 fallback.
 
-The input contains sorted, unique file-absolute physical row positions.
-`VectorRows` carries those positions and typed vector values/validity with a
-one-to-one row-to-value correspondence. The current
-`fetch_rows` returns scalar JSON projections and is not this interface. The first
-implementation can decode a row group's vector column chunk once and gather its
-requested rows. Page-index reads can later reduce physical I/O; R requested rows
-do not imply only `R * D * 4` bytes read. Validate locators against the source
-layout and preserve the existing vector validity and visibility rules.
-
-Rerank retained candidates with the original query and source vectors through
-exact scan kernels, preserving native scores and deterministic ties. Scan
-`Ann.scan_files` with the same bound predicate and pinned position deletes;
-merge its exact Top-K with the reranked candidates. The generation's disjoint
+Scan `Ann.scan_files` with the same bound predicate and pinned position deletes,
+exactly as before. Merge its exact Top-K with the rescored candidates into one
+global Top-K. The generation's disjoint
 whole-file coverage prevents overlap. Supplement files are part of this ANN plan,
 not a separate `Hybrid` plan or cross-snapshot update mechanism.
 
-Only after the final exact-score merge, fetch ID and projection fields for the
-surviving at-most-k rows. There is no need to materialize payloads for all R
-candidates. Reranking cannot recover rows in unvisited clusters or candidates
-already discarded by the approximate heaps. The current estimator supplies no
-safe error bound that would justify skipping required reranking.
+Only after the merge, fetch ID and projection fields for the
+surviving at-most-k rows. There is no need to materialize payloads for any
+candidate. Rescoring cannot recover rows in unvisited clusters or candidates
+already discarded by the approximate heaps, and the returned ANN scores are
+quantized-reconstruction estimates — correctness oracles therefore compare hit
+id sets, not exact scores (§12).
 
 ### 14.6 Runtime fallback and failure boundaries
 
 Planning handles conditions known before execution; execution handles later
 index failures. If a required index artifact is missing, corrupt, unsupported or
-fails an object-store read, stop ANN and supplement tasks,
+fails an object-store read — including a chunk's refine block failing
+validation or rescoring — stop ANN and supplement tasks,
 discard all their candidates/results, release their scratch resources, and run
 one full scan over the original fixed source view with the same `BoundQuery`.
 The scan still performs valid predicate pruning. Do not resolve catalog records,
@@ -919,13 +931,14 @@ successful partial result or loop between ANN and scan.
 1. **Defaults and configuration:** choose `nprobe`, per-segment R, resource caps,
    cache budgets and their server configuration surface from evaluation. Defaults
    must satisfy `R >= k` or reject an unserviceable request explicitly.
-2. **Read performance:** typed vector gather, page-index reads, bounded adjacent
-   range coalescing, metadata/Chunk caching and shared fetch behavior.
+2. **Read performance:** page-index reads, bounded adjacent
+   range coalescing, metadata/Chunk/refine-block caching and shared fetch
+   behavior.
 3. **Freshness/TTL:** source snapshot-cache semantics shared with Mount GET;
    catalog revision checks must remain fresh. Cross-snapshot index reuse needs
    an explicit later visibility and coverage design.
 4. **Alternative candidate budgets:** compare a global R against per-segment R
-   at comparable rerank cost before changing the first-version policy.
+   at comparable rescoring cost before changing the first-version policy.
 5. **Filtered ANN:** add exact predicate capabilities and optional cluster
    pruning without changing the predicate-before-truncation requirement.
 
