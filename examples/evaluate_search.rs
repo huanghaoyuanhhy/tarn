@@ -78,7 +78,7 @@ struct Case {
 struct NoIndex;
 
 impl IndexSource for NoIndex {
-    fn read(&self, key: &str) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+    fn read(&self, key: &str) -> impl Future<Output = Result<bytes::Bytes, ScanError>> + Send {
         let key = key.to_owned();
         async move {
             Err(ScanError::Store {
@@ -93,7 +93,7 @@ impl IndexSource for NoIndex {
         key: &str,
         _start: u64,
         _end: u64,
-    ) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send {
+    ) -> impl Future<Output = Result<bytes::Bytes, ScanError>> + Send {
         let key = key.to_owned();
         async move {
             Err(ScanError::Store {

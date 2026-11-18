@@ -37,7 +37,7 @@ pub(crate) async fn state() -> Arc<AppState> {
     );
     Arc::new(AppState {
         service: service.clone(),
-        search: crate::service::SearchService::new(service, store),
+        search: crate::service::SearchService::with_index_cache(service, store, None),
         catalog,
     })
 }

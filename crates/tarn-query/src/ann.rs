@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use tarn_core::mount::DistanceMetric;
 use tarn_index::config::{Metric as IndexMetric, Normalization, ZeroVectorPolicy};
 use tarn_index::meta::IndexMeta;
@@ -253,16 +254,17 @@ pub(crate) fn index_metric(metric: DistanceMetric) -> IndexMetric {
 }
 
 /// The index-plane read seam (search design §3, §14.3): byte reads of the
-/// immutable published artifacts. The composition site owns the index
-/// storage handle, its byte limiter and its meter; execution never sees
-/// storage configuration or credentials, and reads only what the validated
-/// generation names.
+/// immutable published artifacts, handed back as shared `Bytes` so a
+/// read-through cache serves hits without a copy. The composition site owns
+/// the index storage handle, its byte limiter and its meter; execution never
+/// sees storage configuration or credentials, and reads only what the
+/// validated generation names.
 pub trait IndexSource: Send + Clone + 'static {
     /// Read an object fully (a meta version, a training artifact).
     ///
     /// # Errors
     /// A store fault; a missing object surfaces as the store's own error.
-    fn read(&self, key: &str) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send;
+    fn read(&self, key: &str) -> impl Future<Output = Result<Bytes, ScanError>> + Send;
 
     /// Read the byte range `[start, end)` of an object.
     ///
@@ -273,7 +275,7 @@ pub trait IndexSource: Send + Clone + 'static {
         key: &str,
         start: u64,
         end: u64,
-    ) -> impl Future<Output = Result<Vec<u8>, ScanError>> + Send;
+    ) -> impl Future<Output = Result<Bytes, ScanError>> + Send;
 }
 
 /// The ANN path's observability counters (search design §11): probed
@@ -552,7 +554,9 @@ pub(crate) async fn score_segment<I: IndexSource>(
         let bytes = read_range(entry.offset, end)
             .await
             .map_err(|err| err.to_string())?;
-        sections.insert(kind.code(), bytes);
+        // The routing sections are small; the catalog decodes from owned
+        // buffers, so the shared cache bytes are copied per section here.
+        sections.insert(kind.code(), bytes.to_vec());
     }
     let directory = SegmentCatalog::open(&envelope, &sections, ReadLimits::default())
         .map_err(|err| err.to_string())?;

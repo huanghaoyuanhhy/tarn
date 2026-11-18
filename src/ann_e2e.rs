@@ -202,7 +202,7 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
 
     let ann = service.search(&path, &request).await.unwrap();
@@ -261,7 +261,7 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     build_index(&catalog, &mounts, &data_plane, &path).await;
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let mut request = query(&[1.0, 0.0, 0.0], 3, None);
     // One probe of the two frozen clusters, with the default candidate
     // budget: the probed cluster's rows are the entire candidate set, and
@@ -343,7 +343,7 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
         .await
         .unwrap();
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
     let response = service.search(&path, &request).await.unwrap();
 
@@ -391,7 +391,7 @@ async fn parameter_validation_precedes_the_index_plane() {
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     build_index(&catalog, &mounts, &data_plane, &path).await;
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
 
     let mut request = query(&[1.0, 0.0, 0.0], 3, None);
     request.mode = Some(SearchMode::Exact);
@@ -457,7 +457,7 @@ async fn a_recreated_mount_does_not_inherit_the_old_generation() {
         "recreate mints a new identity"
     );
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let response = service
         .search(&path, &query(&[1.0, 0.0, 0.0], 3, None))
         .await
@@ -509,7 +509,7 @@ async fn the_ann_response_matches_the_published_coverage() {
     let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
     let indexed_rows = published_indexed_rows(&store, &catalog, &path).await;
 
-    let service = SearchService::new(mounts.clone(), store.clone());
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
     let ann = service.search(&path, &request).await.unwrap();
     assert_eq!(ann.execution, tarn_query::Execution::Ann);
@@ -624,7 +624,7 @@ async fn recall_against_the_exact_oracle() {
         outcome.index_generation
     );
 
-    let search = SearchService::new(mounts.clone(), store.clone());
+    let search = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
 
     // Independent queries: one random blob member per query, perturbed.
     let queries: Vec<Vec<f32>> = (0..QUERIES)

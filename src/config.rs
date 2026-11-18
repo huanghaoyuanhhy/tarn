@@ -16,6 +16,7 @@ use tokio::fs;
 use serde::Deserialize;
 use tarn_core::source::SourceSpec;
 use tarn_core::vault::{StaticKey, Vault};
+use tarn_storage::cache::{CacheEngine, CacheLayout, IndexCacheConfig};
 
 /// Top-level startup configuration.
 #[derive(Debug, Deserialize)]
@@ -32,6 +33,9 @@ pub struct Config {
     /// JSON — when the section is absent.
     #[serde(default)]
     pub vault: VaultConfig,
+    /// Index-plane settings; currently only the read-through cache.
+    #[serde(default)]
+    pub index: IndexConfig,
 }
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +56,86 @@ impl Default for ServerConfig {
 
 fn default_bind() -> String {
     "127.0.0.1:8080".into()
+}
+
+/// Index-plane settings.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexConfig {
+    /// Read-through cache for the published index artifacts. Disabled
+    /// unless `[index.cache]` sets a `layout`.
+    #[serde(default)]
+    pub cache: IndexCacheSection,
+}
+
+/// The `[index.cache]` section (TIDX design §9): a read-through cache over
+/// the immutable published artifacts. Metadata (the training artifact's
+/// centroids, the routing sections) rides the memory tier, chunk extents
+/// the data tier — `hybrid` keeps the centroids resident and the SQ8
+/// extents on the local SSD.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexCacheSection {
+    /// Cache layout: `mem`, `hybrid` or `disk_all`. Absent disables the
+    /// cache.
+    #[serde(default)]
+    pub layout: Option<CacheLayout>,
+    /// Disk engine behind the hybrid layouts.
+    #[serde(default)]
+    pub engine: CacheEngine,
+    /// Open the cache devices with `O_DIRECT` (Linux only): warm reads become
+    /// real device reads instead of page-cache hits.
+    #[serde(default)]
+    pub direct: bool,
+    /// Cache root directory; each hybrid tier gets a subdirectory. Required
+    /// whenever the cache is enabled.
+    pub dir: Option<PathBuf>,
+    /// The metadata tier's memory budget.
+    #[serde(default = "default_cache_meta_memory_bytes")]
+    pub meta_memory_bytes: usize,
+    /// The data tier's memory budget.
+    #[serde(default = "default_cache_data_memory_bytes")]
+    pub data_memory_bytes: usize,
+    /// Each hybrid tier's device capacity.
+    #[serde(default = "default_cache_disk_bytes")]
+    pub disk_bytes: usize,
+}
+
+impl IndexCacheSection {
+    /// Map the section onto the storage crate's cache config; `None` when
+    /// the cache is disabled.
+    ///
+    /// # Errors
+    /// `ConfigError::Invalid` when a layout is set without a `dir`.
+    pub fn build(&self) -> Result<Option<IndexCacheConfig>, ConfigError> {
+        let Some(layout) = self.layout else {
+            return Ok(None);
+        };
+        let dir = self.dir.clone().ok_or_else(|| {
+            ConfigError::Invalid("index.cache requires `dir` when a layout is set".into())
+        })?;
+        Ok(Some(IndexCacheConfig {
+            layout,
+            engine: self.engine,
+            direct: self.direct,
+            dir,
+            meta_memory_bytes: self.meta_memory_bytes,
+            data_memory_bytes: self.data_memory_bytes,
+            disk_bytes: self.disk_bytes,
+        }))
+    }
+}
+
+fn default_cache_meta_memory_bytes() -> usize {
+    256 * 1024 * 1024
+}
+
+fn default_cache_data_memory_bytes() -> usize {
+    64 * 1024 * 1024
+}
+
+fn default_cache_disk_bytes() -> usize {
+    4 * 1024 * 1024 * 1024
 }
 
 /// Credentials vault provider, shaped like the `[storage]` section:
@@ -191,11 +275,14 @@ impl Config {
         Ok(config)
     }
 
-    /// Fail fast at startup: semantic requirements of the storage provider.
+    /// Fail fast at startup: semantic requirements of the storage provider
+    /// and the index cache.
     fn validate(&self) -> Result<(), ConfigError> {
         self.storage
             .validate()
-            .map_err(|err| ConfigError::Invalid(err.to_string()))
+            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
+        self.index.cache.build()?;
+        Ok(())
     }
 }
 
@@ -464,6 +551,68 @@ mod tests {
     #[test]
     fn example_template_stays_valid() {
         Config::parse(include_str!("../tarn.example.toml")).unwrap();
+    }
+
+    #[test]
+    fn index_cache_section_parses_and_maps() {
+        let config = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [index.cache]
+            layout = "hybrid"
+            engine = "uring"
+            dir = "/var/cache/tarn"
+            "#,
+        )
+        .unwrap();
+        let built = config.index.cache.build().unwrap().expect("cache enabled");
+        assert_eq!(built.layout, tarn_storage::cache::CacheLayout::Hybrid);
+        assert_eq!(built.engine, tarn_storage::cache::CacheEngine::Uring);
+        assert_eq!(built.dir, PathBuf::from("/var/cache/tarn"));
+        // The byte budgets keep their documented defaults.
+        assert_eq!(built.meta_memory_bytes, 256 * 1024 * 1024);
+        assert_eq!(built.data_memory_bytes, 64 * 1024 * 1024);
+        assert_eq!(built.disk_bytes, 4 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn index_cache_defaults_to_disabled() {
+        let config = Config::parse("[storage]\nprovider = \"ram\"\n").unwrap();
+        assert!(config.index.cache.build().unwrap().is_none());
+    }
+
+    #[test]
+    fn rejects_enabled_cache_without_dir() {
+        let err = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [index.cache]
+            layout = "mem"
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid(_)));
+    }
+
+    #[test]
+    fn rejects_unknown_index_cache_fields() {
+        let err = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [index.cache]
+            layout = "mem"
+            dir = "/tmp/cache"
+            typo_field = 1
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }));
     }
 
     #[test]

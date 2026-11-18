@@ -7,6 +7,9 @@
 //! times. Use `--profile` for the executor's separate phase wall-time events.
 
 #![allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+// The clap `Args` struct collects the harness's independent flags; the
+// cache flags are switches, not states of one machine.
+#![allow(clippy::struct_excessive_bools)]
 
 use std::error::Error;
 use std::fs::{File, OpenOptions};
@@ -18,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use bytes::Bytes;
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,6 +48,9 @@ use tarn_query::scan::FileLayout;
 use tarn_query::{
     ByteLimiter, Execution, FileScanner, FileScannerFactory, IndexSource, ProjectionBatch,
     PublishedIndex, RowBatch, ScanColumns, ScanError, ScanSource, SearchExecutor, SearchLimits,
+};
+use tarn_storage::cache::{
+    CacheEngine, CacheError, CacheLayout, IndexCacheConfig, IndexObjectCache,
 };
 use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::{ObjectStore, ReadMeter};
@@ -98,6 +105,28 @@ struct Args {
     /// Build/publish and exit without query measurements.
     #[arg(long)]
     build_only: bool,
+    /// Index read-through cache layout: `none|mem|hybrid|disk_all`.
+    #[arg(long, default_value = "none", value_parser = ["none", "mem", "hybrid", "disk_all"])]
+    cache_layout: String,
+    /// Disk engine behind the hybrid layouts: psync|uring.
+    #[arg(long, default_value = "psync", value_parser = ["psync", "uring"])]
+    cache_engine: String,
+    /// Open the cache devices with `O_DIRECT` (hybrid layouts only).
+    #[arg(long)]
+    cache_direct: bool,
+    /// Cache root directory; required unless the layout is none.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+    /// The metadata tier's memory budget (training artifact, routing
+    /// sections).
+    #[arg(long, default_value_t = 256 * 1024 * 1024)]
+    cache_meta_memory_bytes: usize,
+    /// The data tier's memory budget (chunk extents).
+    #[arg(long, default_value_t = 64 * 1024 * 1024)]
+    cache_data_memory_bytes: usize,
+    /// Each hybrid tier's device capacity.
+    #[arg(long, default_value_t = 4 * 1024 * 1024 * 1024)]
+    cache_disk_bytes: usize,
 }
 
 #[derive(Deserialize)]
@@ -261,25 +290,46 @@ impl FileScanner for TimedScanner {
 struct TimedIndex {
     store: ObjectStore,
     limiter: ByteLimiter,
+    cache: Option<Arc<IndexObjectCache>>,
     timings: Arc<Timings>,
 }
 
+/// Map a cache fault onto the seam's error vocabulary: a missing artifact
+/// keeps its dedicated detail, every other fault reports itself.
+fn index_fault(key: &str, err: CacheError) -> ScanError {
+    let detail = match err {
+        CacheError::Missing { .. } => "missing published index object".to_owned(),
+        other => other.to_string(),
+    };
+    ScanError::Store {
+        key: key.to_owned(),
+        detail,
+    }
+}
+
 impl IndexSource for TimedIndex {
-    async fn read(&self, key: &str) -> std::result::Result<Vec<u8>, ScanError> {
+    async fn read(&self, key: &str) -> std::result::Result<Bytes, ScanError> {
         let started = Instant::now();
         let _permit = self.limiter.acquire(u64::MAX).await?;
-        let result = self
-            .store
-            .read_plain(key)
-            .await
-            .map_err(|err| ScanError::Store {
-                key: key.into(),
-                detail: err.to_string(),
-            })?
-            .ok_or_else(|| ScanError::Store {
-                key: key.into(),
-                detail: "missing published index object".into(),
-            });
+        let result = match &self.cache {
+            Some(cache) => cache
+                .read_plain(&self.store, key)
+                .await
+                .map_err(|err| index_fault(key, err)),
+            None => self
+                .store
+                .read_plain(key)
+                .await
+                .map_err(|err| ScanError::Store {
+                    key: key.into(),
+                    detail: err.to_string(),
+                })?
+                .ok_or_else(|| ScanError::Store {
+                    key: key.into(),
+                    detail: "missing published index object".into(),
+                })
+                .map(Bytes::from),
+        };
         add_time(&self.timings.index_ns, started);
         result
     }
@@ -289,17 +339,24 @@ impl IndexSource for TimedIndex {
         key: &str,
         start: u64,
         end: u64,
-    ) -> std::result::Result<Vec<u8>, ScanError> {
+    ) -> std::result::Result<Bytes, ScanError> {
         let started = Instant::now();
         let _permit = self.limiter.acquire(end.saturating_sub(start)).await?;
-        let result = self
-            .store
-            .read_range(key, start, end)
-            .await
-            .map_err(|err| ScanError::Store {
-                key: key.into(),
-                detail: err.to_string(),
-            });
+        let result = match &self.cache {
+            Some(cache) => cache
+                .read_range(&self.store, key, start, end)
+                .await
+                .map_err(|err| index_fault(key, err)),
+            None => self
+                .store
+                .read_range(key, start, end)
+                .await
+                .map(Bytes::from)
+                .map_err(|err| ScanError::Store {
+                    key: key.into(),
+                    detail: err.to_string(),
+                }),
+        };
         add_time(&self.timings.index_ns, started);
         result
     }
@@ -553,6 +610,49 @@ fn percentile(samples: &[f64], fraction: f64) -> f64 {
     sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
 }
 
+/// Map the layout flag: `none` selects no cache, the validated values map
+/// one-to-one.
+fn parse_layout(value: &str) -> Option<CacheLayout> {
+    match value {
+        "none" => None,
+        "mem" => Some(CacheLayout::Mem),
+        "hybrid" => Some(CacheLayout::Hybrid),
+        "disk_all" => Some(CacheLayout::DiskAll),
+        _ => unreachable!("clap validates cache layouts"),
+    }
+}
+
+fn parse_engine(value: &str) -> CacheEngine {
+    match value {
+        "psync" => CacheEngine::Psync,
+        "uring" => CacheEngine::Uring,
+        _ => unreachable!("clap validates cache engines"),
+    }
+}
+
+async fn build_cache(args: &Args) -> Result<Option<Arc<IndexObjectCache>>> {
+    let Some(layout) = parse_layout(&args.cache_layout) else {
+        return Ok(None);
+    };
+    let dir = args
+        .cache_dir
+        .clone()
+        .ok_or("--cache-dir is required when --cache-layout is not none")?;
+    let config = IndexCacheConfig {
+        layout,
+        engine: parse_engine(&args.cache_engine),
+        direct: args.cache_direct,
+        dir,
+        meta_memory_bytes: args.cache_meta_memory_bytes,
+        data_memory_bytes: args.cache_data_memory_bytes,
+        disk_bytes: args.cache_disk_bytes,
+    };
+    let cache = IndexObjectCache::build(config)
+        .await
+        .map_err(|err| format!("cache build failed: {err}"))?;
+    Ok(Some(Arc::new(cache)))
+}
+
 async fn run(args: Args) -> Result<()> {
     if args.profile {
         tracing_subscriber::fmt()
@@ -584,6 +684,7 @@ async fn run(args: Args) -> Result<()> {
     if args.build_only {
         return Ok(());
     }
+    let cache = build_cache(&args).await?;
     let limits = SearchLimits {
         max_file_tasks: args.max_file_tasks.get(),
         ..SearchLimits::default()
@@ -651,6 +752,7 @@ async fn run(args: Args) -> Result<()> {
             let index = TimedIndex {
                 store: index_store.with_meter(Arc::clone(&index_meter)),
                 limiter: index_limiter.clone(),
+                cache: cache.clone(),
                 timings: Arc::clone(&timings),
             };
             let executor = SearchExecutor::with_limits(factory, index, limits);
@@ -700,13 +802,21 @@ async fn run(args: Args) -> Result<()> {
                     "supplement_files": ann.supplement_files,
                 })
             });
+            let cache_stats = cache.as_ref().map(|cache| {
+                let stats = cache.snapshot();
+                json!({
+                    "meta_hits": stats.meta_hits, "meta_misses": stats.meta_misses,
+                    "data_hits": stats.data_hits, "data_misses": stats.data_misses,
+                    "fetched_bytes": stats.fetched_bytes, "stored_bytes": stats.stored_bytes,
+                })
+            });
             let record = json!({
                 "query": query_idx, "metric": metric, "execution": if args.exact { "scan" } else { "ann" },
                 "nprobe": nprobe, "candidate_limit": candidate_limit, "top_k": args.top_k,
                 "wall_ms": wall_ms, "took_ms": response.took_ms, "recall": recall, "hits": response.hits,
                 "source_root_override": args.source_root_override,
                 "ann": ann, "source_io": source_meter.snapshot(), "index_io": index_meter.snapshot(),
-                "call_time_sum_ms": timings.json(), "generation": response.index_generation,
+                "cache": cache_stats, "call_time_sum_ms": timings.json(), "generation": response.index_generation,
                 "scan": { "rows_scanned": response.counters.rows_scanned, "row_groups_scanned": response.counters.row_groups_scanned },
             });
             serde_json::to_writer(&mut output, &record)?;
@@ -724,6 +834,12 @@ async fn run(args: Args) -> Result<()> {
             "p50_ms": percentile(&latency, 0.50), "p95_ms": percentile(&latency, 0.95), "p99_ms": percentile(&latency, 0.99),
             "mean_ms": latency.iter().sum::<f64>() / latency.len() as f64, "serial_qps": latency.len() as f64 * 1000.0 / latency.iter().sum::<f64>() })
         );
+    }
+    if let Some(cache) = &cache {
+        cache
+            .close()
+            .await
+            .map_err(|err| format!("cache close failed: {err}"))?;
     }
     Ok(())
 }

@@ -7,6 +7,8 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use std::sync::Arc;
+
+use bytes::Bytes;
 use tarn_catalog::layout::TenantId;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
 use tarn_catalog::snapshot::CatalogSnapshot;
@@ -20,6 +22,7 @@ use tarn_format_parquet::ParquetScannerFactory;
 use tarn_index_build::ResolvedBuild;
 use tarn_query::scan::{ByteLimiter, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
+use tarn_storage::cache::{CacheError, IndexObjectCache};
 use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::{ObjectStore, ReadMeter, StoreError};
 
@@ -514,13 +517,36 @@ enum PublishedMeta {
 struct IndexPlaneStore {
     store: ObjectStore,
     limiter: ByteLimiter,
+    /// The process-wide read-through cache; `None` leaves every read on the
+    /// store (the `[index.cache]`-disabled path).
+    cache: Option<Arc<IndexObjectCache>>,
+}
+
+/// Map a cache fault onto the seam's error vocabulary: a missing artifact
+/// keeps its dedicated detail (an index fault, not a store outage), every
+/// other fault reports itself.
+fn cache_fault(key: &str, err: CacheError) -> tarn_query::ScanError {
+    let detail = match err {
+        CacheError::Missing { .. } => "the published artifact is missing".to_owned(),
+        other => other.to_string(),
+    };
+    tarn_query::ScanError::Store {
+        key: key.to_owned(),
+        detail,
+    }
 }
 
 impl tarn_query::IndexSource for IndexPlaneStore {
-    async fn read(&self, key: &str) -> Result<Vec<u8>, tarn_query::ScanError> {
+    async fn read(&self, key: &str) -> Result<Bytes, tarn_query::ScanError> {
         let _permit = self.limiter.acquire(u64::MAX).await?;
+        if let Some(cache) = &self.cache {
+            return cache
+                .read_plain(&self.store, key)
+                .await
+                .map_err(|err| cache_fault(key, err));
+        }
         match self.store.read_plain(key).await {
-            Ok(Some(bytes)) => Ok(bytes),
+            Ok(Some(bytes)) => Ok(Bytes::from(bytes)),
             // A published artifact missing at read time is an index fault,
             // not a store outage: the planner reports it as the fallback
             // reason instead of failing the request.
@@ -540,11 +566,18 @@ impl tarn_query::IndexSource for IndexPlaneStore {
         key: &str,
         start: u64,
         end: u64,
-    ) -> Result<Vec<u8>, tarn_query::ScanError> {
+    ) -> Result<Bytes, tarn_query::ScanError> {
         let _permit = self.limiter.acquire(end.saturating_sub(start)).await?;
+        if let Some(cache) = &self.cache {
+            return cache
+                .read_range(&self.store, key, start, end)
+                .await
+                .map_err(|err| cache_fault(key, err));
+        }
         self.store
             .read_range(key, start, end)
             .await
+            .map(Bytes::from)
             .map_err(|err| tarn_query::ScanError::Store {
                 key: key.to_owned(),
                 detail: err.to_string(),
@@ -576,16 +609,26 @@ pub struct SearchService {
     /// store the catalog records live in, scoped by the meta key helpers.
     index_store: ObjectStore,
     index_limiter: ByteLimiter,
+    /// The process-wide index read-through cache; absent when
+    /// `[index.cache]` is left disabled.
+    index_cache: Option<Arc<IndexObjectCache>>,
 }
 
 impl SearchService {
+    /// Compose the service over the process-wide index read-through cache;
+    /// `None` leaves the index plane's reads uncached.
     #[must_use]
-    pub fn new(mounts: MountService, index_store: ObjectStore) -> Self {
+    pub fn with_index_cache(
+        mounts: MountService,
+        index_store: ObjectStore,
+        index_cache: Option<Arc<IndexObjectCache>>,
+    ) -> Self {
         Self {
             mounts,
             limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
             index_store,
             index_limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
+            index_cache,
         }
     }
 
@@ -707,6 +750,7 @@ impl SearchService {
         let index_source = IndexPlaneStore {
             store: self.index_store.with_meter(Arc::clone(&index_meter)),
             limiter: self.index_limiter.clone(),
+            cache: self.index_cache.clone(),
         };
         let executor = SearchExecutor::with_limits(factory, index_source, limits);
         let mut response = executor.search(&scan_source, query, &published_ref).await?;
@@ -803,9 +847,10 @@ mod tests {
 
     #[tokio::test]
     async fn non_finite_query_vectors_fail_before_resolution() {
-        let service = SearchService::new(
+        let service = SearchService::with_index_cache(
             ram_service().await,
             ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
+            None,
         );
         let path = MountPath::new("/absent").unwrap();
         // No mount exists under this path, so the error can only be the

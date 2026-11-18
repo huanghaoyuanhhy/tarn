@@ -109,6 +109,28 @@ async fn try_main() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+/// Build the index plane's read-through cache when `[index.cache]` enables
+/// it; `None` leaves the index reads uncached.
+///
+/// # Errors
+/// An invalid cache section, or a failed cache build (for example an
+/// unavailable `io_uring` engine).
+async fn build_index_cache(
+    config: &Config,
+) -> Result<Option<Arc<tarn_storage::cache::IndexObjectCache>>, Box<dyn std::error::Error>> {
+    let Some(cache_config) = config.index.cache.build()? else {
+        return Ok(None);
+    };
+    let cache = tarn_storage::cache::IndexObjectCache::build(cache_config.clone()).await?;
+    info!(
+        layout = ?cache_config.layout,
+        engine = ?cache_config.engine,
+        dir = %cache_config.dir.display(),
+        "index cache configured"
+    );
+    Ok(Some(Arc::new(cache)))
+}
+
 async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let provider = config.storage.provider_name();
     info!(provider, "loaded config");
@@ -162,9 +184,10 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     // memory and two planes would address two different stores.
     let data_plane = tarn_storage::data_plane::DataPlane::new();
     let mount_service = crate::service::MountService::new(catalog.clone(), data_plane);
+    let index_cache = build_index_cache(&config).await?;
     let app = router(Arc::new(AppState {
         service: mount_service.clone(),
-        search: crate::service::SearchService::new(mount_service, store),
+        search: crate::service::SearchService::with_index_cache(mount_service, store, index_cache),
         catalog,
     }));
     let listener = tokio::net::TcpListener::bind(&config.server.bind).await?;

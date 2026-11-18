@@ -260,3 +260,41 @@ python3 scripts/summarize-ann.py \
 baseline 的 override 行会单独计数。查询序号的含义依赖同一查询文件，调用者必须
 使用完全相同的查询列表。通过布局对照后再解释 rerank 读取放大、row-group 数量、
 内存和延迟的变化，避免重新训练产生的候选差异混入结论。
+
+## 索引读缓存（foyer）
+
+`evaluate_ann` 支持给索引平面的读路径（TIDX 设计 §9）加读穿透缓存：整对象读
+（training artifact，含质心表）与 ≤64 KiB 的小段读走内存层，chunk 大段（1-bit
+code 与 SQ8 refine）走数据层。三种布局：
+
+- `mem`：两层全在进程内存；
+- `hybrid`：元数据内存、chunk 大段放本地 SSD（foyer hybrid，psync/uring 引擎）；
+- `disk_all`：元数据也放 SSD（内存层压到 8 MiB），用于度量"热元数据不驻内存"的代价。
+
+缓存键绑定对象键与字节区间；发布物不可变，无需失效。hybrid 层进程重启后从
+SSD 恢复（`RecoverMode::Quiet`），进程退出前显式 `close()` 刷盘。
+
+典型用法（GIST，SSD 容量须盖住索引工作集，GIST 索引约 2.1 GB）：
+
+```bash
+target/release/examples/evaluate_ann \
+  --suite target/ann-eval/gist/suite.json \
+  --queries target/ann-eval/gist-queries.json \
+  --work-dir target/ann-eval/gist-index-k1024-s8-sq8nc \
+  --output target/ann-eval/gist-hybrid-psync.jsonl \
+  --clusters 1024 --segments 8 --sample-rows 32768 \
+  --nprobes 64 --candidate-limits 32 --limit 200 --warmup 200 \
+  --cache-layout hybrid --cache-engine psync \
+  --cache-dir target/ann-eval/cache/gist-hybrid-psync \
+  --cache-disk-bytes 3221225472
+```
+
+- `--warmup` 设为查询总数即可把整个查询集先过一遍缓存（warmup 不计延迟），
+  200 条被测查询读到的基本全是命中；JSONL 每行带 `cache` 计数
+  （meta/data 命中与未命中、`fetched_bytes`、`stored_bytes`），可与
+  `index_io` 对照看命中率。
+- `--cache-direct` 打开 O_DIRECT（Linux）：缓存文件绕过 page cache，
+  暖读变成真实设备读；本地 NVMe + 充足内存时通常比不开更慢。
+- `--cache-engine uring` 用 io_uring 引擎；内核不支持时构建报错，不回退。
+- 矩阵脚本：`.zcode/bench/ann-cache-matrix.sh`（GIST/SIFT 各布局 × 引擎，
+  并对 hybrid/disk_all 做一次同目录重启的暖启动复测）。

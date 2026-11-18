@@ -25,6 +25,7 @@ license.workspace = true
 
 [dependencies]
 axum = "0.8"
+bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 tarn-core = { path = "crates/tarn-core" }
 tarn-catalog = { path = "crates/tarn-catalog" }
