@@ -101,6 +101,33 @@ impl<T: DataType> Default for DecodedChunk<T> {
     }
 }
 
+impl<T: DataType> DecodedChunk<T> {
+    /// Empty the three buffers but keep their allocations: one scanner
+    /// decodes row group after row group with the same scratch, and a decode
+    /// that failed must not leak entries into the next one.
+    fn clear(&mut self) {
+        self.defs.clear();
+        self.reps.clear();
+        self.values.clear();
+    }
+
+    /// Reserve the chunk's declared counts before its first page. Page
+    /// decoding appends through `resize`, which without a reservation grows
+    /// geometrically: every growth copies the levels and values decoded so
+    /// far. The fallible form keeps an out-of-budget declaration (or an
+    /// allocator refusal) a scan error instead of an abort.
+    fn try_reserve_exact(
+        &mut self,
+        levels: usize,
+        values: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.defs.try_reserve_exact(levels)?;
+        self.reps.try_reserve_exact(levels)?;
+        self.values.try_reserve_exact(values)?;
+        Ok(())
+    }
+}
+
 /// Scratch owned by one file scanner. Levels stay here between row groups;
 /// vector buffers travel with each batch and return after scoring completes.
 #[derive(Default)]
@@ -762,6 +789,31 @@ fn consume_span_prefix<T: DataType>(
     Ok(())
 }
 
+/// Reserve the chunk's declared level and value counts before its first page.
+/// `num_values` bounds both buffers: every page contributes one level per
+/// declared value, and a physical value needs a level at `max_def`. A span's
+/// synthetic meta carries the span's rows instead of the chunk's total, so
+/// late projection reserves only what it will decode.
+fn reserve_declared<T: DataType>(
+    key: &str,
+    name: &str,
+    declared_values: i64,
+    decoded: &mut DecodedChunk<T>,
+) -> Result<(), ScanError> {
+    let levels = usize::try_from(declared_values).map_err(|_| ScanError::Corrupt {
+        key: key.to_owned(),
+        detail: format!("column `{name}` has a negative level count"),
+    })?;
+    decoded
+        .try_reserve_exact(levels, levels)
+        .map_err(|err| ScanError::Corrupt {
+            key: key.to_owned(),
+            detail: format!(
+                "column `{name}` declares {levels} levels that cannot be buffered: {err}"
+            ),
+        })
+}
+
 /// Decode the selected pages before aligning rows. `read_records` may stop at
 /// a footer row boundary and leave the rest of a malformed page unread;
 /// walking pages directly ensures every declared level and physical value is
@@ -784,13 +836,12 @@ fn read_records<T: DataType>(
 ) -> Result<(), ScanError> {
     // Retain capacities while making every decode independent of the previous
     // row group's values, including after a failed decode.
-    decoded.defs.clear();
-    decoded.reps.clear();
-    decoded.values.clear();
+    decoded.clear();
     let corrupt = |detail: String| ScanError::Corrupt {
         key: key.to_owned(),
         detail,
     };
+    reserve_declared(key, name, meta.num_values(), decoded)?;
     let (locations, span) = match selection {
         Pages::All => (None, None),
         Pages::Span {
