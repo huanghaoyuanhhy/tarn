@@ -14,11 +14,12 @@
 //! in-memory buffers, and this crate has no `unsafe` to claim otherwise.
 
 use crate::identity::{ChunkId, IndexGeneration, LocalFileId, PhysicalRowOffset, SegmentId};
+use crate::plan::refine_code_len_bytes;
 
 use super::records::{
     ChunkData, ChunkDirEntry, ChunkRowRef, ClusterDirEntry, FileManifest, ManifestFile,
-    SubsectionLayout, VectorConfig, decode_f32_section, decode_f32_values, validate_identity,
-    validate_row,
+    RefineRowRef, SubsectionLayout, VectorConfig, decode_f32_values, refine_region_len,
+    validate_row, validate_row_with_refine,
 };
 use super::{
     CHUNK_ALIGN, CHUNK_HEADER_LEN, FOOTER_HEADER_LEN, FORMAT_MAJOR, MAGIC, MAX_SECTIONS,
@@ -162,7 +163,7 @@ impl<'a> TidxReader<'a> {
             parse_cluster_directory(&config, payload(SectionKind::ClusterDirectory)?, &limits)?;
         let chunks = parse_chunk_directory(payload(SectionKind::ChunkDirectory)?, &limits)?;
         validate_topology(&config, &clusters, &chunks)?;
-        validate_occupancy(&sections, &chunks, footer_offset)?;
+        validate_occupancy(&sections, &chunks, config.dimension, footer_offset)?;
         Ok(Self {
             buf,
             footer_offset,
@@ -220,45 +221,19 @@ impl<'a> TidxReader<'a> {
         self.footer_offset
     }
 
-    /// The segment's centroids, `K_local * D` values in local order.
-    ///
-    /// # Errors
-    /// Checksum failure or a shape/finiteness violation.
-    pub fn centroids(&self) -> Result<Vec<f32>, TidxError> {
-        let payload = self.section_payload(SectionKind::Centroids)?;
-        let expected = u64::from(self.config.num_clusters)
-            .checked_mul(u64::from(self.config.dimension))
-            .ok_or(TidxError::Overflow("centroid count"))?;
-        decode_f32_section(payload, expected, "centroids")
-    }
-
-    /// The segment's rotation, `D*D` row-major values.
-    ///
-    /// # Errors
-    /// Checksum failure or a shape/finiteness violation.
-    pub fn transform(&self) -> Result<Vec<f32>, TidxError> {
-        let payload = self.section_payload(SectionKind::Transform)?;
-        let expected = u64::from(self.config.dimension)
-            .checked_mul(u64::from(self.config.dimension))
-            .ok_or(TidxError::Overflow("rotation count"))?;
-        let rotation = decode_f32_section(payload, expected, "rotation")?;
-        if self.config.transform_kind == crate::config::TransformKind::Identity {
-            validate_identity(&rotation, self.config.dimension)?;
-        }
-        Ok(rotation)
-    }
-
-    /// Re-validate one chunk's payload without materializing its rows.
+    /// Re-validate one chunk's payload and refine block without
+    /// materializing its rows.
     ///
     /// # Errors
     /// Unknown chunk id, limits, checksum, header/directory mismatch,
     /// sub-section structural violations and row invariant violations.
     fn validate_chunk(&self, chunk_id: ChunkId) -> Result<(), TidxError> {
-        let (payload, layout, _) = self.chunk_payload(chunk_id)?;
-        validate_chunk_rows(payload, &layout, &self.config, &self.manifest)
+        let (payload, layout, entry) = self.chunk_payload(chunk_id)?;
+        let refine = self.refine_block(entry)?;
+        validate_chunk_rows_with_refine(payload, refine, &layout, &self.config, &self.manifest)
     }
 
-    /// Read, checksum and decode one chunk.
+    /// Read, checksum and decode one chunk, refine block included.
     ///
     /// # Errors
     /// Unknown chunk id, checksum failure, header/directory mismatch,
@@ -266,7 +241,49 @@ impl<'a> TidxReader<'a> {
     /// limits.
     pub fn read_chunk(&self, chunk_id: ChunkId) -> Result<ChunkData, TidxError> {
         let (payload, layout, entry) = self.chunk_payload(chunk_id)?;
-        decode_chunk_rows(payload, &layout, entry, &self.config, &self.manifest)
+        let refine = self.refine_block(entry)?;
+        decode_chunk_rows(
+            payload,
+            refine,
+            &layout,
+            entry,
+            &self.config,
+            &self.manifest,
+        )
+    }
+
+    /// Locate and checksum one chunk's refine block. Its length is derived
+    /// from the row count and dimension, never stored.
+    ///
+    /// # Errors
+    /// Limits, checksum failure, or an out-of-bounds extent.
+    fn refine_block(&self, entry: &ChunkDirEntry) -> Result<&'a [u8], TidxError> {
+        let len = refine_region_len(entry.row_count, self.config.dimension);
+        if len > self.limits.max_chunk_payload_bytes {
+            return Err(TidxError::Limit(format!(
+                "chunk refine block {len} exceeds the read limit {}",
+                self.limits.max_chunk_payload_bytes
+            )));
+        }
+        let base = to_usize(entry.refine_offset, "refine offset")?;
+        let end = base
+            .checked_add(to_usize(len, "refine length")?)
+            .ok_or(TidxError::Overflow("refine end"))?;
+        if end > self.buf.len() {
+            return Err(TidxError::Truncated(
+                "chunk refine block exceeds the object".to_owned(),
+            ));
+        }
+        let refine = &self.buf[base..end];
+        let computed = crate::crc32c::crc32c(refine);
+        if computed != entry.refine_crc32c {
+            return Err(TidxError::Checksum {
+                location: "chunk refine block",
+                stored: entry.refine_crc32c,
+                computed,
+            });
+        }
+        Ok(refine)
     }
 
     /// Locate, checksum and structurally validate one chunk payload.
@@ -325,14 +342,12 @@ impl<'a> TidxReader<'a> {
         Ok((payload, layout, entry))
     }
 
-    /// The publish-gate pass: re-verify every section payload and every
-    /// chunk (structure was already validated at open). The centroid and
-    /// rotation sections additionally run their full semantic contract —
-    /// shape, finiteness and, when declared, the identity transform —
-    /// through the same decoders the accessors use: a checksum only proves
-    /// the bytes match what was written, and a segment whose centroids
-    /// went NaN or whose identity rotation was altered before publication
-    /// must fail the gate here, not at first query (TIDX design §10.2).
+    /// The publish-gate pass: re-verify every required section payload and
+    /// every chunk (structure was already validated at open). The
+    /// centroid/rotation semantics are not the object's business — they
+    /// live in the shared training artifact — so the gate covers the four
+    /// required sections plus the full chunk topology (TIDX design
+    /// §10.2).
     ///
     /// # Errors
     /// The first checksum, structural or semantic failure encountered.
@@ -345,10 +360,6 @@ impl<'a> TidxReader<'a> {
         ] {
             self.section_payload(kind)?;
         }
-        // The hot sections' semantic checks live in their decoders, which
-        // re-locate, re-checksum and validate the payload end to end.
-        self.centroids()?;
-        self.transform()?;
         // Positions, not declared ids: open enforces `chunk_id == index`,
         // and walking the directory's own claims here would let a
         // duplicate id skip a slot that the gate is meant to cover.
@@ -597,11 +608,11 @@ fn validate_entry(
         });
     }
     // This release implements exactly the required pure-vector kinds. The
-    // remaining known kinds (scalar 5..=7, MinMax 10..=12) are reserved:
-    // carrying one as a required component would force the reader to honour
-    // a section it does not understand, so only an optional entry may be
-    // skipped — and silently dropping a required one would be misreported
-    // later as a missing required kind.
+    // remaining known kinds (scalar 5..=7, MinMax 8..=9, ScalarValues 10)
+    // are reserved: carrying one as a required component would force the
+    // reader to honour a section it does not understand, so only an
+    // optional entry may be skipped — and silently dropping a required one
+    // would be misreported later as a missing required kind.
     if entry.required && !kind.is_required() {
         return Err(TidxError::UnsupportedComponent {
             kind: u32::from(entry.kind_code),
@@ -1032,8 +1043,10 @@ pub(crate) fn chunk_sections<'a>(
     })
 }
 
-/// Validate every row's `RaBitQ` and locator invariants straight from
-/// the payload: the publish gate needs the checks, not the owned rows.
+/// Validate every row's coarse `RaBitQ` and locator invariants straight
+/// from the payload. This is the bounded query path's per-chunk gate: the
+/// refine block carries its own invariants and is validated separately
+/// ([`validate_chunk_rows_with_refine`] joins both for the publish gate).
 pub(crate) fn validate_chunk_rows(
     payload: &[u8],
     layout: &ChunkLayout,
@@ -1076,17 +1089,126 @@ pub(crate) fn validate_chunk_rows(
     Ok(())
 }
 
-/// Decode the four sub-sections into owned row data after validating
-/// every row.
+/// Validate every row's coarse and refine invariants together, straight
+/// from the coarse payload plus the fetched refine block: the publish
+/// gate's full row contract.
+///
+/// # Errors
+/// A coarse or refine row-invariant violation, or a refine block whose
+/// length does not match the derived region length.
+pub(crate) fn validate_chunk_rows_with_refine(
+    payload: &[u8],
+    refine: &[u8],
+    layout: &ChunkLayout,
+    config: &VectorConfig,
+    manifest: &FileManifest,
+) -> Result<(), TidxError> {
+    let expected_refine = refine_region_len(layout.row_count, config.dimension);
+    if u64::try_from(refine.len()).map_err(|_| TidxError::Overflow("refine length"))?
+        != expected_refine
+    {
+        return Err(TidxError::Corrupt(format!(
+            "refine block holds {} bytes, expected {expected_refine}",
+            refine.len()
+        )));
+    }
+    let refine_code_len = usize::try_from(refine_code_len_bytes(config.dimension))
+        .map_err(|_| TidxError::Overflow("refine code length"))?;
+    // The factors sit behind the whole codes span, not beside each row's
+    // code: the block is codes-then-factors, both row-major.
+    let codes_span = usize::try_from(u64::from(layout.row_count))
+        .map_err(|_| TidxError::Overflow("row count"))?
+        .checked_mul(refine_code_len)
+        .ok_or(TidxError::Overflow("refine codes length"))?;
+    let sections = chunk_sections(payload, layout)?;
+    let mut validated = 0u32;
+    for (((code, bias), multiplier), locator) in sections
+        .codes
+        .chunks_exact(layout.code_len)
+        .zip(sections.bias.as_chunks::<4>().0)
+        .zip(sections.multiplier.as_chunks::<4>().0)
+        .zip(sections.locators.as_chunks::<8>().0)
+    {
+        let index = validated;
+        let refine_code_start = usize::try_from(u64::from(index))
+            .map_err(|_| TidxError::Overflow("row index"))?
+            .checked_mul(refine_code_len)
+            .ok_or(TidxError::Overflow("refine code offset"))?;
+        let refine_code_end = refine_code_start
+            .checked_add(refine_code_len)
+            .ok_or(TidxError::Overflow("refine code end"))?;
+        let refine_code =
+            refine
+                .get(refine_code_start..refine_code_end)
+                .ok_or(TidxError::Corrupt(
+                    "refine code out of the refine block".to_owned(),
+                ))?;
+        let factor_start = usize::try_from(u64::from(index))
+            .map_err(|_| TidxError::Overflow("row index"))?
+            .checked_mul(4)
+            .and_then(|offset| offset.checked_add(codes_span))
+            .ok_or(TidxError::Overflow("refine factor offset"))?;
+        let factor_end = factor_start
+            .checked_add(4)
+            .ok_or(TidxError::Overflow("refine factor end"))?;
+        let factor_bytes = refine
+            .get(factor_start..factor_end)
+            .ok_or(TidxError::Corrupt(
+                "refine factor out of the refine block".to_owned(),
+            ))?;
+        validate_row_with_refine(
+            ChunkRowRef {
+                code,
+                bias: f32::from_le_bytes(*bias),
+                multiplier: f32::from_le_bytes(*multiplier),
+                file_id: LocalFileId::new(u32::from_le_bytes(
+                    locator[0..4].try_into().expect("locator layout"),
+                )),
+                physical_row_offset: PhysicalRowOffset::new(u32::from_le_bytes(
+                    locator[4..8].try_into().expect("locator layout"),
+                )),
+            },
+            RefineRowRef {
+                refine_code,
+                refine_scale: f32::from_le_bytes(factor_bytes.try_into().expect("4-byte slice")),
+            },
+            config.dimension,
+            config.metric,
+            &manifest.files,
+        )?;
+        validated += 1;
+    }
+    if validated != layout.row_count {
+        return Err(TidxError::Corrupt(format!(
+            "chunk holds {validated} complete rows, its entry declares {}",
+            layout.row_count
+        )));
+    }
+    Ok(())
+}
+
+/// Decode the four sub-sections plus the refine block into owned row data
+/// after validating every row.
 fn decode_chunk_rows(
     payload: &[u8],
+    refine: &[u8],
     layout: &ChunkLayout,
     entry: &ChunkDirEntry,
     config: &VectorConfig,
     manifest: &FileManifest,
 ) -> Result<ChunkData, TidxError> {
-    validate_chunk_rows(payload, layout, config, manifest)?;
+    validate_chunk_rows_with_refine(payload, refine, layout, config, manifest)?;
     let sections = chunk_sections(payload, layout)?;
+    let refine_code_len = usize::try_from(refine_code_len_bytes(config.dimension))
+        .map_err(|_| TidxError::Overflow("refine code length"))?;
+    let row_count = usize::try_from(u64::from(layout.row_count))
+        .map_err(|_| TidxError::Overflow("row count"))?;
+    let codes_span = row_count
+        .checked_mul(refine_code_len)
+        .ok_or(TidxError::Overflow("refine codes length"))?;
+    if refine.len() < codes_span {
+        return Err(TidxError::Truncated("refine block".to_owned()));
+    }
     let locators = sections
         .locators
         .as_chunks::<8>()
@@ -1111,6 +1233,8 @@ fn decode_chunk_rows(
         codes: sections.codes.to_vec(),
         bias: decode_f32_values(sections.bias, "bias")?,
         multiplier: decode_f32_values(sections.multiplier, "multiplier")?,
+        refine_codes: refine[..codes_span].to_vec(),
+        refine_scales: decode_f32_values(&refine[codes_span..], "refine factors")?,
         locators,
     })
 }
@@ -1237,17 +1361,37 @@ fn validate_cluster_chunks(chunks: &[ChunkDirEntry], local: u32) -> Result<u64, 
                 chunk.chunk_id, chunk.offset
             )));
         }
+        // The refine block sits directly after the coarse payload's
+        // alignment padding, on its own 4 KiB boundary.
+        if !chunk.refine_offset.is_multiple_of(CHUNK_ALIGN) || chunk.refine_offset == 0 {
+            return Err(TidxError::Corrupt(format!(
+                "chunk {}'s refine offset {} is misaligned",
+                chunk.chunk_id, chunk.refine_offset
+            )));
+        }
+        let coarse_end = chunk
+            .offset
+            .checked_add(chunk.stored_len)
+            .ok_or(TidxError::Overflow("chunk end"))?;
+        if chunk.refine_offset < coarse_end {
+            return Err(TidxError::Corrupt(format!(
+                "chunk {}'s refine offset {} precedes its coarse payload's end {coarse_end}",
+                chunk.chunk_id, chunk.refine_offset
+            )));
+        }
     }
     Ok(cluster_rows)
 }
 
-/// Sections and chunks must occupy disjoint, in-bounds spans.
+/// Sections, chunk payloads and chunk refine blocks must occupy disjoint,
+/// in-bounds spans.
 fn validate_occupancy(
     sections: &[SectionEntry],
     chunks: &[ChunkDirEntry],
+    dimension: u32,
     footer_offset: u64,
 ) -> Result<(), TidxError> {
-    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(sections.len() + chunks.len());
+    let mut spans: Vec<(u64, u64)> = Vec::with_capacity(sections.len() + chunks.len() * 2);
     for section in sections {
         spans.push((section.offset, section.offset + section.stored_len));
     }
@@ -1257,6 +1401,15 @@ fn validate_occupancy(
             .checked_add(chunk.stored_len)
             .ok_or(TidxError::Overflow("chunk end"))?;
         spans.push((chunk.offset, end));
+    }
+    for chunk in chunks {
+        let refine_len = align_up(refine_region_len(chunk.row_count, dimension), CHUNK_ALIGN)
+            .ok_or(TidxError::Overflow("refine end"))?;
+        let end = chunk
+            .refine_offset
+            .checked_add(refine_len)
+            .ok_or(TidxError::Overflow("refine end"))?;
+        spans.push((chunk.refine_offset, end));
     }
     spans.sort_unstable();
     for (index, span) in spans.iter().enumerate() {

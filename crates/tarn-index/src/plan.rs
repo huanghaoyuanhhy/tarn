@@ -1,10 +1,11 @@
 //! Capacity planning for one index build (index build design §4.2).
 //!
 //! Planning turns the *planned* physical row count `N_plan` and the accepted
-//! sample count into the frozen shared parameters: dimension `D`, bit width
-//! `B = 1`, the row base size, the global cluster count `K` and the logical
-//! partition count `S`. All arithmetic is overflow-checked; budgets must be
-//! positive; a non-empty plan always satisfies `1 <= S <= K`.
+//! sample count into the frozen shared parameters: dimension `D`, the two
+//! code widths (`B = 1` coarse, 8 bits refine), the row base size, the global
+//! cluster count `K` and the logical partition count `S`. All arithmetic is
+//! overflow-checked; budgets must be positive; a non-empty plan always
+//! satisfies `1 <= S <= K`.
 //!
 //! `N_plan` is a conservative capacity input summed from the plan's data
 //! files' physical row counts — it neither promises visible nor encodable
@@ -14,8 +15,16 @@
 //! Deletes, NULLs and trailing whole-file fallbacks can make the two
 //! diverge widely.
 
-/// The first implementation freezes one bit per dimension (`RaBitQ`, 1 bit).
+/// The coarse ranking stage freezes one bit per dimension (`RaBitQ`, 1 bit).
 pub const BITS_PER_DIM: u8 = 1;
+
+/// Bytes per row of refine (refine) codes: the SQ8 encoding stores one
+/// signed byte per dimension (`crates/tarn-index/src/rabitq.rs`), pinned by
+/// `VectorConfig`'s `refine_encoding` byte.
+#[must_use]
+pub fn refine_code_len_bytes(dimension: u32) -> u64 {
+    u64::from(dimension)
+}
 
 /// The default `K` heuristic's lower clamp (index build design §4.2).
 pub const K_MIN: u32 = 256;
@@ -28,15 +37,16 @@ pub fn code_len_bytes(dimension: u32) -> u64 {
     u64::from(dimension).div_ceil(u64::from(BITS_PER_DIM) * 8)
 }
 
-/// Bytes per encoded row for pure-vector capacity estimates: packed signs
-/// plus two `f32` factors (bias, multiplier) and an 8-byte locator. This is
-/// the *base* estimate — chunk headers, directories, dictionaries and
-/// alignment overhead are added on top when forming chunks (design §9).
+/// Bytes per encoded row for pure-vector capacity estimates: packed coarse
+/// signs, one refine code byte per dimension, three `f32` factors (bias,
+/// multiplier, refine scale) and an 8-byte locator. This is the *base*
+/// estimate — chunk headers, directories, dictionaries and alignment
+/// overhead are added on top when forming chunks (design §9).
 ///
 /// The dimension is nonzero because `D = 0` is rejected at planning time.
 #[must_use]
 pub fn row_base_bytes(dimension: u32) -> u64 {
-    code_len_bytes(dimension) + 4 + 4 + 8
+    code_len_bytes(dimension) + refine_code_len_bytes(dimension) + 4 + 4 + 4 + 8
 }
 
 /// The smallest power of two `p` with `p >= 4*sqrt(n)`, computed exactly in
@@ -342,6 +352,16 @@ mod tests {
     }
 
     #[test]
+    fn refine_layout_arithmetic_is_exact() {
+        // SQ8: exactly one signed byte per dimension.
+        assert_eq!(refine_code_len_bytes(1), 1);
+        assert_eq!(refine_code_len_bytes(3), 3);
+        assert_eq!(refine_code_len_bytes(128), 128);
+        assert_eq!(refine_code_len_bytes(768), 768);
+        assert_eq!(refine_code_len_bytes(960), 960);
+    }
+
+    #[test]
     fn pow2_boundary_is_exact() {
         // 4*sqrt(2^20) = 4096 exactly: stays 4096.
         assert_eq!(pow2_at_least_4sqrt(1 << 20), 4096);
@@ -362,14 +382,17 @@ mod tests {
             panic!("expected indexed plan");
         };
         assert_eq!(plan.num_clusters, 16_384);
-        assert_eq!(plan.num_segments, 5);
+        assert_eq!(plan.num_segments, 33);
         assert_eq!(plan.code_len_bytes, 96);
-        assert_eq!(plan.row_base_bytes, 112);
+        // 96 coarse bytes + 768 SQ8 refine bytes + three f32 factors + a
+        // locator.
+        assert_eq!(plan.row_base_bytes, 884);
     }
 
     #[test]
     fn segment_estimates_match_the_design_table() {
-        // D = 384 -> 64 base bytes -> ceil(640 MB / 256 MiB) = 3.
+        // D = 384 -> 48 coarse + 384 refine + 20 = 452 base bytes
+        // -> ceil(4.52 GB / 256 MiB) = 17.
         let s = |dimension| {
             let GenerationPlan::Indexed(plan) =
                 IndexedPlan::plan(input(10_000_000, 1_000_000, dimension)).unwrap()
@@ -378,10 +401,10 @@ mod tests {
             };
             plan.num_segments
         };
-        assert_eq!(s(384), 3);
-        assert_eq!(s(768), 5);
-        assert_eq!(s(1024), 6);
-        assert_eq!(s(1536), 8);
+        assert_eq!(s(384), 17);
+        assert_eq!(s(768), 33);
+        assert_eq!(s(1024), 44);
+        assert_eq!(s(1536), 66);
     }
 
     #[test]

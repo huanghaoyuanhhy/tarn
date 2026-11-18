@@ -182,14 +182,6 @@ fn query(vector: &[f32], top_k: usize, mode: Option<SearchMode>) -> SearchQuery 
     }
 }
 
-fn ids_and_scores(response: &tarn_query::SearchResponse) -> Vec<(&str, f32)> {
-    response
-        .hits
-        .iter()
-        .map(|hit| (hit.id.as_str(), hit.score))
-        .collect()
-}
-
 fn hit_ids(response: &tarn_query::SearchResponse) -> Vec<String> {
     response
         .hits
@@ -200,7 +192,8 @@ fn hit_ids(response: &tarn_query::SearchResponse) -> Vec<String> {
 
 /// The full happy path: auto goes ANN over the published chain, exact
 /// scans, and — because every cluster is probed and the candidate budget
-/// covers every indexed row — both agree on ids and scores.
+/// covers every indexed row — both agree on ids. The ANN scores are
+/// refine-code estimates, not exact distances, so only the ids compare.
 #[tokio::test]
 async fn ann_equals_exact_when_every_cluster_is_probed() {
     let (catalog, mounts, data_plane, store) = compose().await;
@@ -235,8 +228,14 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
     );
     assert_eq!(exact.index_io.bytes_read, 0);
 
-    // The oracle: same ids in the same order, same native scores.
-    assert_eq!(ids_and_scores(&ann), ids_and_scores(&exact));
+    // The oracle: same ids. The ANN scores are refine-code estimates, not
+    // exact distances, so only the ids compare — the per-hit assertions
+    // below pin the order this fixture must keep.
+    let mut ann_ids = hit_ids(&ann);
+    let mut exact_ids = hit_ids(&exact);
+    ann_ids.sort();
+    exact_ids.sort();
+    assert_eq!(ann_ids, exact_ids);
     // Top hit is `apple`; the null label row falls back to its locator id.
     assert_eq!(ann.hits[0].id, "apple");
     assert!(
@@ -244,7 +243,11 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
         "a null id column value uses the locator"
     );
     assert_eq!(ann.hits[2].id, "zebra");
-    assert!((ann.hits[0].score - 1.0).abs() < 1e-6, "self similarity");
+    assert!(
+        ann.hits.iter().all(|hit| hit.score.is_finite()),
+        "refine estimates stay finite"
+    );
+    assert!(ann.hits[0].score > 0.5, "self similarity ranks first");
 }
 
 /// An explicit `nprobe = 1` probes one of the two clusters; a candidate
@@ -286,22 +289,24 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
     );
 
     // Every returned hit is a true hit: the same id appears in the exact
-    // oracle's result with the same score (rerank recomputes exactly).
+    // oracle's result. The scores are SQ8 estimates — exact distances to
+    // the dequantized reconstructions — so only the ids compare.
     let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
     exact_request.mode = Some(SearchMode::Exact);
     let exact = service.search(&path, &exact_request).await.unwrap();
-    let exact_hits = exact
+    let exact_ids = exact
         .hits
         .iter()
-        .map(|hit| (hit.id.as_str(), hit.score))
+        .map(|hit| hit.id.as_str())
         .collect::<Vec<_>>();
     for hit in &response.hits {
         assert!(
-            exact_hits.contains(&(hit.id.as_str(), hit.score)),
+            exact_ids.contains(&hit.id.as_str()),
             "{} with {} is not an exact hit",
             hit.id,
             hit.score
         );
+        assert!(hit.score.is_finite(), "{} scored nonfinite", hit.id);
     }
 }
 

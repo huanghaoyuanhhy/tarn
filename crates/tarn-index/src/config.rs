@@ -118,6 +118,18 @@ RaBitQ1 = 0,
 });
 
 coded_enum!(
+/// The per-chunk refine (refine) block's encoding, declared by
+/// `VectorConfig`'s `refine_encoding` byte. The coarse stage's
+/// [`QuantizerKind`] stays one-bit; this describes only the second
+/// extent that re-scores retained candidates (search design §14.5).
+RefineEncoding, u8, "refine_encoding", {
+/// Signed 8-bit scalar quantization of the rotated residual with a
+/// per-vector scale: one signed byte per dimension plus one `f32`
+/// scale per row in the refine block (`crates/tarn-index/src/rabitq.rs`).
+Sq8ResidualScale = 1,
+});
+
+coded_enum!(
 /// Code byte layout inside chunks.
 CodeLayout, u8, "code_layout", {
 /// Row-major packed signs, least significant bit first, tail bits zero.
@@ -168,6 +180,9 @@ mod tests {
         assert!(AssignmentRule::from_code(1).is_err());
         assert!(SelectionRule::from_code(2).is_err());
         assert!(QuantizerKind::from_code(1).is_err());
+        assert!(QuantizerKind::from_code(2).is_err());
+        assert!(RefineEncoding::from_code(0).is_err());
+        assert!(RefineEncoding::from_code(2).is_err());
         assert!(CodeLayout::from_code(1).is_err());
         assert!(FactorCodec::from_code(1).is_err());
         assert!(LocatorCodec::from_code(1).is_err());
@@ -215,6 +230,15 @@ mod tests {
 
         assert_eq!(QuantizerKind::RaBitQ1.code(), 0_u8);
         assert_eq!(QuantizerKind::from_code(0), Ok(QuantizerKind::RaBitQ1));
+
+        // Like SelectionRule, the only defined refine encoding carries code
+        // 1, and 0 is not a valid code: pinning both directions freezes the
+        // u8 numbering as written.
+        assert_eq!(RefineEncoding::Sq8ResidualScale.code(), 1_u8);
+        assert_eq!(
+            RefineEncoding::from_code(1),
+            Ok(RefineEncoding::Sq8ResidualScale)
+        );
 
         assert_eq!(CodeLayout::RowMajorLsb.code(), 0_u8);
         assert_eq!(CodeLayout::from_code(0), Ok(CodeLayout::RowMajorLsb));

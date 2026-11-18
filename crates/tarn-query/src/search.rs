@@ -13,6 +13,7 @@ use tarn_core::io::ObjectReads;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{SearchHit, SearchQuery};
 use tarn_core::schema::Field;
+use tarn_index::config::Metric as IndexMetric;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::info_span;
@@ -21,7 +22,6 @@ use crate::ann::{
     self, AnnAbort, AnnCandidate, AnnCounters, IndexSource, PublishedIndex, SegmentJob,
     ValidatedIndex,
 };
-use crate::distance;
 use crate::error::SearchError;
 use crate::plan::{self, AccessPlan, BoundQuery, FileRef, PlanReason};
 use crate::prune::{self, PruneDecision};
@@ -144,6 +144,7 @@ where
             top_k: plan.bound.top_k,
         });
         tracing::debug!(parent: &span, plan_ms = elapsed_ms(started_plan), "planned");
+        profile_phase("planning", started_plan);
 
         // Position deletes are read once per request: the supplement scan,
         // the rerank pass and a possible fallback scan all subtract the
@@ -222,7 +223,9 @@ where
             },
         };
 
+        let started_projection = Instant::now();
         let hits = self.project(source, &plan.bound, top, scanners).await?;
+        profile_phase("projection", started_projection);
         let took_ms = elapsed_ms(started);
         let ann_report =
             (execution == Execution::Ann || ann.attempted_generation.is_some()).then_some(ann);
@@ -355,8 +358,8 @@ where
 
     /// The ANN path (search design §14): load the shared training, select
     /// the global probe clusters, score the routed segments' chunks into
-    /// per-segment bounded candidate sets, then rerank the candidates
-    /// against the original vectors while the declared supplement files
+    /// per-segment bounded candidate sets, then re-score the candidates
+    /// with their captured refine blocks while the declared supplement files
     /// scan exactly — all into one global Top-K.
     ///
     /// Index faults abort the attempt once (`AnnAbort::Fallback`): the
@@ -388,9 +391,12 @@ where
 
         // Shared training artifact: identity, length, checksum, field,
         // dimension, metric and normalization all bind (search design §14.2).
+        let started_training = Instant::now();
         let training = ann::load_training(&self.index_source, index, source)
             .await
             .map_err(AnnAbort::Fallback)?;
+        profile_phase("training", started_training);
+        let started_routing = Instant::now();
         // The frozen numeric path: preprocess under the metric contract,
         // rotate with the artifact's own matrix (search design §14.2).
         let preprocessed = ann::preprocess_query(source.spec.vector_schema.metric, &bound.query)
@@ -439,6 +445,8 @@ where
             DistanceMetric::L2 | DistanceMetric::Ip => tarn_index::config::Normalization::None,
         };
         let read_limits = tarn_index::tidx::reader::ReadLimits::default();
+        profile_phase("routing", started_routing);
+        let started_segments = Instant::now();
 
         // Phase A: one task per participating segment, bounded by the task
         // limit. A first fault stops spawning, drops the JoinSet (aborting
@@ -540,10 +548,14 @@ where
         if let Some(fault) = fault {
             return Err(fault);
         }
+        profile_phase("segments", started_segments);
+        let started_rerank = Instant::now();
 
-        // Phase B: rerank the candidates against the original vectors while
-        // the declared supplement files scan exactly — one task per unit,
-        // one shared task bound.
+        // Phase B: the declared supplement files scan exactly while the
+        // index candidates are re-scored with their refine codes — one
+        // metadata read per candidate file places the row groups, then the
+        // rescoring itself is CPU-only over the captured refine blocks (search
+        // design §14.5). No candidate touches the source files.
         let mut phase_b = JoinSet::new();
         let task_permits = Arc::new(Semaphore::new(self.limits.max_file_tasks));
         // Supplement scan over the same snapshot's unindexed files, with
@@ -591,13 +603,15 @@ where
                 let top = scan::scan_file(&mut task, &mut counters).await;
                 task.scanner.finish_scan();
                 drop(permit);
-                PhaseBUnit::Supplement(top, counters, file_idx, task.scanner)
+                (top, counters, file_idx, task.scanner)
             });
         }
 
-        // Group the candidates by (file, row group): a footer read per
-        // candidate file places every locator, then one rerank task per
-        // group decodes the group's vector chunk once (search design §14.5).
+        // Refine rerank: group the candidates by file, resolve their row
+        // groups from the file's layout for the late projection, then
+        // re-score with the refine estimator under each candidate's own
+        // cluster context. Index faults abort the attempt; source faults
+        // are fatal.
         let mut by_file: BTreeMap<usize, Vec<AnnCandidate>> = BTreeMap::new();
         for candidate in candidates {
             by_file
@@ -605,6 +619,11 @@ where
                 .or_default()
                 .push(candidate);
         }
+        let mut top = TopK::new(bound.top_k);
+        let mut reranked_rows = 0usize;
+        let mut reranked_groups = 0usize;
+        let mut prepared_queries: BTreeMap<u32, tarn_index::rabitq::PreparedQuery> =
+            BTreeMap::new();
         for (file_idx, mut candidates) in by_file {
             candidates.sort_by_key(|candidate| candidate.row);
             candidates.dedup_by_key(|candidate| candidate.row);
@@ -614,61 +633,91 @@ where
             let layout = grouper.metadata().await.map_err(AnnAbort::from)?;
             let groups =
                 group_rows_by_row_group(&layout, &file.path, &rows).map_err(AnnAbort::Fatal)?;
-            for (row_group, rows) in groups {
-                let Ok(permit) = task_permits.clone().acquire_owned().await else {
-                    break;
+            reranked_groups += groups.len();
+            drop(grouper);
+            let mut group_of: BTreeMap<usize, usize> = BTreeMap::new();
+            for (row_group, group_rows) in &groups {
+                for &row in group_rows {
+                    group_of.insert(row, *row_group);
+                }
+            }
+            for candidate in &candidates {
+                // Position-deleted rows never reach the Top-K, whether the
+                // index encoded them before the delete applied or not.
+                if deleted
+                    .get(&file_idx)
+                    .is_some_and(|rows| rows.binary_search(&candidate.row).is_ok())
+                {
+                    continue;
+                }
+                let Some(&row_group) = group_of.get(&candidate.row) else {
+                    return Err(AnnAbort::Fatal(SearchError::Internal(format!(
+                        "candidate row {} is missing from data file `{}`'s row-group layout",
+                        candidate.row, file.path
+                    ))));
                 };
-                let scanner = self.factory.open(file).map_err(AnnAbort::from)?;
-                let deleted_rows = Arc::new(deleted.get(&file_idx).cloned().unwrap_or_default());
-                let core = Arc::clone(&core);
-                let file = file.clone();
-                phase_b.spawn(async move {
-                    let mut scanner = scanner;
-                    let outcome = rerank_rows(
-                        &mut scanner,
-                        &file,
-                        file_idx,
-                        row_group,
-                        &rows,
-                        &deleted_rows,
-                        &core,
-                    )
-                    .await;
-                    drop(permit);
-                    PhaseBUnit::Rerank(outcome, rows.len(), file_idx, row_group, scanner)
+                let prepared = match prepared_queries.entry(candidate.global_cluster) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let quantizer = training
+                            .quantizer(candidate.global_cluster)
+                            .map_err(|err| AnnAbort::Fallback(err.to_string()))?;
+                        let query = quantizer
+                            .prepare_query(&rotated)
+                            .map_err(|err| AnnAbort::Fallback(err.to_string()))?;
+                        entry.insert(query)
+                    }
+                };
+                let estimate = match prepared
+                    .estimate_sq8_code(&candidate.refine.code, candidate.refine.scale)
+                {
+                    Ok(estimate) => estimate,
+                    // An overflowing estimate is one row's approximation
+                    // failing, not index corruption: the row leaves the
+                    // candidate set.
+                    Err(tarn_index::rabitq::RabitqError::NumericOverflow) => continue,
+                    Err(err) => {
+                        return Err(AnnAbort::Fallback(format!("refine rerank: {err}")));
+                    }
+                };
+                if !estimate.is_finite() {
+                    continue;
+                }
+                // The heap's internal score is higher-is-better: the L2
+                // estimate is a squared distance, so it enters negated.
+                let score = match metric {
+                    IndexMetric::SquaredL2 => -estimate,
+                    IndexMetric::InnerProduct => estimate,
+                };
+                top.offer(Candidate {
+                    score,
+                    file_idx,
+                    row_group,
+                    row: candidate.row,
                 });
             }
-            drop(grouper);
+            reranked_rows += candidates.len();
         }
+        ann.rerank_rows += reranked_rows;
+        ann.rerank_row_groups += reranked_groups;
 
-        // Join phase B: supplement and rerank results merge into one
-        // global Top-K; a source fault terminates the request (search
-        // design §14.6), with the JoinSet drop aborting the other tasks.
-        let mut top = TopK::new(bound.top_k);
+        // Join phase B: supplement results merge into the global Top-K; a
+        // source fault terminates the request (search design §14.6), with
+        // the JoinSet drop aborting the other tasks.
         let mut scanners: BTreeMap<usize, F::Scanner> = BTreeMap::new();
         while let Some(joined) = phase_b.join_next().await {
-            let unit = joined.map_err(|err| {
+            let (result, task_counters, file_idx, scanner) = joined.map_err(|err| {
                 AnnAbort::Fatal(SearchError::Internal(format!(
                     "ann phase task failed: {err}"
                 )))
             })?;
-            match unit {
-                PhaseBUnit::Supplement(result, task_counters, file_idx, scanner) => {
-                    counters.merge(&task_counters);
-                    top.merge(&result.map_err(AnnAbort::Fatal)?);
-                    scanners.insert(file_idx, scanner);
-                }
-                PhaseBUnit::Rerank(result, rows, file_idx, _row_group, scanner) => {
-                    let result = result.map_err(AnnAbort::Fatal)?;
-                    ann.rerank_rows += rows;
-                    ann.rerank_row_groups += 1;
-                    top.merge(&result);
-                    scanners.insert(file_idx, scanner);
-                }
-            }
+            counters.merge(&task_counters);
+            top.merge(&result.map_err(AnnAbort::Fatal)?);
+            scanners.insert(file_idx, scanner);
             let live = top.file_indices();
             scanners.retain(|file_idx, _| live.contains(file_idx));
         }
+        profile_phase("rerank", started_rerank);
         Ok(AnnOutcome { top, scanners })
     }
 
@@ -715,9 +764,11 @@ where
         // field id adds a column to `wanted`.
         if !wanted.is_empty() {
             for (file_idx, row_groups) in &by_file {
-                // A hit file was necessarily scanned, so its scanner is here
-                // with the footer already parsed; the fallback keeps the
-                // projection independent of pump bookkeeping.
+                // A hit file that was scanned (or supplemented) hands its
+                // scanner back with the footer already parsed; a refine-rerank
+                // hit file never opened a scanner, so the fallback opens one
+                // here and keeps the projection independent of pump
+                // bookkeeping.
                 let mut scanner = if let Some(scanner) = scanners.remove(file_idx) {
                     scanner
                 } else {
@@ -794,67 +845,6 @@ type SegmentTaskResult = (
     Result<(Vec<AnnCandidate>, ann::SegmentProgress), String>,
 );
 
-/// One phase-B task's result: either a supplement file's scan or a
-/// candidate group's rerank.
-enum PhaseBUnit<S> {
-    Supplement(Result<TopK, SearchError>, Counters, usize, S),
-    Rerank(Result<TopK, SearchError>, usize, usize, usize, S),
-}
-
-/// Score one row group's candidate rows against their original vectors:
-/// the same metric kernels, NaN guard and row-eligibility rules the scan
-/// path applies (search design §14.5 — rerank fixes scores, never adds
-/// rows the scan would exclude).
-async fn rerank_rows<S: FileScanner>(
-    scanner: &mut S,
-    file: &DataFileInfo,
-    file_idx: usize,
-    row_group: usize,
-    rows: &[usize],
-    deleted: &[usize],
-    core: &QueryCore,
-) -> Result<TopK, SearchError> {
-    let vectors = scanner.fetch_vectors(row_group, rows).await?;
-    let mut top = TopK::new(core.top_k);
-    for (index, &row) in vectors.rows.iter().enumerate() {
-        // Null, empty and partial vectors are unusable — exactly the rows
-        // the scan path's kernel loop skips.
-        if !vectors.column.is_usable(index) {
-            continue;
-        }
-        // Position-deleted rows never reach the Top-K, whether the index
-        // encoded them before the delete applied or not.
-        if deleted.binary_search(&row).is_ok() {
-            continue;
-        }
-        let vector = vectors.column.slice(index);
-        if vector.len() != core.vector.len() {
-            return Err(SearchError::Internal(format!(
-                "data file `{}` carries a {}-dimensional vector at row {} of row group {}; the query has {} dimensions",
-                file.path,
-                vector.len(),
-                row,
-                row_group,
-                core.vector.len()
-            )));
-        }
-        let Some(score) = distance::guard(match core.metric {
-            DistanceMetric::Ip => distance::dot_product(&core.vector, vector),
-            DistanceMetric::Cosine => distance::cosine(core.query_sqnorm, &core.vector, vector),
-            DistanceMetric::L2 => -distance::l2_squared(&core.vector, vector),
-        }) else {
-            continue;
-        };
-        top.offer(Candidate {
-            score,
-            file_idx,
-            row_group,
-            row,
-        });
-    }
-    Ok(top)
-}
-
 /// Place candidate rows into their row groups from the file's layout:
 /// groups tile the file in order, so a cumulative walk assigns every row.
 ///
@@ -919,6 +909,17 @@ fn deleted_rows_by_file(
 
 fn locator_id(path: &str, row: usize) -> String {
     format!("{path}#{row}")
+}
+
+/// Opt-in wall-clock phases for offline profiling. Segment/rerank values
+/// include their parallel work and waits; they are not sums of task times.
+fn profile_phase(phase: &'static str, started: Instant) {
+    tracing::debug!(
+        target: "tarn::ann_profile",
+        phase,
+        elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
+        "search phase completed"
+    );
 }
 
 /// Record the finished query's counters onto its span and log the summary.

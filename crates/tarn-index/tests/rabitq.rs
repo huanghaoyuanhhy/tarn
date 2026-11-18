@@ -546,3 +546,104 @@ fn contexts_cannot_be_mixed_and_clones_share_the_original_context() {
     drop(clone);
     assert!(same_context_query.estimate(&code).is_ok());
 }
+
+/// The SQ8 byte at `dim`, interpreted as i8 — independent of the
+/// quantizer's own decoder.
+fn sq8_value_at(codes: &[u8], dim: usize) -> i8 {
+    i8::from_le_bytes([codes[dim]])
+}
+
+/// The refine plane mirrors the coarse plane's conventions: the code is
+/// exactly `refine_code_len_bytes(D)` = `D` bytes, every nonzero byte's sign
+/// agrees with the coarse sign bit (set coarse bit ⟺ strictly positive
+/// residual ⟺ positive byte), the scale is `max|u_d| / 127` with the
+/// maximum-magnitude coordinate quantizing to exactly ±127, and every
+/// reconstruction `s·q8` sits within half a quantization step of the
+/// residual. A zero residual keeps the sentinel: zero scale over all-zero
+/// code bytes.
+#[test]
+fn refine_codes_carry_the_coarse_signs_and_the_zero_sentinel() {
+    use tarn_index::plan::refine_code_len_bytes;
+
+    // A residual with positive, negative and exactly-zero coordinates, in
+    // full blocks and tails alike. Every nonzero residual here is large
+    // relative to the scale, so each quantizes to a nonzero byte.
+    let centroid = vec![0.0; 9];
+    let vector = [1.0, -2.0, 0.0, -0.0, 3.0, -4.0, 5.0, -6.0, 7.0];
+    let quantizer = RaBitQ::new(Metric::SquaredL2, centroid).unwrap();
+    let code = quantizer.encode(&vector).unwrap();
+    assert_eq!(
+        code.refine_code().len(),
+        usize::try_from(refine_code_len_bytes(9)).expect("refine length fits usize")
+    );
+    let scale = f64::from(code.refine_scale());
+    assert!((scale - 7.0 / 127.0).abs() < 1e-6, "scale {scale}");
+    assert_eq!(sq8_value_at(code.refine_code(), 8), 127);
+    let residuals = [1.0_f64, -2.0, 0.0, 0.0, 3.0, -4.0, 5.0, -6.0, 7.0];
+    for (dim, &residual) in residuals.iter().enumerate() {
+        let value = f64::from(sq8_value_at(code.refine_code(), dim));
+        let coarse_set = code.sign_bits()[dim / 8] & (1 << (dim % 8)) != 0;
+        assert_eq!(value > 0.0, coarse_set, "dim {dim}");
+        let reconstruction = value * scale;
+        assert!(
+            (reconstruction - residual).abs() <= scale / 2.0 + scale * 1e-6,
+            "dim {dim}: reconstruction {reconstruction}, residual {residual}"
+        );
+    }
+
+    // Several dimensions and metrics: the byte length is exactly D, the
+    // scale matches max|u|/127, and the sign agreement and half-step bound
+    // hold everywhere.
+    for dimension in [1, 3, 7, 8, 13, 16, 65] {
+        let values: Vec<_> = (0..dimension)
+            .map(|index| {
+                if index % 3 == 2 {
+                    0.0
+                } else {
+                    f32::from(u8::try_from(index % 5).expect("index % 5 fits u8")) - 1.5
+                }
+            })
+            .collect();
+        for metric in [Metric::SquaredL2, Metric::InnerProduct] {
+            let quantizer = RaBitQ::new(metric, vec![0.0; dimension]).unwrap();
+            let code = quantizer.encode(&values).unwrap();
+            assert_eq!(
+                code.refine_code().len(),
+                usize::try_from(refine_code_len_bytes(
+                    u32::try_from(dimension).expect("dimension fits u32")
+                ))
+                .expect("refine length fits usize"),
+                "dimension {dimension}"
+            );
+            let scale = f64::from(code.refine_scale());
+            let max_absolute = values
+                .iter()
+                .map(|&value| f64::from(value).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                (scale - max_absolute / 127.0).abs() <= scale * 1e-6,
+                "dimension {dimension}: scale {scale}"
+            );
+            for (dim, &value) in values.iter().enumerate() {
+                let byte = f64::from(sq8_value_at(code.refine_code(), dim));
+                let coarse_set = code.sign_bits()[dim / 8] & (1 << (dim % 8)) != 0;
+                assert_eq!(byte > 0.0, coarse_set, "dimension {dimension}, dim {dim}");
+                let reconstruction = byte * scale;
+                assert!(
+                    (reconstruction - f64::from(value)).abs() <= scale / 2.0 + scale * 1e-6,
+                    "dimension {dimension}, dim {dim}"
+                );
+            }
+            assert!(code.refine_scale() > 0.0, "dimension {dimension}");
+        }
+    }
+
+    // The zero residual: both sentinels hold — zero scale and all-zero
+    // refine code bytes, for both metrics.
+    for metric in [Metric::SquaredL2, Metric::InnerProduct] {
+        let quantizer = RaBitQ::new(metric, vec![1.0, 2.0, 3.0]).unwrap();
+        let zero = quantizer.encode(&[1.0, 2.0, 3.0]).unwrap();
+        assert_eq!(zero.refine_scale(), 0.0);
+        assert_eq!(zero.refine_code(), &[0; 3]);
+    }
+}

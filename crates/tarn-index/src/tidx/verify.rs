@@ -163,9 +163,6 @@ mod tests {
                 physical_row_count: 4,
                 sequence_number: 3,
             }],
-            // A dense rotation is only checked for finiteness.
-            rotation: vec![0.25; 100],
-            centroids: vec![0.5; 2 * 10],
         }
     }
 
@@ -175,6 +172,9 @@ mod tests {
                 code: vec![0b0101_0101, 0b0000_0011],
                 bias: 1.5,
                 multiplier: 2.5,
+                // Dimension 10: one signed SQ8 byte per dimension.
+                refine_code: vec![0b0101_1010; 10],
+                refine_scale: 3.5,
                 file_id: LocalFileId::new(0),
                 physical_row_offset: PhysicalRowOffset::new(
                     u32::try_from(index).expect("row count fits u32"),
@@ -226,7 +226,7 @@ mod tests {
             .iter()
             .filter_map(|entry| SectionKind::from_code(entry.kind_code))
             .collect();
-        assert_eq!(kinds.len(), 6, "the six pure-vector sections");
+        assert_eq!(kinds.len(), 4, "the required pure-vector sections");
         assert!(kinds.contains(&SectionKind::ChunkDirectory));
         // Every catalog offset lands inside the object.
         for entry in &catalog.sections {

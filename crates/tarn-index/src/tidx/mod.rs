@@ -7,7 +7,7 @@
 //! decode them independently. Scalar sections (kinds 5–7) are *not*
 //! written and not faked: a reader that needs scalar filtering must fall
 //! back to scan, exactly as the design's capability rules require. The
-//! reserved kinds 10–12 are likewise never emitted.
+//! reserved kinds 8–10 are likewise never emitted.
 //!
 //! Layout invariants this module enforces:
 //!
@@ -31,8 +31,10 @@ use crate::config;
 
 /// File magic (ASCII `TIDX`).
 pub const MAGIC: [u8; 4] = *b"TIDX";
-/// First supported format major version.
-pub const FORMAT_MAJOR: u16 = 1;
+/// The current format major version. A major bump is the epoch signal:
+/// files written by an older major are rejected at the envelope, never
+/// reinterpreted under the new numbering.
+pub const FORMAT_MAJOR: u16 = 2;
 /// First supported format minor version.
 pub const FORMAT_MINOR: u16 = 0;
 
@@ -63,22 +65,21 @@ pub const CHUNK_ALIGN: u64 = 4096;
 pub const HOT_ALIGN: u64 = 64;
 /// Metadata-section alignment for small sections and the footer.
 pub const SECTION_ALIGN: u64 = 8;
-/// Large hot sections (centroids, rotation) alignment.
-pub const HOT_SECTION_ALIGN: u64 = 64;
 
 /// File-level section kinds (TIDX design §2). Each kind appears at most
-/// once in the first version.
+/// once. The former per-segment Centroids/Transform sections were removed
+/// in format major 2 (the training artifact is the sole authority for
+/// centroids and rotation) and the codes were renumbered densely; old
+/// files are rejected by the major bump, not by reserved codes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SectionKind {
     VectorConfig,
     FileManifest,
-    Centroids,
-    Transform,
+    ClusterDirectory,
+    ChunkDirectory,
     ScalarFieldDir,
     ScalarDicts,
     ClusterEquality,
-    ClusterDirectory,
-    ChunkDirectory,
     ClusterMinMax,
     ChunkMinMax,
     ScalarValues,
@@ -86,16 +87,14 @@ pub enum SectionKind {
 
 impl SectionKind {
     /// Every kind in on-disk code order, so `ALL[i].code() == i + 1`.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 10] = [
         Self::VectorConfig,
         Self::FileManifest,
-        Self::Centroids,
-        Self::Transform,
+        Self::ClusterDirectory,
+        Self::ChunkDirectory,
         Self::ScalarFieldDir,
         Self::ScalarDicts,
         Self::ClusterEquality,
-        Self::ClusterDirectory,
-        Self::ChunkDirectory,
         Self::ClusterMinMax,
         Self::ChunkMinMax,
         Self::ScalarValues,
@@ -107,13 +106,11 @@ impl SectionKind {
         match self {
             Self::VectorConfig => "VectorConfig",
             Self::FileManifest => "FileManifest",
-            Self::Centroids => "Centroids",
-            Self::Transform => "Transform",
+            Self::ClusterDirectory => "ClusterDirectory",
+            Self::ChunkDirectory => "ChunkDirectory",
             Self::ScalarFieldDir => "ScalarFieldDir",
             Self::ScalarDicts => "ScalarDicts",
             Self::ClusterEquality => "ClusterEquality",
-            Self::ClusterDirectory => "ClusterDirectory",
-            Self::ChunkDirectory => "ChunkDirectory",
             Self::ClusterMinMax => "ClusterMinMax",
             Self::ChunkMinMax => "ChunkMinMax",
             Self::ScalarValues => "ScalarValues",
@@ -126,16 +123,14 @@ impl SectionKind {
         match self {
             Self::VectorConfig => 1,
             Self::FileManifest => 2,
-            Self::Centroids => 3,
-            Self::Transform => 4,
+            Self::ClusterDirectory => 3,
+            Self::ChunkDirectory => 4,
             Self::ScalarFieldDir => 5,
             Self::ScalarDicts => 6,
             Self::ClusterEquality => 7,
-            Self::ClusterDirectory => 8,
-            Self::ChunkDirectory => 9,
-            Self::ClusterMinMax => 10,
-            Self::ChunkMinMax => 11,
-            Self::ScalarValues => 12,
+            Self::ClusterMinMax => 8,
+            Self::ChunkMinMax => 9,
+            Self::ScalarValues => 10,
         }
     }
 
@@ -146,16 +141,14 @@ impl SectionKind {
         match code {
             1 => Some(Self::VectorConfig),
             2 => Some(Self::FileManifest),
-            3 => Some(Self::Centroids),
-            4 => Some(Self::Transform),
+            3 => Some(Self::ClusterDirectory),
+            4 => Some(Self::ChunkDirectory),
             5 => Some(Self::ScalarFieldDir),
             6 => Some(Self::ScalarDicts),
             7 => Some(Self::ClusterEquality),
-            8 => Some(Self::ClusterDirectory),
-            9 => Some(Self::ChunkDirectory),
-            10 => Some(Self::ClusterMinMax),
-            11 => Some(Self::ChunkMinMax),
-            12 => Some(Self::ScalarValues),
+            8 => Some(Self::ClusterMinMax),
+            9 => Some(Self::ChunkMinMax),
+            10 => Some(Self::ScalarValues),
             _ => None,
         }
     }
@@ -168,12 +161,7 @@ impl SectionKind {
     pub const fn is_required(self) -> bool {
         matches!(
             self,
-            Self::VectorConfig
-                | Self::FileManifest
-                | Self::Centroids
-                | Self::Transform
-                | Self::ClusterDirectory
-                | Self::ChunkDirectory
+            Self::VectorConfig | Self::FileManifest | Self::ClusterDirectory | Self::ChunkDirectory
         )
     }
 }
@@ -310,24 +298,23 @@ mod tests {
         assert_eq!(align_up(u64::MAX - 3, 4096), None);
     }
 
-    /// The on-disk kind codes are frozen. A consistent renumbering of both
-    /// `code` and `from_code` would still round-trip, so the numbers are
-    /// spelled out here instead of derived from the enum.
+    /// The on-disk kind codes are frozen for format major 2. A consistent
+    /// renumbering of both `code` and `from_code` would still round-trip,
+    /// so the numbers are spelled out here instead of derived from the
+    /// enum.
     #[test]
     fn section_kind_codes_are_frozen() {
         let expected = [
             (SectionKind::VectorConfig, 1_u16),
             (SectionKind::FileManifest, 2),
-            (SectionKind::Centroids, 3),
-            (SectionKind::Transform, 4),
+            (SectionKind::ClusterDirectory, 3),
+            (SectionKind::ChunkDirectory, 4),
             (SectionKind::ScalarFieldDir, 5),
             (SectionKind::ScalarDicts, 6),
             (SectionKind::ClusterEquality, 7),
-            (SectionKind::ClusterDirectory, 8),
-            (SectionKind::ChunkDirectory, 9),
-            (SectionKind::ClusterMinMax, 10),
-            (SectionKind::ChunkMinMax, 11),
-            (SectionKind::ScalarValues, 12),
+            (SectionKind::ClusterMinMax, 8),
+            (SectionKind::ChunkMinMax, 9),
+            (SectionKind::ScalarValues, 10),
         ];
         for (kind, code) in expected {
             assert_eq!(kind.code(), code, "{kind:?}");
@@ -335,7 +322,7 @@ mod tests {
         }
         assert_eq!(SectionKind::ALL, expected.map(|(kind, _)| kind));
         assert!(SectionKind::from_code(0).is_none());
-        assert!(SectionKind::from_code(13).is_none());
+        assert!(SectionKind::from_code(11).is_none());
         // Required set of the pure-vector release.
         assert!(SectionKind::VectorConfig.is_required());
         assert!(SectionKind::ChunkDirectory.is_required());

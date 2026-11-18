@@ -25,8 +25,11 @@
 //!
 //! A closing round-trip re-encodes sampled source rows against the
 //! *segment's own* centroid slice and requires bit-exact agreement with the
-//! stored code, plus a bounded `RaBitQ` estimate error against the exact
-//! rotated-space distance.
+//! stored code — coarse plane and refine plane alike — plus a bounded
+//! `RaBitQ` estimate error against the exact rotated-space distance for
+//! both scoring paths: the coarse 1-bit estimates and the refine stage's
+//! refine estimates, whose mean relative error must not exceed the coarse
+//! one's.
 //!
 //! One honest limitation is measured, not hidden: `LLOYDS_V1` seeds k-means
 //! with K distinct sample rows and never restarts, so on sixteen equal,
@@ -78,9 +81,9 @@ use tarn_index::rabitq::{Metric as RaBitQMetric, RaBitQ};
 use tarn_index::routing::{ClusterRouting, RANGE_UNIFORM, ROUTING_VERSION};
 use tarn_index::spill::{SpillBinding, SpillLimits, SpillReader, record_len};
 use tarn_index::tidx::reader::{ReadLimits, SegmentIdentity, TidxReader};
-use tarn_index::tidx::records::chunk_payload_len;
+use tarn_index::tidx::records::{chunk_payload_len, refine_region_len};
 use tarn_index::tidx::verify::{parse_footer, parse_tail};
-use tarn_index::tidx::{SectionKind, TRAILER_LEN};
+use tarn_index::tidx::{CHUNK_ALIGN, SectionKind, TRAILER_LEN};
 use tarn_index::training::{Training, TrainingLimits};
 use tarn_index_build::{
     AcceptedManifest, AcceptedOutput, AcceptedScanFile, AuditBudget, AuditWorker, BuildPlanRecord,
@@ -365,18 +368,29 @@ fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
 struct VerifiedSegment<'a> {
     ordinal: u32,
     reader: TidxReader<'a>,
-    /// Segment-local centroid slice, decoded from the object itself.
+    /// Segment-local centroid slice, taken from the shared training
+    /// artifact.
     centroids: Vec<f32>,
 }
 
-/// One stored row's code, decoded from its segment chunk: the local
-/// cluster plus the raw `(code, bias, multiplier)` triple.
+/// One stored row's blocks, decoded from its segment chunk: the local
+/// cluster plus the raw `(code, bias, multiplier)` triple and the refine
+/// block's `(refine_code, refine_scale)` pair.
+struct StoredRow {
+    cluster: u32,
+    code: Vec<u8>,
+    bias: f32,
+    multiplier: f32,
+    refine_code: Vec<u8>,
+    refine_scale: f32,
+}
+
 fn stored_row(
     verified: &[VerifiedSegment<'_>],
     locator_index: &BTreeMap<(u32, u32), (u32, u32, usize)>,
     locator: (u32, u32),
     dimension: usize,
-) -> (u32, Vec<u8>, f32, f32) {
+) -> StoredRow {
     let &(ordinal, chunk_id, row_index) = locator_index.get(&locator).expect("the row is indexed");
     let segment = verified
         .iter()
@@ -387,14 +401,16 @@ fn stored_row(
         .read_chunk(ChunkId::new(chunk_id))
         .expect("chunk decodes");
     let code_len = dimension.div_ceil(8);
-    let code = chunk.codes[row_index * code_len..(row_index + 1) * code_len].to_vec();
-    let cluster = chunk.cluster_id.get();
-    (
-        cluster,
-        code,
-        chunk.bias[row_index],
-        chunk.multiplier[row_index],
-    )
+    let refine_len = (dimension * 3).div_ceil(8);
+    StoredRow {
+        cluster: chunk.cluster_id.get(),
+        code: chunk.codes[row_index * code_len..(row_index + 1) * code_len].to_vec(),
+        bias: chunk.bias[row_index],
+        multiplier: chunk.multiplier[row_index],
+        refine_code: chunk.refine_codes[row_index * refine_len..(row_index + 1) * refine_len]
+            .to_vec(),
+        refine_scale: chunk.refine_scales[row_index],
+    }
 }
 
 #[tokio::main]
@@ -463,13 +479,14 @@ async fn main() -> Result<(), StageStop> {
     }
     println!("{FILES} parquet files seeded in {:.1?}", started.elapsed());
 
-    let chunk_target = chunk_payload_len(CHUNK_ROWS, DIMENSION).expect("chunk target computes");
+    let chunk_target = chunk_payload_len(CHUNK_ROWS, DIMENSION).expect("chunk target computes")
+        + refine_region_len(CHUNK_ROWS, DIMENSION).div_ceil(CHUNK_ALIGN) * CHUNK_ALIGN;
     let plan = BuildPlanRecord {
         schema_version: PLAN_SCHEMA_VERSION,
         tenant: "default".to_owned(),
         plan_id: uuid::Uuid::new_v4().to_string(),
         index_generation: uuid::Uuid::new_v4().to_string(),
-        index_id: "correctness".to_owned(),
+        index_id: uuid::Uuid::new_v4().to_string(),
         binding: PlanBinding {
             mount_path: "/correctness".to_owned(),
             mount_revision: "m".to_owned(),
@@ -915,24 +932,15 @@ async fn main() -> Result<(), StageStop> {
         let reader = TidxReader::open(bytes, &identity, ReadLimits::default())
             .unwrap_or_else(|err| panic!("segment `{key}` must validate: {err}"));
 
-        // Routing slice: the interval owns exactly its centroid slice and
-        // the artifact's rotation, value-for-value.
+        // Routing slice: the interval's centroids come from the shared
+        // training artifact — the segment object no longer duplicates them.
         let start = cluster_routing.interval_start(*ordinal);
         let interval_len = cluster_routing.interval_len(*ordinal);
-        let centroids = reader.centroids().expect("the centroid section decodes");
         let dimension = DIMENSION as usize;
         let start_idx = usize::try_from(start).expect("cluster start fits usize");
         let interval_idx = usize::try_from(start + interval_len).expect("interval end fits usize");
-        let artifact_slice = &training.centroids()[start_idx * dimension..interval_idx * dimension];
-        assert_eq!(
-            centroids, artifact_slice,
-            "ordinal {ordinal}'s centroid slice must equal the artifact's"
-        );
-        assert_eq!(
-            reader.transform().expect("the transform section decodes"),
-            training.rotation(),
-            "the segment must carry the artifact's rotation verbatim"
-        );
+        let centroids =
+            training.centroids()[start_idx * dimension..interval_idx * dimension].to_vec();
 
         // File manifest: exactly the pinned files, in input order.
         let segment_manifest = reader.file_manifest();
@@ -1077,7 +1085,7 @@ async fn main() -> Result<(), StageStop> {
             .expect("local cluster fits usize")
             * dimension
             ..(usize::try_from(local).expect("local cluster fits usize") + 1) * dimension];
-        let (stored_cluster, stored_code, stored_bias, stored_multiplier) = stored_row(
+        let stored = stored_row(
             &verified,
             &locator_index,
             (fit_u32(row / ROWS_PER_FILE), fit_u32(row % ROWS_PER_FILE)),
@@ -1090,16 +1098,26 @@ async fn main() -> Result<(), StageStop> {
             .expect("re-encoding succeeds");
         assert_eq!(
             reencoded.sign_bits(),
-            stored_code,
+            stored.code,
             "row {row}'s stored code must be its canonical re-encoding"
         );
         assert_eq!(
             reencoded.factors(),
-            [stored_bias, stored_multiplier],
+            [stored.bias, stored.multiplier],
             "row {row}'s stored factors must be its canonical re-encoding"
         );
         assert_eq!(
-            stored_cluster,
+            reencoded.refine_code(),
+            stored.refine_code,
+            "row {row}'s stored refine code must be its canonical re-encoding"
+        );
+        assert_eq!(
+            reencoded.refine_scale(),
+            stored.refine_scale,
+            "row {row}'s stored refine factor must be its canonical re-encoding"
+        );
+        assert_eq!(
+            stored.cluster,
             usize::try_from(local).expect("local cluster fits usize") as u32,
             "the stored row must live in its expected local cluster"
         );
@@ -1110,6 +1128,7 @@ async fn main() -> Result<(), StageStop> {
     // a stored code of the same cluster and compares against the exact
     // rotated-space distance between the two rows.
     let mut relative_errors = Vec::new();
+    let mut refine_relative_errors = Vec::new();
     for cluster in 0..K {
         let rows = expected.cluster_locators(cluster);
         let ordinal = cluster_routing.ordinal(cluster);
@@ -1133,15 +1152,29 @@ async fn main() -> Result<(), StageStop> {
         for &(file, row) in rows.iter().skip(1).take(8) {
             let global_row = usize::try_from(file).expect("file fits usize") * ROWS_PER_FILE
                 + usize::try_from(row).expect("row fits usize");
-            let (stored_cluster, code, bias, multiplier) =
-                stored_row(&verified, &locator_index, (file, row), dimension);
-            assert_eq!(stored_cluster, local_index as u32);
+            let stored = stored_row(&verified, &locator_index, (file, row), dimension);
+            assert_eq!(stored.cluster, local_index as u32);
             let restored = quantizer
-                .restore_code(&code, bias, multiplier)
+                .restore_code(
+                    &stored.code,
+                    stored.bias,
+                    stored.multiplier,
+                    &stored.refine_code,
+                    stored.refine_scale,
+                )
                 .expect("the stored code restores");
-            let estimate = f64::from(prepared.estimate(&restored).expect("estimate scores"));
             let exact = squared_distance(&rotated_rows[query_row], &rotated_rows[global_row]);
+            let estimate = f64::from(prepared.estimate(&restored).expect("estimate scores"));
             relative_errors.push((estimate - exact).abs() / exact);
+            // The refine stage's SQ8 plane re-scores the same pair through
+            // the raw persisted bytes: the exact distance to the row's
+            // dequantized reconstruction.
+            let refine = f64::from(
+                prepared
+                    .estimate_sq8_code(&stored.refine_code, stored.refine_scale)
+                    .expect("refine estimate scores"),
+            );
+            refine_relative_errors.push((refine - exact).abs() / exact);
         }
     }
     let mean_error = relative_errors.iter().sum::<f64>() / relative_errors.len() as f64;
@@ -1149,6 +1182,12 @@ async fn main() -> Result<(), StageStop> {
     sorted_errors.sort_by(f64::total_cmp);
     let p95_error = sorted_errors[sorted_errors.len() * 95 / 100];
     let max_error = sorted_errors[sorted_errors.len() - 1];
+    let mean_refine_error =
+        refine_relative_errors.iter().sum::<f64>() / refine_relative_errors.len() as f64;
+    let mut sorted_refine = refine_relative_errors.clone();
+    sorted_refine.sort_by(f64::total_cmp);
+    let p95_refine_error = sorted_refine[sorted_refine.len() * 95 / 100];
+    let max_refine_error = sorted_refine[sorted_refine.len() - 1];
     // The mean pins the estimator's scale (the feasibility experiment
     // measured 0.012 at this dimension); the max only guards the order of
     // magnitude, because one-bit `RaBitQ` has a real heavy tail and its
@@ -1161,6 +1200,20 @@ async fn main() -> Result<(), StageStop> {
         max_error < 1.0,
         "max relative estimate error {max_error} exceeded the 100% bound"
     );
+    // The SQ8 plane quantizes with 127 reconstruction levels per row, so
+    // its mean error must sit well under the coarse mean's bound. There is
+    // no per-pair guarantee against the 1-bit estimator any more (the two
+    // approximate different things), so the gate is on the means.
+    assert!(
+        mean_refine_error < mean_error,
+        "mean refine estimate error {mean_refine_error} exceeded the coarse \
+         mean {mean_error}"
+    );
+    assert!(
+        mean_refine_error < 0.05 && max_refine_error < 1.0,
+        "refine estimate errors mean {mean_refine_error} / max {max_refine_error} \
+         exceeded the coarse plane's bounds"
+    );
 
     println!(
         "segment checks passed in {:.1?}: chunks cut at {CHUNK_ROWS} rows, \
@@ -1170,8 +1223,9 @@ async fn main() -> Result<(), StageStop> {
     );
     println!(
         "round-trip over 128 rows bit-exact; {} same-cluster pairs score with \
-         mean relative estimate error {mean_error:.4}, p95 {p95_error:.4}, \
-         max {max_error:.4}",
+         mean relative estimate error {mean_error:.4} (p95 {p95_error:.4}, \
+         max {max_error:.4}) and mean refine error {mean_refine_error:.4} \
+         (p95 {p95_refine_error:.4}, max {max_refine_error:.4})",
         relative_errors.len(),
     );
     let plan_index_id = plan.index_id.clone();
@@ -1666,12 +1720,6 @@ async fn dump_artifacts(
             code,
         );
     }
-    let centroids = reader.centroids().expect("centroids decode");
-    println!(
-        "centroids: {} values (local clusters x D); cluster 0 head: {:?}...",
-        centroids.len(),
-        &centroids[..8],
-    );
     Ok(())
 }
 
@@ -1680,8 +1728,6 @@ fn section_name(kind_code: u16) -> &'static str {
     match kind_code {
         x if x == SectionKind::VectorConfig.code() => "VectorConfig",
         x if x == SectionKind::FileManifest.code() => "FileManifest",
-        x if x == SectionKind::Centroids.code() => "Centroids",
-        x if x == SectionKind::Transform.code() => "Transform",
         x if x == SectionKind::ClusterDirectory.code() => "ClusterDirectory",
         x if x == SectionKind::ChunkDirectory.code() => "ChunkDirectory",
         _ => "unknown",

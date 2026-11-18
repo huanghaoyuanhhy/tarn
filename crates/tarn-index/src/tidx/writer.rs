@@ -22,7 +22,8 @@ use crate::routing::ClusterRouting;
 
 use super::records::{
     ChunkDirEntry, ChunkRowSpec, ClusterDirEntry, FileManifest, ManifestFile, VectorConfig,
-    build_chunk_payload, chunk_payload_len, encode_f32_section, validate_identity, validate_row,
+    build_chunk_payload, build_refine_region, chunk_payload_len, refine_region_len,
+    validate_row_with_refine,
 };
 use super::{
     CHUNK_ALIGN, FOOTER_HEADER_LEN, FORMAT_MAJOR, FORMAT_MINOR, MAGIC, SECTION_ALIGN,
@@ -47,11 +48,6 @@ pub struct SegmentSpec {
     pub segment_ordinal: u32,
     /// The segment's local `FileManifest` table; locators index into it.
     pub files: Vec<ManifestFile>,
-    /// Row-major `D*D` rotation, authoritative for this segment.
-    pub rotation: Vec<f32>,
-    /// `K_local * D` centroids in local cluster order, empty clusters
-    /// included.
-    pub centroids: Vec<f32>,
 }
 
 /// Writer-side resource caps.
@@ -147,36 +143,6 @@ impl<W: std::io::Write> SegmentWriter<W> {
         }
         let interval_start = spec.routing.interval_start(spec.segment_ordinal);
         let interval_len = spec.routing.interval_len(spec.segment_ordinal);
-        let d = usize::try_from(spec.dimension).map_err(|_| TidxError::Overflow("dimension"))?;
-        let rotation_len = d
-            .checked_mul(d)
-            .ok_or(TidxError::Overflow("rotation size"))?;
-        if spec.rotation.len() != rotation_len {
-            return Err(TidxError::Corrupt(format!(
-                "rotation must hold D*D = {rotation_len} values, found {}",
-                spec.rotation.len()
-            )));
-        }
-        let centroid_len = usize::try_from(interval_len)
-            .map_err(|_| TidxError::Overflow("interval length"))?
-            .checked_mul(d)
-            .ok_or(TidxError::Overflow("centroid size"))?;
-        if spec.centroids.len() != centroid_len {
-            return Err(TidxError::Corrupt(format!(
-                "centroids must hold K_local*D = {centroid_len} values, found {}",
-                spec.centroids.len()
-            )));
-        }
-        if !spec.rotation.iter().all(|value: &f32| value.is_finite())
-            || !spec.centroids.iter().all(|value: &f32| value.is_finite())
-        {
-            return Err(TidxError::Corrupt(
-                "rotation and centroids must be finite".to_owned(),
-            ));
-        }
-        if spec.transform_kind == TransformKind::Identity {
-            validate_identity(&spec.rotation, spec.dimension)?;
-        }
         // Prefix, then zero padding up to the first chunk's 4 KiB boundary.
         let mut prefix = vec![
             0u8;
@@ -223,6 +189,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
     /// # Errors
     /// Out-of-order clusters, row invariant violations, payload size over
     /// the writer limit, arithmetic overflow, sink I/O errors (poisoning).
+    #[allow(clippy::too_many_lines)] // the refine block rides the same window
     pub fn write_chunk(&mut self, chunk: &EncodedChunk) -> Result<(), TidxError> {
         if self.poisoned {
             return Err(TidxError::Io {
@@ -264,8 +231,9 @@ impl<W: std::io::Write> SegmentWriter<W> {
             return Ok(());
         }
         for row in &chunk.rows {
-            validate_row(
+            validate_row_with_refine(
                 row.row_ref(),
+                row.refine_ref(),
                 self.spec.dimension,
                 self.spec.metric,
                 &self.spec.files,
@@ -305,18 +273,38 @@ impl<W: std::io::Write> SegmentWriter<W> {
         crc.update(&payload);
         // The first sink byte opens the unrecoverable window: from here a
         // failure poisons the writer instead of leaving a half-written
-        // payload behind a directory entry.
+        // payload behind a directory entry. The refine block is part of the
+        // same window: it follows this chunk's coarse payload, so a failure
+        // inside it leaves the object just as unrecoverable.
+        let refine_len = refine_region_len(row_count, self.spec.dimension);
+        let refine_stored_len =
+            align_up(refine_len, CHUNK_ALIGN).ok_or(TidxError::Overflow("refine stored_len"))?;
+        if refine_stored_len > self.limits.max_chunk_payload_bytes {
+            return Err(TidxError::Limit(format!(
+                "chunk refine block of {refine_stored_len} bytes exceeds the writer limit {}",
+                self.limits.max_chunk_payload_bytes
+            )));
+        }
+        let refine_offset = self
+            .position
+            .checked_add(stored_len)
+            .ok_or(TidxError::Overflow("refine offset"))?;
+        let refine = build_refine_region(&chunk.rows);
+        let mut refine_crc = Crc32c::new();
+        refine_crc.update(&refine);
         let written = self
             .sink
             .write_all(&payload)
             .map_err(TidxError::from)
-            .and_then(|()| write_padding(&mut self.sink, stored_len - payload_len));
+            .and_then(|()| write_padding(&mut self.sink, stored_len - payload_len))
+            .and_then(|()| self.sink.write_all(&refine).map_err(TidxError::from))
+            .and_then(|()| write_padding(&mut self.sink, refine_stored_len - refine_len));
         if let Err(err) = written {
             self.poisoned = true;
             return Err(err);
         }
         let offset = self.position;
-        self.position += stored_len;
+        self.position = refine_offset + refine_stored_len;
         self.current_cluster = Some(chunk.cluster);
         self.cluster_row_start = row_end;
         self.next_chunk_id = next_chunk_id;
@@ -330,6 +318,8 @@ impl<W: std::io::Write> SegmentWriter<W> {
             payload_len,
             stored_len,
             payload_crc32c: crc.finish(),
+            refine_offset,
+            refine_crc32c: refine_crc.finish(),
         });
         Ok(())
     }
@@ -391,19 +381,13 @@ impl<W: std::io::Write> SegmentWriter<W> {
         let payloads = self.section_payloads()?;
         let mut stored = Vec::with_capacity(payloads.len());
         for (index, (kind, item_count, payload)) in payloads.iter().enumerate() {
-            // Centroids and rotation are the hot 64 B sections; everything
-            // else uses the 8 B metadata alignment.
-            let alignment = match kind {
-                SectionKind::Centroids | SectionKind::Transform => super::HOT_SECTION_ALIGN,
-                _ => SECTION_ALIGN,
-            };
-            let offset = super::align_up(self.position, alignment)
+            let offset = super::align_up(self.position, SECTION_ALIGN)
                 .ok_or(TidxError::Overflow("section offset"))?;
             write_padding(&mut self.sink, offset - self.position)?;
             self.position = offset;
             let payload_len = payload.len() as u64;
-            let stored_len =
-                super::align_up(payload_len, alignment).ok_or(TidxError::Overflow("stored_len"))?;
+            let stored_len = super::align_up(payload_len, SECTION_ALIGN)
+                .ok_or(TidxError::Overflow("stored_len"))?;
             let mut crc = Crc32c::new();
             crc.update(payload);
             self.sink.write_all(payload)?;
@@ -414,7 +398,7 @@ impl<W: std::io::Write> SegmentWriter<W> {
                 section_id: u32::try_from(index)
                     .map_err(|_| TidxError::Overflow("section index"))?
                     + 1,
-                alignment_log2: u8::try_from(alignment.trailing_zeros())
+                alignment_log2: u8::try_from(SECTION_ALIGN.trailing_zeros())
                     .map_err(|_| TidxError::Overflow("alignment log2"))?,
                 offset,
                 payload_len,
@@ -453,16 +437,6 @@ impl<W: std::io::Write> SegmentWriter<W> {
                     files: self.spec.files.clone(),
                 }
                 .encode()?,
-            ),
-            (
-                SectionKind::Centroids,
-                u64::from(self.interval_len),
-                encode_f32_section(&self.spec.centroids),
-            ),
-            (
-                SectionKind::Transform,
-                u64::from(self.spec.dimension),
-                encode_f32_section(&self.spec.rotation),
             ),
             (
                 SectionKind::ClusterDirectory,

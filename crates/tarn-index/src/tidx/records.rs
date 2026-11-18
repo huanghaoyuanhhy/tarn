@@ -9,13 +9,13 @@
 //! `tests/tidx_format.rs`; changing them means a new version.
 
 use crate::config::{
-    CodeLayout, FactorCodec, LocatorCodec, Metric, Normalization, QuantizerKind, TransformKind,
-    ZeroVectorPolicy,
+    CodeLayout, FactorCodec, LocatorCodec, Metric, Normalization, QuantizerKind, RefineEncoding,
+    TransformKind, ZeroVectorPolicy,
 };
 use crate::identity::{
     ChunkId, GlobalClusterId, LocalClusterId, LocalFileId, PhysicalRowOffset, TrainingId,
 };
-use crate::plan::BITS_PER_DIM;
+use crate::plan::{BITS_PER_DIM, refine_code_len_bytes};
 use crate::routing::ClusterRouting;
 
 use super::{
@@ -52,15 +52,15 @@ pub struct ManifestFile {
 ///  24  metric u8                     // config::Metric
 ///  25  normalization u8              // config::Normalization
 ///  26  zero_vector_policy u8         // config::ZeroVectorPolicy
-///  27  quantizer_kind u8             // 0 = RaBitQ 1-bit
+///  27  quantizer_kind u8             // 0 = RaBitQ 1-bit coarse
 ///  28  quantizer_version u16         // 1
 ///  30  code_layout u8                // 0 = ROW_MAJOR_LSB
-///  31  bits_per_dim u8               // 1
+///  31  bits_per_dim u8               // 1 (the coarse code width)
 ///  32  code_layout_version u16       // 1
 ///  34  factor_codec u16              // 0 = F32_BIAS_MULTIPLIER_SOA
 ///  36  locator_codec u16             // 0 = FILE_U32_ROW_U32
 ///  38  transform_kind u8             // config::TransformKind
-///  39  reserved_0 u8 = 0
+///  39  refine_encoding u8            // 1 = SQ8 residual + per-vector scale
 ///  40  transform_version u16         // 1
 ///  42  reserved_1 u16 = 0
 ///  44  global_num_clusters u32       // frozen K
@@ -116,7 +116,7 @@ impl VectorConfig {
         out.extend_from_slice(&FactorCodec::F32BiasMultiplierSoa.code().to_le_bytes());
         out.extend_from_slice(&LocatorCodec::FileU32RowU32.code().to_le_bytes());
         out.push(self.transform_kind.code());
-        out.push(0);
+        out.push(RefineEncoding::Sq8ResidualScale.code());
         out.extend_from_slice(&Self::VERSION.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out.extend_from_slice(&self.routing.num_clusters().to_le_bytes());
@@ -164,13 +164,18 @@ impl VectorConfig {
                     .expect("bounds checked"),
             )
         };
-        if bytes[39] != 0 || u16_at(42) != 0 || u32_at(60) != 0 {
+        if u16_at(42) != 0 || u32_at(60) != 0 {
             return Err(TidxError::Corrupt(
                 "VectorConfig reserved fields are not zero".to_owned(),
             ));
         }
         if bytes[31] != BITS_PER_DIM {
             return Err(TidxError::Corrupt("bits_per_dim is fixed to 1".to_owned()));
+        }
+        if RefineEncoding::from_code(bytes[39])? != RefineEncoding::Sq8ResidualScale {
+            return Err(TidxError::Corrupt(
+                "refine_encoding is fixed to sq8_residual_scale".to_owned(),
+            ));
         }
         decode_component_codes(bytes, &u16_at)?;
         let metric = Metric::from_code(bytes[24])?;
@@ -425,7 +430,7 @@ fn decode_manifest_entry(
     ))
 }
 
-/// One `ClusterDirectory` entry (kind 8, version 1), 24 bytes.
+/// One `ClusterDirectory` entry (kind 3, version 1), 24 bytes.
 ///
 /// ```text
 ///   0  global_cluster_id u32
@@ -552,20 +557,27 @@ impl ClusterDirEntry {
     }
 }
 
-/// One `ChunkDirectory` entry (kind 9, version 1), 64 bytes.
+/// One `ChunkDirectory` entry (kind 4, version 2), 64 bytes.
+///
+/// The coarse payload block keeps the version-1 fields; the refine block is
+/// a second 4096-aligned extent per chunk holding the signed SQ8 codes
+/// and the per-vector refine scales (its length is derived from the row
+/// count and dimension, never stored). The refine block directly follows
+/// the coarse block's alignment padding.
 ///
 /// ```text
 ///   0  chunk_id u32
 ///   4  cluster_id u32
 ///   8  cluster_row_start u64
 ///  16  row_count u32
-///  20  chunk_version u16 = 1
+///  20  chunk_version u16 = 2
 ///  22  flags u16 = 0
 ///  24  offset u64                 // file-absolute, 4096-aligned
 ///  32  payload_len u64
 ///  40  stored_len u64             // align_up(payload_len, 4096)
 ///  48  payload_crc32c u32
-///  52  reserved u8[12] = 0
+///  52  refine_offset u64            // file-absolute, 4096-aligned
+///  60  refine_crc32c u32            // over refine_region_len bytes
 /// ```
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ChunkDirEntry {
@@ -577,11 +589,13 @@ pub struct ChunkDirEntry {
     pub payload_len: u64,
     pub stored_len: u64,
     pub payload_crc32c: u32,
+    pub refine_offset: u64,
+    pub refine_crc32c: u32,
 }
 
 impl ChunkDirEntry {
     pub const ENTRY_LEN: u64 = 64;
-    pub const VERSION: u16 = 1;
+    pub const VERSION: u16 = 2;
 
     /// Encode the whole directory: a `u32` count, a reserved `u32`, then
     /// the entries.
@@ -614,7 +628,8 @@ impl ChunkDirEntry {
         out[32..40].copy_from_slice(&self.payload_len.to_le_bytes());
         out[40..48].copy_from_slice(&self.stored_len.to_le_bytes());
         out[48..52].copy_from_slice(&self.payload_crc32c.to_le_bytes());
-        // 52..64 reserved zeros from the initialization.
+        out[52..60].copy_from_slice(&self.refine_offset.to_le_bytes());
+        out[60..64].copy_from_slice(&self.refine_crc32c.to_le_bytes());
         out
     }
 
@@ -626,6 +641,7 @@ impl ChunkDirEntry {
     /// # Errors
     /// Truncation, reserved bytes, unknown chunk versions, flag bits,
     /// count mismatch, trailing bytes.
+    #[allow(clippy::too_many_lines)] // one fixed field table, walked once
     pub fn decode_all(bytes: &[u8], expected_count: u32) -> Result<Vec<Self>, TidxError> {
         if bytes.len() < 8 {
             return Err(TidxError::Truncated("ChunkDirectory header".to_owned()));
@@ -656,14 +672,6 @@ impl ChunkDirEntry {
         let mut entries = Vec::with_capacity(count as usize);
         for index in 0..count as usize {
             let base = 8 + index * 64;
-            let reserved: &[u8; 12] = bytes[base + 52..base + 64]
-                .try_into()
-                .expect("bounds checked");
-            if *reserved != [0; 12] {
-                return Err(TidxError::Corrupt(
-                    "ChunkDirectory reserved field is not zero".to_owned(),
-                ));
-            }
             let version = u16::from_le_bytes(
                 bytes[base + 20..base + 22]
                     .try_into()
@@ -724,6 +732,16 @@ impl ChunkDirEntry {
                         .try_into()
                         .expect("bounds checked"),
                 ),
+                refine_offset: u64::from_le_bytes(
+                    bytes[base + 52..base + 60]
+                        .try_into()
+                        .expect("bounds checked"),
+                ),
+                refine_crc32c: u32::from_le_bytes(
+                    bytes[base + 60..base + 64]
+                        .try_into()
+                        .expect("bounds checked"),
+                ),
             });
         }
         Ok(entries)
@@ -755,6 +773,10 @@ pub struct ChunkRowSpec {
     pub code: Vec<u8>,
     pub bias: f32,
     pub multiplier: f32,
+    /// Signed SQ8 refine codes, exactly `D` bytes. All zero exactly when
+    /// `multiplier` and `refine_scale` are zero.
+    pub refine_code: Vec<u8>,
+    pub refine_scale: f32,
     /// Segment-local `FileManifest` index.
     pub file_id: LocalFileId,
     pub physical_row_offset: PhysicalRowOffset,
@@ -772,6 +794,15 @@ impl ChunkRowSpec {
             physical_row_offset: self.physical_row_offset,
         }
     }
+
+    /// Borrow this row's refine block fields for validation.
+    #[must_use]
+    pub fn refine_ref(&self) -> RefineRowRef<'_> {
+        RefineRowRef {
+            refine_code: &self.refine_code,
+            refine_scale: self.refine_scale,
+        }
+    }
 }
 
 /// One row borrowed from a payload or an owned spec: what the row
@@ -785,6 +816,14 @@ pub struct ChunkRowRef<'a> {
     pub physical_row_offset: PhysicalRowOffset,
 }
 
+/// One row's refine block fields, borrowed from a refine region or an owned
+/// spec.
+#[derive(Clone, Copy, Debug)]
+pub struct RefineRowRef<'a> {
+    pub refine_code: &'a [u8],
+    pub refine_scale: f32,
+}
+
 /// A parsed chunk's decoded rows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChunkData {
@@ -796,6 +835,10 @@ pub struct ChunkData {
     pub codes: Vec<u8>,
     pub bias: Vec<f32>,
     pub multiplier: Vec<f32>,
+    /// `row_count * refine_code_len` row-major packed refine codes.
+    pub refine_codes: Vec<u8>,
+    /// One refine factor per row, zero marking an exactly-zero residual.
+    pub refine_scales: Vec<f32>,
     /// `(file_id, physical_row_offset)` per row.
     pub locators: Vec<(LocalFileId, PhysicalRowOffset)>,
 }
@@ -862,6 +905,35 @@ pub fn chunk_payload_len(row_count: u32, dimension: u32) -> Result<u64, TidxErro
         ));
     }
     Ok(compute_chunk_layout(row_count, dimension)?.payload_len)
+}
+
+/// One chunk's refine block length: `row_count * D` signed SQ8 refine codes
+/// followed by `row_count` little-endian `f32` refine scales, packed tight
+/// with no header. The block's own extent is
+/// `align_up(refine_region_len, 4096)`; its CRC covers exactly this length.
+///
+/// # Errors
+/// A zero `row_count` (chunks always hold at least one row).
+#[must_use]
+pub fn refine_region_len(row_count: u32, dimension: u32) -> u64 {
+    let n = u64::from(row_count);
+    n * refine_code_len_bytes(dimension) + n * 4
+}
+
+/// Build one chunk's refine block: the packed refine codes, then the refine
+/// factors, both row-major, packed tight with no header. Row invariants
+/// were validated by [`validate_row`] before this runs, so the lengths are
+/// exact.
+#[must_use]
+pub fn build_refine_region(rows: &[ChunkRowSpec]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for row in rows {
+        out.extend_from_slice(&row.refine_code);
+    }
+    for row in rows {
+        out.extend_from_slice(&row.refine_scale.to_le_bytes());
+    }
+    out
 }
 
 /// Build one chunk payload: the full 64-byte header (chunk id left as a
@@ -1114,58 +1186,57 @@ pub fn validate_row(
     Ok(())
 }
 
-/// Validate the identity transform actually is the identity. The
-/// comparisons are exact by contract: an identity matrix stores exact
-/// ones and zeros.
-#[allow(clippy::float_cmp)]
-pub(crate) fn validate_identity(rotation: &[f32], dimension: u32) -> Result<(), TidxError> {
-    let d = usize::try_from(dimension).map_err(|_| TidxError::Overflow("dimension"))?;
-    for i in 0..d {
-        for j in 0..d {
-            let expected = if i == j { 1.0 } else { 0.0 };
-            if rotation[i * d + j] != expected {
-                return Err(TidxError::Corrupt(format!(
-                    "identity transform declared but the matrix differs at [{i}][{j}]"
-                )));
-            }
-        }
+/// Validate one row's refine block invariants: exact length, a finite
+/// nonnegative scale, and the zero-residual sentinel. The coarse↔refine
+/// sentinel agreement is checked by [`validate_row_with_refine`], which
+/// needs both blocks.
+///
+/// # Errors
+/// Length, scale and sentinel violations.
+pub fn validate_refine_row(refine: RefineRowRef<'_>, dimension: u32) -> Result<(), TidxError> {
+    let refine_len = refine_code_len_bytes(dimension);
+    let refine_len =
+        usize::try_from(refine_len).map_err(|_| TidxError::Overflow("refine code length"))?;
+    if refine.refine_code.len() != refine_len {
+        return Err(TidxError::Corrupt(format!(
+            "row refine code must be {refine_len} bytes, found {}",
+            refine.refine_code.len()
+        )));
+    }
+    if !refine.refine_scale.is_finite() || refine.refine_scale < 0.0 {
+        return Err(TidxError::Corrupt(
+            "row refine scale must be finite and nonnegative".to_owned(),
+        ));
+    }
+    if refine.refine_scale == 0.0 && refine.refine_code.iter().any(|&byte| byte != 0) {
+        return Err(TidxError::Corrupt(
+            "zero refine scale requires an exactly-zero residual".to_owned(),
+        ));
     }
     Ok(())
 }
 
-/// Decode a raw little-endian `f32` section payload (centroids, rotation)
-/// with finiteness validation.
+/// Validate one row's coarse and refine invariants together: everything in
+/// [`validate_row`] and [`validate_refine_row`], plus the zero-residual
+/// sentinels agreeing across both blocks.
 ///
 /// # Errors
-/// Length mismatch or non-finite values.
-pub fn decode_f32_section(
-    bytes: &[u8],
-    expected_values: u64,
-    what: &'static str,
-) -> Result<Vec<f32>, TidxError> {
-    let expected = usize::try_from(
-        expected_values
-            .checked_mul(4)
-            .ok_or(TidxError::Overflow("f32 section size"))?,
-    )
-    .map_err(|_| TidxError::Limit(format!("{what} exceeds the address space")))?;
-    if bytes.len() != expected {
-        return Err(TidxError::Corrupt(format!(
-            "{what} holds {} bytes, expected {expected}",
-            bytes.len()
-        )));
+/// Any coarse or refine violation, or disagreeing sentinels.
+pub fn validate_row_with_refine(
+    row: ChunkRowRef<'_>,
+    refine: RefineRowRef<'_>,
+    dimension: u32,
+    metric: Metric,
+    files: &[ManifestFile],
+) -> Result<(), TidxError> {
+    validate_row(row, dimension, metric, files)?;
+    validate_refine_row(refine, dimension)?;
+    if (row.multiplier == 0.0) != (refine.refine_scale == 0.0) {
+        return Err(TidxError::Corrupt(
+            "the coarse and refine zero-residual sentinels must agree".to_owned(),
+        ));
     }
-    let values: Vec<f32> = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-    if values.iter().all(|value: &f32| value.is_finite()) {
-        Ok(values)
-    } else {
-        Err(TidxError::Corrupt(format!("{what} must be finite")))
-    }
+    Ok(())
 }
 
 /// Decode a raw little-endian `f32` run with finiteness validation.
@@ -1184,14 +1255,4 @@ pub fn decode_f32_values(bytes: &[u8], what: &'static str) -> Result<Vec<f32>, T
     } else {
         Err(TidxError::Corrupt(format!("{what} must be finite")))
     }
-}
-
-/// Encode an `f32` array section payload.
-#[must_use]
-pub fn encode_f32_section(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 4);
-    for value in values {
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-    out
 }

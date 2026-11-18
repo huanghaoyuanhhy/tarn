@@ -88,7 +88,7 @@ pub fn resign_chunk_crc(bytes: &mut [u8], chunk_index: usize) {
             .expect("trailer layout"),
     ) as usize;
     let chunk_dir_offset = {
-        // Locate the ChunkDirectory section entry (kind 9) in the footer.
+        // Locate the ChunkDirectory section entry (kind 4) in the footer.
         let section_count = u32::from_le_bytes(
             bytes[footer_offset + 48..footer_offset + 52]
                 .try_into()
@@ -97,7 +97,7 @@ pub fn resign_chunk_crc(bytes: &mut [u8], chunk_index: usize) {
         (0..section_count)
             .map(|index| footer_offset + 64 + index * 64)
             .find(|&base| {
-                u16::from_le_bytes(bytes[base + 4..base + 6].try_into().expect("entry")) == 9
+                u16::from_le_bytes(bytes[base + 4..base + 6].try_into().expect("entry")) == 4
             })
             .expect("chunk directory present")
     };
@@ -119,6 +119,58 @@ pub fn resign_chunk_crc(bytes: &mut [u8], chunk_index: usize) {
     ) as usize;
     let crc = bitwise_crc32c(&bytes[payload_offset..payload_offset + payload_len]);
     bytes[entry_base + 48..entry_base + 52].copy_from_slice(&crc.to_le_bytes());
+}
+
+/// Patch one chunk's refine-block CRC inside the chunk directory after raw
+/// refine-block mutations, mirroring [`resign_chunk_crc`] for the chunk's
+/// second extent. The region length is never stored: it derives from the
+/// entry's row count and the dimension (`rows * D` signed SQ8 code bytes,
+/// then `rows` f32 scales), which the caller supplies.
+pub fn resign_refine_crc(bytes: &mut [u8], chunk_index: usize, dimension: u32) {
+    let file_len = bytes.len();
+    let trailer_offset = file_len - 64;
+    let footer_offset = u64::from_le_bytes(
+        bytes[trailer_offset + 8..trailer_offset + 16]
+            .try_into()
+            .expect("trailer layout"),
+    ) as usize;
+    let chunk_dir_offset = {
+        // Locate the ChunkDirectory section entry (kind 4) in the footer.
+        let section_count = u32::from_le_bytes(
+            bytes[footer_offset + 48..footer_offset + 52]
+                .try_into()
+                .expect("footer header"),
+        ) as usize;
+        (0..section_count)
+            .map(|index| footer_offset + 64 + index * 64)
+            .find(|&base| {
+                u16::from_le_bytes(bytes[base + 4..base + 6].try_into().expect("entry")) == 4
+            })
+            .expect("chunk directory present")
+    };
+    let chunk_dir = u64::from_le_bytes(
+        bytes[chunk_dir_offset + 16..chunk_dir_offset + 24]
+            .try_into()
+            .expect("entry"),
+    ) as usize;
+    let entry_base = chunk_dir + 8 + chunk_index * 64;
+    let refine_offset = u64::from_le_bytes(
+        bytes[entry_base + 52..entry_base + 60]
+            .try_into()
+            .expect("entry"),
+    ) as usize;
+    let row_count = u32::from_le_bytes(
+        bytes[entry_base + 16..entry_base + 20]
+            .try_into()
+            .expect("entry"),
+    );
+    let refine_code_len = dimension;
+    let region_len = usize::try_from(
+        u64::from(row_count) * u64::from(refine_code_len) + u64::from(row_count) * 4,
+    )
+    .expect("refine length fits usize");
+    let crc = bitwise_crc32c(&bytes[refine_offset..refine_offset + region_len]);
+    bytes[entry_base + 60..entry_base + 64].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// Recompute a spill part's trailer checksum after header/record bytes

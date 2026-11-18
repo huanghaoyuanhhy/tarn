@@ -3011,7 +3011,9 @@ async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
             physical_row_offset: PhysicalRowOffset::new(view.physical_row_offset.get()),
             bias: view.bias,
             multiplier: view.multiplier,
+            refine_scale: view.refine_scale,
             code: view.code.to_vec(),
+            refine_code: view.refine_code.to_vec(),
         })
         .collect();
     assert!(records.len() >= 2, "the doctored part needs two records");

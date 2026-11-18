@@ -826,6 +826,8 @@ mod tests {
                 encoded.sign_bits(),
                 encoded.factors()[0],
                 encoded.factors()[1],
+                encoded.refine_code(),
+                encoded.refine_scale(),
             )
             .unwrap();
         let restored_prepared = restored_quantizer.prepare_query(&[0.25; 13]).unwrap();
@@ -846,36 +848,79 @@ mod tests {
     fn restore_rejects_broken_codes() {
         let artifact = Training::new(spec(10, 1)).unwrap();
         let quantizer = artifact.quantizer(0).unwrap();
-        // D = 10: code_len = 2 bytes with 6 unused tail bits.
-        // Wrong length.
+        // D = 10: code_len = 2 bytes with 6 unused tail bits; the refine code
+        // holds 30 bits in 4 bytes with 2 unused tail bits.
+        let refine_ok = &[0u8; 4];
+        // Wrong coarse length.
         assert_eq!(
-            quantizer.restore_code(&[0], 1.0, 1.0).unwrap_err(),
+            quantizer
+                .restore_code(&[0], 1.0, 1.0, refine_ok, 1.0)
+                .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );
         // Tail bits set beyond dimension 10.
         assert_eq!(
             quantizer
-                .restore_code(&[0b1111_1111, 0b0001_0000], 1.0, 1.0)
+                .restore_code(&[0b1111_1111, 0b0001_0000], 1.0, 1.0, refine_ok, 1.0)
                 .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );
         // NaN factor, negative multiplier, negative L2 bias.
         assert_eq!(
-            quantizer.restore_code(&[0; 2], f32::NAN, 1.0).unwrap_err(),
+            quantizer
+                .restore_code(&[0; 2], f32::NAN, 1.0, refine_ok, 1.0)
+                .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );
         assert_eq!(
-            quantizer.restore_code(&[0; 2], 1.0, -1.0).unwrap_err(),
+            quantizer
+                .restore_code(&[0; 2], 1.0, -1.0, refine_ok, 1.0)
+                .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );
         assert_eq!(
-            quantizer.restore_code(&[0; 2], -0.5, 1.0).unwrap_err(),
+            quantizer
+                .restore_code(&[0; 2], -0.5, 1.0, refine_ok, 1.0)
+                .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );
         // Zero multiplier with set sign bits contradicts a zero residual.
         assert_eq!(
             quantizer
-                .restore_code(&[0b0000_0001, 0], 0.0, 0.0)
+                .restore_code(&[0b0000_0001, 0], 0.0, 0.0, refine_ok, 1.0)
+                .unwrap_err(),
+            rabitq::RabitqError::InvalidCode
+        );
+        // The refine code has its own invariants: wrong length, set tail
+        // bits, a negative factor, and a zero factor over nonzero bytes.
+        assert_eq!(
+            quantizer
+                .restore_code(&[0; 2], 1.0, 1.0, &[0; 3], 1.0)
+                .unwrap_err(),
+            rabitq::RabitqError::InvalidCode
+        );
+        assert_eq!(
+            quantizer
+                .restore_code(&[0; 2], 1.0, 1.0, &[0, 0, 0, 0b1100_0000], 1.0)
+                .unwrap_err(),
+            rabitq::RabitqError::InvalidCode
+        );
+        assert_eq!(
+            quantizer
+                .restore_code(&[0; 2], 1.0, 1.0, refine_ok, -1.0)
+                .unwrap_err(),
+            rabitq::RabitqError::InvalidCode
+        );
+        assert_eq!(
+            quantizer
+                .restore_code(&[0; 2], 1.0, 1.0, &[0, 0, 0, 1], 0.0)
+                .unwrap_err(),
+            rabitq::RabitqError::InvalidCode
+        );
+        // The two zero-residual sentinels must agree.
+        assert_eq!(
+            quantizer
+                .restore_code(&[0; 2], 1.0, 0.0, refine_ok, 1.0)
                 .unwrap_err(),
             rabitq::RabitqError::InvalidCode
         );

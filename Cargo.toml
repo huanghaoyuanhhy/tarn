@@ -45,7 +45,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 http-body-util = "0.1"
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 tarn-format-iceberg = { path = "crates/tarn-format-iceberg", features = ["test-fixtures"] }
 tarn-format-parquet = { path = "crates/tarn-format-parquet", features = ["test-fixtures"] }

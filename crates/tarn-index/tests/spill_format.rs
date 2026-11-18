@@ -58,7 +58,30 @@ fn record(cluster: u32, file: u32, row: u32, code: u8) -> SpillRecord {
         physical_row_offset: PhysicalRowOffset::new(row),
         bias: 1.5,
         multiplier: 2.5,
+        refine_scale: 3.5,
+        // D = 5: one signed SQ8 byte per dimension.
+        refine_code: vec![
+            0b0101_0101,
+            0b0000_0001,
+            0b1111_0000,
+            0b1010_1100,
+            0b0000_0111,
+        ],
         code: vec![code],
+    }
+}
+
+/// The exactly-zero residual: both sentinels zero, every code byte zero.
+fn zero_residual_record(cluster: u32, file: u32, row: u32) -> SpillRecord {
+    SpillRecord {
+        global_cluster_id: GlobalClusterId::new(cluster),
+        input_file_id: InputFileId::new(file),
+        physical_row_offset: PhysicalRowOffset::new(row),
+        bias: 0.0,
+        multiplier: 0.0,
+        refine_scale: 0.0,
+        refine_code: vec![0; 5],
+        code: vec![0],
     }
 }
 
@@ -66,7 +89,7 @@ fn build_fixture() -> Vec<u8> {
     let mut writer = SpillWriter::new(Vec::new(), identity(), &files()).unwrap();
     writer.push(&record(4, 0, 10, 0b0001_0101)).unwrap();
     writer.push(&record(5, 2, 20, 0b0000_1010)).unwrap();
-    writer.push(&record(5, 0, 30, 0b0000_0000)).unwrap();
+    writer.push(&zero_residual_record(5, 0, 30)).unwrap();
     let (bytes, _) = writer.finish().unwrap();
     bytes
 }
@@ -98,9 +121,10 @@ fn writer_output_matches_the_committed_fixture() {
 #[test]
 fn committed_fixture_matches_independently_specified_values() {
     let bytes = committed_fixture();
-    // header_len = 108 + 2 * (8 + 22) = 168; record_len = 20 + 1 = 21;
-    // three records; plus the 16-byte trailer.
-    assert_eq!(bytes.len(), 168 + 3 * 21 + 16);
+    // header_len = 108 + 2 * (8 + 22) = 168; record_len = 24 + 1 + 5 = 30
+    // (fixed fields, one coarse byte, five SQ8 refine bytes); three records;
+    // plus the 16-byte trailer.
+    assert_eq!(bytes.len(), 168 + 3 * 30 + 16);
     assert_eq!(&bytes[0..4], b"TSPL");
     assert_eq!(&bytes[4..6], &1u16.to_le_bytes());
     assert_eq!(&bytes[6..8], &[0; 2]);
@@ -115,10 +139,11 @@ fn committed_fixture_matches_independently_specified_values() {
     assert_eq!(&bytes[76..80], &5u32.to_le_bytes());
     assert_eq!(&bytes[80..84], &8u32.to_le_bytes());
     assert_eq!(&bytes[84..88], &2u32.to_le_bytes());
-    assert_eq!(&bytes[88..90], &1u16.to_le_bytes());
+    assert_eq!(&bytes[88..90], &2u16.to_le_bytes());
     assert_eq!(&bytes[90..92], &[0; 2]);
     assert_eq!(bytes[92], 1);
-    assert_eq!(&bytes[93..96], &[0; 3]);
+    assert_eq!(bytes[93], 1);
+    assert_eq!(&bytes[94..96], &[0; 2]);
     assert_eq!(&bytes[96..100], &2u32.to_le_bytes());
     assert_eq!(&bytes[100..108], &[0; 8]);
     // First mapping entry.
@@ -129,21 +154,36 @@ fn committed_fixture_matches_independently_specified_values() {
     assert_eq!(&bytes[138..142], &2u32.to_le_bytes());
     assert_eq!(&bytes[142..146], &22u32.to_le_bytes());
     assert_eq!(&bytes[146..168], b"data/part-0002.parquet");
-    // Record 0: global cluster 4, input file 0, row 10, factors, code.
+    // Record 0: global cluster 4, input file 0, row 10, factors, coarse
+    // code, refine code.
     let r0 = 168;
     assert_eq!(&bytes[r0..r0 + 4], &4u32.to_le_bytes());
     assert_eq!(&bytes[r0 + 4..r0 + 8], &0u32.to_le_bytes());
     assert_eq!(&bytes[r0 + 8..r0 + 12], &10u32.to_le_bytes());
     assert_eq!(&bytes[r0 + 12..r0 + 16], &1.5f32.to_le_bytes());
     assert_eq!(&bytes[r0 + 16..r0 + 20], &2.5f32.to_le_bytes());
-    assert_eq!(bytes[r0 + 20], 0b0001_0101);
-    // Record 2: the exactly-zero residual record.
-    let r2 = 168 + 2 * 21;
+    assert_eq!(&bytes[r0 + 20..r0 + 24], &3.5f32.to_le_bytes());
+    assert_eq!(bytes[r0 + 24], 0b0001_0101);
+    assert_eq!(
+        &bytes[r0 + 25..r0 + 30],
+        &[
+            0b0101_0101,
+            0b0000_0001,
+            0b1111_0000,
+            0b1010_1100,
+            0b0000_0111
+        ]
+    );
+    // Record 2: the exactly-zero residual record — both factors zero and
+    // every code byte zero.
+    let r2 = 168 + 2 * 30;
     assert_eq!(&bytes[r2..r2 + 4], &5u32.to_le_bytes());
-    assert_eq!(&bytes[r2 + 16..r2 + 20], &2.5f32.to_le_bytes());
-    assert_eq!(bytes[r2 + 20], 0);
+    assert_eq!(&bytes[r2 + 12..r2 + 16], &0.0f32.to_le_bytes());
+    assert_eq!(&bytes[r2 + 16..r2 + 20], &0.0f32.to_le_bytes());
+    assert_eq!(&bytes[r2 + 20..r2 + 24], &0.0f32.to_le_bytes());
+    assert_eq!(&bytes[r2 + 24..r2 + 30], &[0; 6]);
     // Trailer.
-    let t = 168 + 3 * 21;
+    let t = 168 + 3 * 30;
     assert_eq!(&bytes[t..t + 4], &3u32.to_le_bytes());
     assert_eq!(
         &bytes[t + 4..t + 8],
@@ -176,15 +216,28 @@ fn reader_parses_the_committed_fixture() {
     assert_eq!(records[0].input_file_id, InputFileId::new(0));
     assert_eq!(records[0].physical_row_offset, PhysicalRowOffset::new(10));
     assert_eq!(records[0].code, &[0b0001_0101]);
+    assert_eq!(records[0].refine_scale, 3.5);
+    assert_eq!(
+        records[0].refine_code,
+        &[
+            0b0101_0101,
+            0b0000_0001,
+            0b1111_0000,
+            0b1010_1100,
+            0b0000_0111
+        ]
+    );
     assert_eq!(records[2].input_file_id, InputFileId::new(0));
     assert_eq!(records[2].code, &[0]);
+    assert_eq!(records[2].refine_scale, 0.0);
+    assert_eq!(records[2].refine_code, &[0; 5]);
 }
 
 #[test]
 fn record_corruption_is_detected() {
     let mut bytes = committed_fixture();
     // Flip the multiplier's sign bit inside record 1.
-    bytes[168 + 21 + 19] ^= 0x80;
+    bytes[168 + 30 + 19] ^= 0x80;
     assert!(matches!(
         SpillReader::open(&bytes, &binding(), &SpillLimits::default()).unwrap_err(),
         tarn_index::spill::SpillError::ChecksumMismatch { .. }
@@ -201,12 +254,25 @@ fn record_corruption_is_detected() {
     // A second record field: record 2's cluster id 5 becomes 8, one past
     // the binding's num_clusters, so the routing invariant fires.
     let mut bytes = committed_fixture();
-    let r2 = 168 + 2 * 21;
+    let r2 = 168 + 2 * 30;
     bytes[r2..r2 + 4].copy_from_slice(&8u32.to_le_bytes());
     resign_spill(&mut bytes);
     assert_eq!(
         SpillReader::open(&bytes, &binding(), &SpillLimits::default()).unwrap_err(),
         tarn_index::spill::SpillError::Invalid("record cluster id out of range")
+    );
+
+    // A refine scale field: record 0's scale sign bit flipped (the top bit
+    // of the f32's last little-endian byte), re-signed, trips the refine
+    // scale invariant.
+    let mut bytes = committed_fixture();
+    bytes[168 + 20 + 3] ^= 0x80;
+    resign_spill(&mut bytes);
+    assert_eq!(
+        SpillReader::open(&bytes, &binding(), &SpillLimits::default()).unwrap_err(),
+        tarn_index::spill::SpillError::Invalid(
+            "record refine scale must be finite and nonnegative"
+        )
     );
 }
 

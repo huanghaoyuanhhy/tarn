@@ -1,3 +1,4 @@
+use tarn_index::plan::refine_code_len_bytes;
 use tarn_index::rabitq::{Metric, RaBitQ, RabitqError};
 
 fn assert_scaled(actual: f32, expected: f64) {
@@ -117,6 +118,175 @@ fn extreme_queries_are_prepared_before_the_score_range_is_known() {
             .unwrap();
         assert_eq!(query.estimate(&zero), Err(RabitqError::NumericOverflow));
     }
+}
+
+/// A deterministic `SplitMix64` stream in the quality harness's shape:
+/// pseudo-random f32 coordinates in [-1, 1).
+struct Random(u64);
+
+impl Random {
+    #[allow(clippy::cast_precision_loss)] // The shifted integer has only 24 bits.
+    fn coordinate(&mut self) -> f32 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut value = self.0;
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^= value >> 31;
+        (value >> 40) as f32 * (2.0 / 16_777_216.0) - 1.0
+    }
+}
+
+/// The SQ8 byte at `dim`, interpreted as i8 — independent of the
+/// quantizer's own decoder.
+fn sq8_value_at(codes: &[u8], dim: usize) -> i8 {
+    i8::from_le_bytes([codes[dim]])
+}
+
+fn squared_distance(left: &[f32], right: &[f32]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| {
+            let delta = f64::from(a) - f64::from(b);
+            delta * delta
+        })
+        .sum()
+}
+
+/// The refine plane's stored invariants and its statistical quality, over
+/// deterministic pseudo-random rows and queries at an odd and an even
+/// dimension:
+///
+/// 1. the code is exactly `refine_code_len_bytes(D)` = `D` bytes, and the
+///    stored scale equals `max|u_d| / 127` recomputed from the residual;
+/// 2. the refine estimate equals the exact squared distance to the row's
+///    dequantized reconstruction `x̂ = c + s·q8`, recomputed independently
+///    from the decoded bytes — the refine stage scores a real vector, not
+///    an estimator value;
+/// 3. over the same row/query pairs, the mean relative error of the refine
+///    estimates against the exact squared distance stays strictly below
+///    the 1-bit coarse estimates' mean — a regression below 1-bit quality
+///    goes red.
+#[test]
+fn refine_codes_hold_the_scale_formula_and_beat_the_one_bit_estimates() {
+    for dimension in [13usize, 64] {
+        let mut random = Random(0x27d4_eb2f_1656_67c5);
+        let centroid: Vec<_> = (0..dimension).map(|_| random.coordinate() * 0.25).collect();
+        let rows = 256usize;
+        let query_count = 16usize;
+        let quantizer = RaBitQ::new(Metric::SquaredL2, centroid.clone()).unwrap();
+        let mut vectors = Vec::with_capacity(rows);
+        let mut codes = Vec::with_capacity(rows);
+        for _ in 0..rows {
+            let radius = 1.0 + 0.25 * random.coordinate();
+            let vector: Vec<_> = centroid
+                .iter()
+                .map(|&center| center + radius * random.coordinate())
+                .collect();
+            codes.push(quantizer.encode(&vector).unwrap());
+            vectors.push(vector);
+        }
+
+        // Per-row structural invariants and the scale formula, recomputed
+        // from the residual.
+        let mut reconstructions = Vec::with_capacity(rows);
+        for (code, vector) in codes.iter().zip(&vectors) {
+            assert_eq!(
+                code.refine_code().len(),
+                usize::try_from(refine_code_len_bytes(
+                    u32::try_from(dimension).expect("dimension fits u32")
+                ))
+                .expect("refine length fits usize")
+            );
+            let scale = f64::from(code.refine_scale());
+            let max_absolute = vector
+                .iter()
+                .zip(&centroid)
+                .map(|(&value, &center)| (f64::from(value) - f64::from(center)).abs())
+                .fold(0.0, f64::max);
+            assert!(
+                (scale - max_absolute / 127.0).abs() <= scale * 1e-6,
+                "refine scale {} vs recomputed {}",
+                code.refine_scale(),
+                max_absolute / 127.0
+            );
+            // The reconstruction the refine stage scores, built
+            // independently from the decoded bytes.
+            let reconstruction: Vec<f64> = (0..dimension)
+                .map(|dim| {
+                    f64::from(centroid[dim])
+                        + scale * f64::from(sq8_value_at(code.refine_code(), dim))
+                })
+                .collect();
+            reconstructions.push(reconstruction);
+        }
+
+        // The statistical gate: same pairs, both scoring paths. The refine
+        // estimate must also equal the exact distance to the
+        // reconstruction it names.
+        let mut coarse_errors = Vec::new();
+        let mut refine_errors = Vec::new();
+        for _ in 0..query_count {
+            let neighbor = &vectors[usize::try_from(
+                random.0 % u64::try_from(rows).expect("row count fits u64"),
+            )
+            .expect("row index fits usize")];
+            let query: Vec<_> = centroid
+                .iter()
+                .zip(neighbor)
+                .map(|(&center, &value)| {
+                    center + 0.8 * (value - center) + 0.2 * random.coordinate()
+                })
+                .collect();
+            let prepared = quantizer.prepare_query(&query).unwrap();
+            for (index, (code, vector)) in codes.iter().zip(&vectors).enumerate() {
+                let exact = squared_distance(&query, vector);
+                if exact == 0.0 {
+                    continue;
+                }
+                let [bias, multiplier] = code.factors();
+                let coarse = f64::from(
+                    prepared
+                        .estimate_code(code.sign_bits(), bias, multiplier)
+                        .unwrap(),
+                );
+                coarse_errors.push((coarse - exact).abs() / exact);
+                let refine = f64::from(
+                    prepared
+                        .estimate_sq8_code(code.refine_code(), code.refine_scale())
+                        .unwrap(),
+                );
+                refine_errors.push((refine - exact).abs() / exact);
+                let to_reconstruction = squared_distance_f64(&query, &reconstructions[index]);
+                assert!(
+                    (refine - to_reconstruction).abs() <= to_reconstruction.abs() * 1e-5 + 1e-9,
+                    "refine estimate {refine} vs the exact distance to its own \
+                     reconstruction {to_reconstruction}"
+                );
+            }
+        }
+        let mean = |errors: &[f64]| {
+            errors.iter().sum::<f64>()
+                / f64::from(u32::try_from(errors.len()).expect("error count fits u32"))
+        };
+        let mean_coarse = mean(&coarse_errors);
+        let mean_refine = mean(&refine_errors);
+        assert!(
+            mean_refine < mean_coarse,
+            "dimension {dimension}: mean refine relative error {mean_refine} must stay \
+             below the coarse mean {mean_coarse}"
+        );
+    }
+}
+
+/// [`squared_distance`] over f64 reconstructions.
+fn squared_distance_f64(left: &[f32], right: &[f64]) -> f64 {
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| {
+            let delta = f64::from(a) - b;
+            delta * delta
+        })
+        .sum()
 }
 
 #[test]

@@ -47,11 +47,12 @@ use tarn_index::identity::{
     IndexGeneration, LocalClusterId, LocalFileId, PhysicalRowOffset, PlanId, SegmentId,
     SegmentOrdinal, TrainingId,
 };
+use tarn_index::plan::refine_code_len_bytes;
 use tarn_index::routing::ClusterRouting;
 use tarn_index::spill::{SpillBinding, SpillLimits, SpillReader, record_len};
 use tarn_index::tidx::records::{
     ChunkDirEntry, ChunkRowSpec, ClusterDirEntry, FileManifest, ManifestFile, VectorConfig,
-    chunk_payload_len,
+    chunk_payload_len, refine_region_len,
 };
 use tarn_index::tidx::verify::{FooterCatalog, TailEnvelope, parse_footer, parse_tail};
 use tarn_index::tidx::writer::{EncodedChunk, SegmentSpec, SegmentWriter, WriterLimits};
@@ -74,8 +75,9 @@ const RUN_MAGIC: [u8; 4] = *b"TRUN";
 /// Local sorted-run header: magic, version, `record_len`, count, dimension.
 const RUN_HEADER_LEN: usize = 16;
 /// Fixed part of a run record, before the code bytes — the spill record's
-/// layout without its header fields.
-const RUN_RECORD_FIXED_LEN: usize = 20;
+/// layout without its header fields: the three locator words and the three
+/// f32 factors.
+const RUN_RECORD_FIXED_LEN: usize = 24;
 
 /// Prefix holding one ordinal's completion records; recovery lists it to
 /// discover the attempts that ran.
@@ -202,11 +204,16 @@ impl ReduceBudget {
             return Err("check_every_parts must be positive".to_owned());
         }
         let one_row = chunk_payload_len(1, plan.dimension)
-            .map_err(|err| format!("the plan's dimension cannot form a chunk: {err}"))?;
+            .map_err(|err| format!("the plan's dimension cannot form a chunk: {err}"))?
+            .checked_add(
+                refine_extent_len(1, plan.dimension)
+                    .ok_or_else(|| "one chunk's refine extent overflows".to_owned())?,
+            )
+            .ok_or_else(|| "one chunk's coarse payload plus refine extent overflows".to_owned())?;
         if plan.config.chunk_payload_target_bytes < one_row {
             return Err(format!(
                 "chunk_payload_target_bytes ({}) cannot hold one chunk's fixed layout \
-                 ({one_row} bytes)",
+                 plus its aligned refine extent ({one_row} bytes)",
                 plan.config.chunk_payload_target_bytes
             ));
         }
@@ -902,7 +909,9 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
                     physical_row_offset: record.physical_row_offset.get(),
                     bias: record.bias,
                     multiplier: record.multiplier,
+                    refine_scale: record.refine_scale,
                     code: record.code.to_vec(),
+                    refine_code: record.refine_code.to_vec(),
                 })?;
             }
             formation.parts_read += 1;
@@ -928,7 +937,6 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
                 .map_err(|err| StageStop::Failed(format!("frozen routing is invalid: {err}")))?;
         let start = cluster_routing.interval_start(self.ordinal);
         let interval_len = cluster_routing.interval_len(self.ordinal);
-        let dimension = usize::try_from(self.plan.dimension).expect("dimension fits usize");
 
         // Segment-local file ids: contributing files ascending; the rank is
         // the locator's file_id. Fixed before the first chunk is written.
@@ -979,22 +987,6 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
             routing: cluster_routing,
             segment_ordinal: self.ordinal,
             files: manifest_files,
-            rotation: self.training.rotation().to_vec(),
-            centroids: {
-                let centroids = self.training.centroids();
-                let first = usize::try_from(start).expect("cluster id fits usize") * dimension;
-                let last = usize::try_from(start + interval_len).expect("cluster id fits usize")
-                    * dimension;
-                centroids
-                    .get(first..last)
-                    .ok_or_else(|| {
-                        StageStop::Failed(
-                            "frozen centroid table does not cover the ordinal's interval"
-                                .to_owned(),
-                        )
-                    })?
-                    .to_vec()
-            },
         };
         let path = dir.join("segment.tidx");
         let file = std::fs::File::create(&path).map_err(|err| {
@@ -1073,6 +1065,8 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
                 code: record.code,
                 bias: record.bias,
                 multiplier: record.multiplier,
+                refine_code: record.refine_code,
+                refine_scale: record.refine_scale,
                 file_id: LocalFileId::new(rank),
                 physical_row_offset: PhysicalRowOffset::new(record.physical_row_offset),
             });
@@ -1320,7 +1314,8 @@ impl RunFormation {
         Self {
             dir: dir.to_path_buf(),
             dimension,
-            record_bytes: u64::from(record_len(dimension)),
+            record_bytes: u64::try_from(run_record_len(dimension))
+                .expect("run record length fits u64"),
             max_run_bytes,
             write_buffer_bytes,
             buffer: Vec::new(),
@@ -1397,9 +1392,10 @@ struct RunMeta {
     dimension: u32,
 }
 
-/// One record of a local sorted run: the spill record's fields. Ordered by
-/// the source-row identity — `(cluster, input_file_id, physical_row_offset)`
-/// — which is the merge order the chunk assembly consumes.
+/// One record of a local sorted run: the spill record's fields, the refine
+/// factor and packed refine codes included. Ordered by the source-row
+/// identity — `(cluster, input_file_id, physical_row_offset)` — which is
+/// the merge order the chunk assembly consumes.
 #[derive(Clone, Debug)]
 struct RunRecord {
     cluster: u32,
@@ -1407,7 +1403,9 @@ struct RunRecord {
     physical_row_offset: u32,
     bias: f32,
     multiplier: f32,
+    refine_scale: f32,
     code: Vec<u8>,
+    refine_code: Vec<u8>,
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -1427,13 +1425,20 @@ impl RunRecord {
     }
 }
 
+/// One run record's full length for `dimension`: the fixed fields plus the
+/// coarse and packed refine code bytes — the spill record's payload layout.
+fn run_record_len(dimension: u32) -> usize {
+    RUN_RECORD_FIXED_LEN
+        + usize::try_from(dimension.div_ceil(8)).expect("code length fits usize")
+        + usize::try_from(refine_code_len_bytes(dimension)).expect("refine code length fits usize")
+}
+
 fn write_run_header<W: Write>(writer: &mut W, count: usize, dimension: u32) -> std::io::Result<()> {
     let count = u32::try_from(count)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "run count overflow"))?;
-    let record_len = u16::try_from(
-        RUN_RECORD_FIXED_LEN + usize::try_from(dimension.div_ceil(8)).expect("code length fits"),
-    )
-    .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "record length overflow"))?;
+    let record_len = u16::try_from(run_record_len(dimension)).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "record length overflow")
+    })?;
     let mut header = Vec::with_capacity(RUN_HEADER_LEN);
     header.extend_from_slice(&RUN_MAGIC);
     header.extend_from_slice(&1u16.to_le_bytes());
@@ -1445,13 +1450,16 @@ fn write_run_header<W: Write>(writer: &mut W, count: usize, dimension: u32) -> s
 }
 
 fn write_run_record<W: Write>(writer: &mut W, record: &RunRecord) -> std::io::Result<()> {
-    let mut row = Vec::with_capacity(RUN_RECORD_FIXED_LEN + record.code.len());
+    let mut row =
+        Vec::with_capacity(RUN_RECORD_FIXED_LEN + record.code.len() + record.refine_code.len());
     row.extend_from_slice(&record.cluster.to_le_bytes());
     row.extend_from_slice(&record.input_file_id.to_le_bytes());
     row.extend_from_slice(&record.physical_row_offset.to_le_bytes());
     row.extend_from_slice(&record.bias.to_le_bytes());
     row.extend_from_slice(&record.multiplier.to_le_bytes());
+    row.extend_from_slice(&record.refine_scale.to_le_bytes());
     row.extend_from_slice(&record.code);
+    row.extend_from_slice(&record.refine_code);
     writer.write_all(&row)
 }
 
@@ -1460,6 +1468,7 @@ struct RunReader {
     inner: BufReader<std::fs::File>,
     record_len: usize,
     code_len: usize,
+    refine_code_len: usize,
     remaining: u32,
     head: Option<RunRecord>,
 }
@@ -1488,8 +1497,7 @@ impl RunReader {
             ));
         }
         let record_len = usize::from(u16::from_le_bytes(header[6..8].try_into().expect("hdr")));
-        let expected = RUN_RECORD_FIXED_LEN
-            + usize::try_from(meta.dimension.div_ceil(8)).expect("code length fits usize");
+        let expected = run_record_len(meta.dimension);
         if record_len != expected {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -1504,10 +1512,13 @@ impl RunReader {
             ));
         }
         let code_len = usize::try_from(dimension.div_ceil(8)).expect("code length fits usize");
+        let refine_code_len =
+            usize::try_from(refine_code_len_bytes(dimension)).expect("refine length fits usize");
         Ok(Self {
             inner,
             record_len,
             code_len,
+            refine_code_len,
             remaining: u32::from_le_bytes(header[8..12].try_into().expect("run header")),
             head: None,
         })
@@ -1524,13 +1535,16 @@ impl RunReader {
         }
         let mut row = vec![0u8; self.record_len];
         self.inner.read_exact(&mut row)?;
+        let code_end = RUN_RECORD_FIXED_LEN + self.code_len;
         self.head = Some(RunRecord {
             cluster: u32::from_le_bytes(row[0..4].try_into().expect("run record")),
             input_file_id: u32::from_le_bytes(row[4..8].try_into().expect("run record")),
             physical_row_offset: u32::from_le_bytes(row[8..12].try_into().expect("run record")),
             bias: f32::from_le_bytes(row[12..16].try_into().expect("run record")),
             multiplier: f32::from_le_bytes(row[16..20].try_into().expect("run record")),
-            code: row[RUN_RECORD_FIXED_LEN..RUN_RECORD_FIXED_LEN + self.code_len].to_vec(),
+            refine_scale: f32::from_le_bytes(row[20..24].try_into().expect("run record")),
+            code: row[RUN_RECORD_FIXED_LEN..code_end].to_vec(),
+            refine_code: row[code_end..code_end + self.refine_code_len].to_vec(),
         });
         self.remaining -= 1;
         Ok(true)
@@ -1582,14 +1596,28 @@ impl RunMerger {
     }
 }
 
-/// The largest chunk row count whose payload stays within `target`. At
-/// least one: a single-row chunk is always representable (the budget
-/// validation pins `chunk_payload_target_bytes` above one row's layout).
+/// One chunk's on-disk refine extent: the derived region length aligned up
+/// to the chunk alignment the writer stores it under. The writer limits
+/// each of the two extents separately, so the chunk accounting must count
+/// the aligned extent, not the bare region.
+fn refine_extent_len(row_count: u32, dimension: u32) -> Option<u64> {
+    refine_region_len(row_count, dimension)
+        .div_ceil(CHUNK_ALIGN)
+        .checked_mul(CHUNK_ALIGN)
+}
+
+/// The largest chunk row count whose coarse payload plus aligned refine
+/// extent stays within `target`. At least one: a single-row chunk is
+/// always representable (the budget validation pins
+/// `chunk_payload_target_bytes` above one row's coarse-plus-refine layout).
 fn max_rows_per_chunk(target: u64, dimension: u32) -> usize {
     let mut rows = 1usize;
     while let Ok(next) = u32::try_from(rows + 1) {
-        match chunk_payload_len(next, dimension) {
-            Ok(len) if len <= target => rows += 1,
+        match chunk_payload_len(next, dimension)
+            .ok()
+            .and_then(|len| len.checked_add(refine_extent_len(next, dimension)?))
+        {
+            Some(total) if total <= target => rows += 1,
             _ => break,
         }
     }
@@ -2114,7 +2142,9 @@ mod tests {
                     physical_row_offset: PhysicalRowOffset::new(record.row),
                     bias: record.bias,
                     multiplier: record.multiplier,
+                    refine_scale: record.refine_scale,
                     code: record.code.clone(),
+                    refine_code: record.refine_code.clone(),
                 })
                 .unwrap();
         }
@@ -2148,6 +2178,34 @@ mod tests {
         bias: f32,
         multiplier: f32,
         code: Vec<u8>,
+        refine_scale: f32,
+        refine_code: Vec<u8>,
+    }
+
+    impl SpillRecordShape {
+        /// A synthetic nonzero-residual record for `dimension`: zero code
+        /// bytes at the exact code lengths and a nonzero refine factor, which
+        /// the spill and row invariants accept (only the zero sentinel pins
+        /// the all-zero code bytes).
+        fn fixture(cluster: u32, file: u32, row: u32, dimension: u32) -> Self {
+            Self {
+                cluster,
+                file,
+                row,
+                bias: 1.5,
+                multiplier: 2.5,
+                code: vec![
+                    0u8;
+                    usize::try_from(dimension.div_ceil(8)).expect("code length fits usize")
+                ],
+                refine_scale: 3.5,
+                refine_code: vec![
+                    0u8;
+                    usize::try_from(refine_code_len_bytes(dimension))
+                        .expect("refine code length fits usize")
+                ],
+            }
+        }
     }
 
     /// A synchronous executor shim: the worker is async but these tests run
@@ -2167,20 +2225,12 @@ mod tests {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let ordinal = 0u32;
         let cluster_routing =
             ClusterRouting::new(routing.num_clusters, routing.num_segments).unwrap();
         let start = cluster_routing.interval_start(ordinal);
         let rows: Vec<SpillRecordShape> = (0..4u32)
-            .map(|row| SpillRecordShape {
-                cluster: start,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(start, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, ordinal, 0, &rows).await;
         let record = crate::map::MapTaskRecord {
@@ -2431,19 +2481,10 @@ mod tests {
     async fn records_excluded_by_fallback_produce_an_explicit_empty_result() {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
-        let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
-        // The part carries only file 0's records, but the accepted manifest
+        let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap(); // The part carries only file 0's records, but the accepted manifest
         // excludes file 0 (whole-file fallback): nothing may contribute.
         let rows: Vec<SpillRecordShape> = (0..3u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
         let record = crate::map::MapTaskRecord {
@@ -2499,16 +2540,8 @@ mod tests {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let rows: Vec<SpillRecordShape> = (0..2u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
         let record = |spills: Vec<SpillDescriptor>, attempt: u32| crate::map::MapTaskRecord {
@@ -2620,15 +2653,7 @@ mod tests {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
-        let row = |row: u32| SpillRecordShape {
-            cluster: 0,
-            file: 0,
-            row,
-            bias: 1.5,
-            multiplier: 2.5,
-            code: vec![0u8; code_len],
-        };
+        let row = |row: u32| SpillRecordShape::fixture(0, 0, row, plan.dimension);
         // Two parts of the same attempt carry the same source row.
         let part0 = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &[row(0), row(3)]).await;
         let part1 = write_spill(&store, &plan, &training_id, 0, 1, 0, 1, &[row(1), row(3)]).await;
@@ -2680,31 +2705,16 @@ mod tests {
         let plan = plan(2, 3);
         let (training, training_id, routing) = trained(&plan, 12);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let record_len = usize::try_from(tarn_index::spill::record_len(plan.dimension)).unwrap();
         // Two parts, one-record runs, fan-in two: run formation spills after
         // every record and the merge passes collapse the runs pairwise.
         // Each part feeds one file's rows so every locator stays inside the
         // plan's pinned row counts.
         let part0: Vec<SpillRecordShape> = (0..6u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 0, row, plan.dimension))
             .collect();
         let part1: Vec<SpillRecordShape> = (0..6u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 1,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 1, row, plan.dimension))
             .collect();
         let spill0 = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &part0).await;
         let spill1 = write_spill(&store, &plan, &training_id, 0, 1, 0, 1, &part1).await;
@@ -2777,16 +2787,8 @@ mod tests {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let rows: Vec<SpillRecordShape> = (0..4u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
         let record = crate::map::MapTaskRecord {
@@ -2808,8 +2810,12 @@ mod tests {
         };
         let manifest = freeze_manifest(&plan, &training_id, routing, &record);
         // The chunk target lives in the plan config; shrink it to exactly
-        // one row's layout so every chunk holds a single row.
-        let one_row = tarn_index::tidx::records::chunk_payload_len(1, plan.dimension).unwrap();
+        // one row's coarse payload plus aligned refine extent so every chunk
+        // holds a single row.
+        let one_row = tarn_index::tidx::records::chunk_payload_len(1, plan.dimension).unwrap()
+            + tarn_index::tidx::records::refine_region_len(1, plan.dimension)
+                .div_ceil(tarn_index::tidx::CHUNK_ALIGN)
+                * tarn_index::tidx::CHUNK_ALIGN;
         let mut small_plan = plan.clone();
         small_plan.config.chunk_payload_target_bytes = one_row;
         let budget = test_budget();
@@ -2860,16 +2866,8 @@ mod tests {
         let plan = plan(1, 3);
         let (training, training_id, routing) = trained(&plan, 8);
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let rows: Vec<SpillRecordShape> = (0..2u32)
-            .map(|row| SpillRecordShape {
-                cluster: 0,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(0, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
         let record = crate::map::MapTaskRecord {
@@ -2944,7 +2942,6 @@ mod tests {
         let (training, training_id, routing) = trained(&plan, 16);
         assert_eq!(routing.num_clusters, 8, "the fixture freezes K=8");
         let store = ObjectStore::from_source_spec(&tarn_core::source::SourceSpec::Ram).unwrap();
-        let code_len = usize::try_from(plan.dimension.div_ceil(8)).unwrap();
         let cluster_routing =
             ClusterRouting::new(routing.num_clusters, routing.num_segments).unwrap();
         let start = cluster_routing.interval_start(0);
@@ -2954,14 +2951,7 @@ mod tests {
             "the fixture's ordinal owns several clusters"
         );
         let rows: Vec<SpillRecordShape> = (0..2u32)
-            .map(|row| SpillRecordShape {
-                cluster: start,
-                file: 0,
-                row,
-                bias: 1.5,
-                multiplier: 2.5,
-                code: vec![0u8; code_len],
-            })
+            .map(|row| SpillRecordShape::fixture(start, 0, row, plan.dimension))
             .collect();
         let spill = write_spill(&store, &plan, &training_id, 0, 1, 0, 0, &rows).await;
         let record = crate::map::MapTaskRecord {

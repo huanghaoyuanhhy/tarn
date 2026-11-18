@@ -163,9 +163,21 @@ fn reader_parses_the_committed_fixture_and_restores_contexts() {
             encoded.sign_bits(),
             encoded.factors()[0],
             encoded.factors()[1],
+            encoded.refine_code(),
+            encoded.refine_scale(),
         )
         .unwrap();
     assert_eq!(prepared.estimate(&restored).unwrap(), direct);
+    // The refine plane scores identically through the same restored bytes.
+    let direct_refine = prepared
+        .estimate_sq8_code(encoded.refine_code(), encoded.refine_scale())
+        .unwrap();
+    assert_eq!(
+        prepared
+            .estimate_sq8_code(restored.refine_code(), restored.refine_scale())
+            .unwrap(),
+        direct_refine
+    );
 
     // The same bytes attached to another context are rejected, even for the
     // same cluster of the same artifact.

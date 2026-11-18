@@ -1454,6 +1454,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // the fixture is part of the proof
     async fn an_explicit_empty_output_with_indexed_spills_is_refused() {
         let plan = plan();
         let training_id = uuid::Uuid::new_v4().to_string();
@@ -1491,6 +1492,9 @@ mod tests {
                     physical_row_offset: PhysicalRowOffset::new(offset),
                     bias: 1.5,
                     multiplier: 2.5,
+                    // Dimension 3: one signed SQ8 byte per dimension.
+                    refine_scale: 3.5,
+                    refine_code: vec![0u8; 3],
                     code: vec![0u8; 1],
                 })
                 .unwrap();

@@ -16,18 +16,22 @@
 //!    header/directory agreement and every row's invariants, and returns
 //!    a borrowed view scoring consumes without per-row copies.
 //!
-//! The Centroids and Transform sections stay unread on this path: scoring
-//! restores the quantizer context from the shared training artifact, whose
-//! identity the query checks against the segment's [`VectorConfig`] before
-//! trusting any payload (search design §14.2).
+//! Scoring context comes from the shared training artifact, whose identity
+//! the query checks against the segment's [`VectorConfig`] before trusting
+//! any payload (search design §14.2) — the segment object itself carries
+//! no centroids or rotation.
 
 use std::collections::BTreeMap;
 
 use crate::crc32c::crc32c;
+use crate::plan::refine_code_len_bytes;
 
 use super::reader::{ReadLimits, SegmentIdentity};
 use super::reader::{parse_chunk_directory, parse_cluster_directory, validate_topology};
-use super::records::{ChunkDirEntry, ChunkRowRef, ClusterDirEntry, FileManifest, VectorConfig};
+use super::records::{
+    ChunkDirEntry, ChunkRowRef, ClusterDirEntry, FileManifest, RefineRowRef, VectorConfig,
+    refine_region_len, validate_refine_row,
+};
 use super::verify::{FooterCatalog, parse_footer, parse_tail};
 use super::{SectionKind, TidxError};
 
@@ -295,6 +299,112 @@ pub fn chunk_rows<'a>(
     })
 }
 
+/// A validated borrowed view of one chunk's refine block: the signed SQ8
+/// codes and the refine scales, read straight out of the fetched bytes.
+#[derive(Clone, Copy, Debug)]
+pub struct RefineRows<'a> {
+    codes: &'a [u8],
+    factors: &'a [u8],
+    code_len: usize,
+    row_count: u32,
+}
+
+impl<'a> RefineRows<'a> {
+    /// The number of validated rows.
+    #[must_use]
+    pub fn row_count(&self) -> usize {
+        usize::try_from(self.row_count).unwrap_or(0)
+    }
+
+    /// Row `index`'s validated refine code bytes and factor, borrowed from
+    /// the refine block. `None` past the row count.
+    ///
+    /// # Panics
+    /// Never: every fixed-size slice is length-checked, and `None` covers
+    /// an out-of-range index.
+    #[must_use]
+    pub fn row(&self, index: usize) -> Option<RefineRowRef<'a>> {
+        if index >= self.row_count() {
+            return None;
+        }
+        let code_start = index.checked_mul(self.code_len)?;
+        let refine_code = self.codes.get(code_start..code_start + self.code_len)?;
+        let factor_start = index.checked_mul(4)?;
+        let factor = self.factors.get(factor_start..factor_start + 4)?;
+        Some(RefineRowRef {
+            refine_code,
+            refine_scale: f32::from_le_bytes(factor.try_into().expect("4-byte slice")),
+        })
+    }
+}
+
+/// Validate one fetched refine block against its directory entry: CRC32C
+/// over the derived region length and every row's refine invariants. The
+/// coarse block's sentinel agreement was validated at publish; each block
+/// re-checks its own invariants here.
+///
+/// # Panics
+/// Never: the per-row validation walks indices inside the view's own
+/// row count.
+///
+/// # Errors
+/// A length, checksum, limit or row-invariant violation.
+pub fn chunk_refine_rows<'a>(
+    refine: &'a [u8],
+    entry: &ChunkDirEntry,
+    catalog: &SegmentCatalog,
+    limits: &ReadLimits,
+) -> Result<RefineRows<'a>, TidxError> {
+    let declared = refine_region_len(entry.row_count, catalog.config.dimension);
+    if declared > limits.max_chunk_payload_bytes {
+        return Err(TidxError::Limit(format!(
+            "chunk refine block {declared} exceeds the limit {}",
+            limits.max_chunk_payload_bytes
+        )));
+    }
+    let declared_len =
+        usize::try_from(declared).map_err(|_| TidxError::Overflow("refine length"))?;
+    if refine.len() != declared_len {
+        return Err(TidxError::Truncated(format!(
+            "chunk {} fetched a {}-byte refine block, its entry derives {declared_len}",
+            entry.chunk_id,
+            refine.len()
+        )));
+    }
+    let computed = crc32c(refine);
+    if computed != entry.refine_crc32c {
+        return Err(TidxError::Checksum {
+            location: "chunk refine block",
+            stored: entry.refine_crc32c,
+            computed,
+        });
+    }
+    let code_len = usize::try_from(refine_code_len_bytes(catalog.config.dimension))
+        .map_err(|_| TidxError::Overflow("refine code length"))?;
+    let codes_span = usize::try_from(u64::from(entry.row_count))
+        .map_err(|_| TidxError::Overflow("row count"))?
+        .checked_mul(code_len)
+        .ok_or(TidxError::Overflow("refine codes length"))?;
+    if codes_span > refine.len() {
+        return Err(TidxError::Corrupt(
+            "refine block shorter than its codes span".to_owned(),
+        ));
+    }
+    let view = RefineRows {
+        codes: &refine[..codes_span],
+        factors: &refine[codes_span..],
+        code_len,
+        row_count: entry.row_count,
+    };
+    for index in 0..view.row_count() {
+        validate_refine_row(
+            view.row(index).expect("row in range"),
+            catalog.config.dimension,
+        )?;
+    }
+    Ok(view)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -327,8 +437,6 @@ mod tests {
                 physical_row_count: 6,
                 sequence_number: 3,
             }],
-            rotation: vec![0.25; 100],
-            centroids: vec![0.5; 2 * 10],
         }
     }
 
@@ -337,6 +445,9 @@ mod tests {
             code: vec![0b0101_0101, 0b0000_0011],
             bias: 1.5,
             multiplier: 2.5,
+            // Dimension 10: one signed SQ8 byte per dimension.
+            refine_code: vec![0b0101_1010; 10],
+            refine_scale: 3.5,
             file_id: LocalFileId::new(0),
             physical_row_offset: PhysicalRowOffset::new(
                 u32::try_from(index).expect("row count fits u32"),

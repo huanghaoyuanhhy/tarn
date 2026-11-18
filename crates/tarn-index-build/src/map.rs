@@ -964,7 +964,9 @@ impl<'a> Encoder<'a> {
             physical_row_offset: PhysicalRowOffset::new(physical),
             bias,
             multiplier,
+            refine_scale: encoded.refine_scale(),
             code: encoded.sign_bits().to_vec(),
+            refine_code: encoded.refine_code().to_vec(),
         }))
     }
 

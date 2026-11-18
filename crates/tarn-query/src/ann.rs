@@ -1,7 +1,7 @@
 //! The ANN access path (search design §14): published-index validation,
-//! candidate generation over the bounded TIDX reader, original-vector
-//! rerank, the exact supplement scan over `scan_files`, and the
-//! request-level fallback.
+//! candidate generation over the bounded TIDX reader's coarse 1-bit codes,
+//! SQ8 refine re-scoring over the chunks' refine blocks, the exact supplement
+//! scan over `scan_files`, and the request-level fallback.
 //!
 //! Crate boundaries: this module consumes `tarn-index`'s shared vocabulary
 //! (meta binding, training artifact, `RaBitQ`, the bounded segment reader)
@@ -29,6 +29,7 @@ use tarn_index::preprocess::{self, Unencodable};
 use tarn_index::routing::ClusterRouting;
 use tarn_index::tidx::bounded::{self, SegmentCatalog};
 use tarn_index::tidx::reader::{ReadLimits, SegmentIdentity};
+use tarn_index::tidx::records::{RefineRowRef, refine_region_len};
 use tarn_index::tidx::verify::parse_tail;
 use tarn_index::training::{Training, TrainingLimits};
 use uuid::Uuid;
@@ -339,19 +340,31 @@ pub(crate) struct SegmentProgress {
 /// One retained candidate of the generation phase, already resolved to the
 /// fixed snapshot's identity (search design §14.4): the approximate score
 /// is internal-only, the locator is the source file's own index and its
-/// absolute physical row.
-#[derive(Clone, Copy, Debug)]
+/// absolute physical row. The refine block data rides along, captured when
+/// the candidate entered the bounded heap, so the refine stage re-scores
+/// it without touching the source files (search design §14.5).
+#[derive(Clone, Debug)]
 pub(crate) struct AnnCandidate {
     pub internal_score: f32,
     pub global_cluster: u32,
     pub file_idx: usize,
     pub row: usize,
+    pub refine: RefineCode,
+}
+
+/// One candidate row's refine block data: the signed SQ8 code bytes and the
+/// per-vector scale — everything
+/// [`tarn_index::rabitq::PreparedQuery::estimate_sq8_code`] scores.
+#[derive(Clone, Debug)]
+pub(crate) struct RefineCode {
+    pub code: Box<[u8]>,
+    pub scale: f32,
 }
 
 /// Heap entry ordering: a higher approximate score is better; an equal
 /// score keeps the smaller `(global cluster, file, row)` — completion
 /// order and chunk splitting never decide (search design §12).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Scored {
     score: f32,
     candidate: AnnCandidate,
@@ -405,22 +418,35 @@ impl CandidateHeap {
         }
     }
 
-    fn offer(&mut self, candidate: AnnCandidate) {
+    /// Offer one scored row with its refine block view. The refine data is
+    /// cloned into the candidate only when the heap actually admits it —
+    /// rejected rows cost no copies.
+    fn offer(&mut self, candidate: AnnCandidate, refine: RefineRowRef<'_>) {
         if self.capacity == 0 {
             return;
         }
-        let scored = Scored {
+        if self.heap.len() >= self.capacity {
+            let Some(Reverse(worst)) = self.heap.peek() else {
+                return;
+            };
+            let scored = Scored {
+                score: candidate.internal_score,
+                candidate: candidate.clone(),
+            };
+            if scored <= *worst {
+                return;
+            }
+            self.heap.pop();
+        }
+        let mut candidate = candidate;
+        candidate.refine = RefineCode {
+            code: refine.refine_code.into(),
+            scale: refine.refine_scale,
+        };
+        self.heap.push(Reverse(Scored {
             score: candidate.internal_score,
             candidate,
-        };
-        if self.heap.len() < self.capacity {
-            self.heap.push(Reverse(scored));
-        } else if let Some(Reverse(worst)) = self.heap.peek()
-            && scored > *worst
-        {
-            self.heap.pop();
-            self.heap.push(Reverse(scored));
-        }
+        }));
     }
 
     fn into_sorted(self) -> Vec<AnnCandidate> {
@@ -432,11 +458,11 @@ impl CandidateHeap {
         candidates.sort_by(|a, b| {
             let a = Scored {
                 score: a.internal_score,
-                candidate: *a,
+                candidate: a.clone(),
             };
             let b = Scored {
                 score: b.internal_score,
-                candidate: *b,
+                candidate: b.clone(),
             };
             b.cmp(&a)
         });
@@ -619,6 +645,15 @@ pub(crate) async fn score_segment<I: IndexSource>(
                 .map_err(|err| err.to_string())?;
             let rows = bounded::chunk_rows(&payload, entry, &directory, limits)
                 .map_err(|err| err.to_string())?;
+            // The chunk's refine block: a second 4096-aligned extent whose
+            // length derives from the row count and dimension. A fault here
+            // is an index fault like any other.
+            let refine_len = refine_region_len(entry.row_count, config.dimension);
+            let refine_block = read_range(entry.refine_offset, entry.refine_offset + refine_len)
+                .await
+                .map_err(|err| err.to_string())?;
+            let refine_rows = bounded::chunk_refine_rows(&refine_block, entry, &directory, limits)
+                .map_err(|err| err.to_string())?;
             progress.chunks_read += 1;
             for index in 0..rows.row_count() {
                 let row = rows.row(index).expect("validated row in range");
@@ -652,13 +687,22 @@ pub(crate) async fn score_segment<I: IndexSource>(
                     IndexMetric::SquaredL2 => -estimate,
                     IndexMetric::InnerProduct => estimate,
                 };
-                heap.offer(AnnCandidate {
-                    internal_score,
-                    global_cluster: *cluster,
-                    file_idx,
-                    row: usize::try_from(row.physical_row_offset.get())
-                        .map_err(|_| "physical row overflow".to_owned())?,
-                });
+                heap.offer(
+                    AnnCandidate {
+                        internal_score,
+                        global_cluster: *cluster,
+                        file_idx,
+                        row: usize::try_from(row.physical_row_offset.get())
+                            .map_err(|_| "physical row overflow".to_owned())?,
+                        refine: RefineCode {
+                            code: Box::default(),
+                            scale: 0.0,
+                        },
+                    },
+                    refine_rows
+                        .row(index)
+                        .expect("validated refine row in range"),
+                );
             }
         }
     }
@@ -762,32 +806,57 @@ pub(crate) fn select_clusters(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tarn_index::tidx::records::RefineRowRef;
 
-    /// The candidate heap keeps at most `R` entries, best first, and never
-    /// decides ties by insertion order: equal-score candidates keep the
-    /// smaller locator.
-    #[test]
-    fn candidate_heap_keeps_a_bounded_deterministic_set() {
-        let candidate = |score: f32, cluster: u32, file: usize, row: usize| AnnCandidate {
+    /// A heap-offer helper: the refine row view carries a distinguishable
+    /// scale so an admitted candidate's capture can be asserted.
+    fn refine_view(scale: f32) -> RefineRowRef<'static> {
+        RefineRowRef {
+            refine_code: Box::leak(Box::new([0u8; 4])),
+            refine_scale: scale,
+        }
+    }
+
+    fn candidate(score: f32, cluster: u32, file: usize, row: usize) -> AnnCandidate {
+        AnnCandidate {
             internal_score: score,
             global_cluster: cluster,
             file_idx: file,
             row,
-        };
+            refine: RefineCode {
+                code: Box::default(),
+                scale: 0.0,
+            },
+        }
+    }
+
+    /// The candidate heap keeps at most `R` entries, best first, and never
+    /// decides ties by insertion order: equal-score candidates keep the
+    /// smaller locator. Admitted candidates capture their refine row.
+    #[test]
+    fn candidate_heap_keeps_a_bounded_deterministic_set() {
         let mut heap = CandidateHeap::new(3);
-        heap.offer(candidate(1.0, 0, 0, 0));
-        heap.offer(candidate(5.0, 0, 0, 1));
-        heap.offer(candidate(5.0, 0, 0, 2));
-        heap.offer(candidate(3.0, 0, 0, 3));
-        heap.offer(candidate(5.0, 0, 0, 4));
-        let kept: Vec<(f32, usize)> = heap
+        heap.offer(candidate(1.0, 0, 0, 0), refine_view(10.0));
+        heap.offer(candidate(5.0, 0, 0, 1), refine_view(11.0));
+        heap.offer(candidate(5.0, 0, 0, 2), refine_view(12.0));
+        heap.offer(candidate(3.0, 0, 0, 3), refine_view(13.0));
+        heap.offer(candidate(5.0, 0, 0, 4), refine_view(14.0));
+        let kept: Vec<(f32, usize, f32)> = heap
             .into_sorted()
             .into_iter()
-            .map(|candidate| (candidate.internal_score, candidate.row))
+            .map(|candidate| {
+                (
+                    candidate.internal_score,
+                    candidate.row,
+                    candidate.refine.scale,
+                )
+            })
             .collect();
         // The best scores win; among the equal 5.0s the smaller locators
         // survive (rows 1 and 2), and row 4 legitimately beats row 3.
-        assert_eq!(kept, vec![(5.0, 1), (5.0, 2), (5.0, 4)]);
+        // Each survivor captured its own refine scale — rejected rows copy
+        // nothing.
+        assert_eq!(kept, vec![(5.0, 1, 11.0), (5.0, 2, 12.0), (5.0, 4, 14.0)]);
     }
 
     /// The retained set is a function of the candidate multiset, not of
@@ -795,12 +864,6 @@ mod tests {
     /// not decide which rows survive truncation (search design 12).
     #[test]
     fn candidate_truncation_is_order_independent() {
-        let candidate = |score: f32, cluster: u32, file: usize, row: usize| AnnCandidate {
-            internal_score: score,
-            global_cluster: cluster,
-            file_idx: file,
-            row,
-        };
         let multiset = [
             (5.0_f32, 0_u32, 0_usize, 1_usize),
             (5.0, 0, 0, 2),
@@ -810,11 +873,11 @@ mod tests {
         ];
         let mut forward = CandidateHeap::new(2);
         for (score, cluster, file, row) in multiset {
-            forward.offer(candidate(score, cluster, file, row));
+            forward.offer(candidate(score, cluster, file, row), refine_view(0.0));
         }
         let mut reverse = CandidateHeap::new(2);
         for (score, cluster, file, row) in multiset.into_iter().rev() {
-            reverse.offer(candidate(score, cluster, file, row));
+            reverse.offer(candidate(score, cluster, file, row), refine_view(0.0));
         }
         let keys = |heap: CandidateHeap| {
             let mut rows: Vec<usize> = heap.into_sorted().into_iter().map(|c| c.row).collect();

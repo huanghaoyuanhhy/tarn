@@ -17,12 +17,33 @@
 //! `max(0, b + ||t||² - 2*m*z)`. The inner-product estimate is
 //! `-0.5 * (b + ||t||² - 2*m*z - ||q||²)`; it is not clamped.
 //!
-//! These are approximate scores, not distances between reconstructed vectors
-//! and not safe pruning bounds. The L2 clamp follows Faiss and means the
-//! returned value is not itself an unbiased estimator. See the crate README
-//! for pinned upstream references and the intentional numerical differences.
+//! The refine codes quantize the same residual with **signed 8-bit scalar
+//! quantization and a per-vector scale**: `s = max|u_d| / 127` and
+//! `q8_d = round(u_d / s)` stored as two's-complement bytes, one byte per
+//! dimension plus the f32 scale. The refine stage scores the exact metric
+//! against the *dequantized reconstruction* `x̂ = c + s·q8` — for squared
+//! L2 the estimate `‖r̂‖² + ‖t‖² − 2·s·⟨q8, t⟩` is that true squared
+//! distance (the `Σq8²` term is derived from the code bytes at query time,
+//! so no second factor is stored and no `s²·Σq8²` value can underflow);
+//! for inner product it is `⟨q, c⟩ + s·(⟨q8, t⟩ + ⟨q8, c⟩)`. The
+//! maximum-magnitude coordinate is exactly ±127 by construction, so no
+//! clamping ever fires. A scale too small to represent as a positive f32
+//! degrades to the sentinel: zero scale and all-zero bytes, the row
+//! scoring as exactly the centroid. The coarse ranking stage keeps its
+//! 1-bit estimates while the refine stage re-scores retained candidates
+//! through [`PreparedQuery::estimate_sq8_code`]. A zero residual keeps
+//! the sentinel convention: zero scale and all-zero code bytes.
+//!
+//! The coarse 1-bit scores are approximate estimator values, not
+//! reconstructed distances and not safe pruning bounds; the refine SQ8
+//! scores are exact for `x̂` but inherit `‖x̂ − x‖` as ranking noise. The
+//! L2 clamp follows Faiss and means the coarse value is not itself an
+//! unbiased estimator. See the crate README for pinned upstream references
+//! and the intentional numerical differences.
 
 use std::sync::Arc;
+
+use crate::plan::refine_code_len_bytes;
 
 /// Native score returned by [`PreparedQuery::estimate`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,10 +161,14 @@ impl RaBitQ {
     /// are clear, the multiplier is finite and nonnegative (it is a
     /// product of nonnegative terms), and the bias is finite and, for
     /// squared L2, nonnegative (`||x-c||²`). The inner-product bias may be
-    /// negative. Scoring a restored code through
-    /// [`PreparedQuery::estimate`] keeps the existing context-mismatch and
-    /// numeric checks; a code attached to a different quantizer instance
-    /// still fails with [`RabitqError::ContextMismatch`].
+    /// negative. The refine code and scale are validated the same way
+    /// (length `d`, a finite nonnegative scale), and both sentinels must
+    /// agree: a zero residual is a zero multiplier *and* a zero refine
+    /// scale. Scoring a restored code through [`PreparedQuery::estimate`]
+    /// or [`PreparedQuery::estimate_sq8_code`] keeps the existing
+    /// context-mismatch and numeric checks; a code attached to a
+    /// different quantizer instance still fails with
+    /// [`RabitqError::ContextMismatch`].
     ///
     /// # Errors
     /// Returns [`RabitqError::InvalidCode`] for wrong lengths, set tail bits or
@@ -153,6 +178,8 @@ impl RaBitQ {
         sign_bits: &[u8],
         bias: f32,
         multiplier: f32,
+        refine_code: &[u8],
+        refine_scale: f32,
     ) -> Result<EncodedVector, RabitqError> {
         let code_len = self.dimension().div_ceil(8);
         if sign_bits.len() != code_len {
@@ -176,10 +203,16 @@ impl RaBitQ {
         if self.metric() == Metric::SquaredL2 && bias < 0.0 {
             return Err(RabitqError::InvalidCode);
         }
+        let refine = validate_refine_bytes(self.dimension(), refine_code, refine_scale)?;
+        if (multiplier == 0.0) != (refine_scale == 0.0) {
+            return Err(RabitqError::InvalidCode);
+        }
         Ok(EncodedVector {
             parameters: Arc::clone(&self.parameters),
             sign_bits: sign_bits.into(),
             factors: [bias, multiplier],
+            refine_code: refine_code.into(),
+            refine_scale: refine,
         })
     }
 
@@ -207,14 +240,18 @@ impl RaBitQ {
 
     fn encode_impl<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, RabitqError> {
         let mut sign_bits = vec![0u8; self.dimension().div_ceil(8)];
+        let mut residuals = vec![0.0_f32; self.dimension()];
         let (blocks, tail) = vector.as_chunks::<8>();
         let (centers, center_tail) = self.centroid().as_chunks::<8>();
-        let [squared, l1, ip_bias] = encode_blocks::<IP>(blocks, centers, &mut sign_bits);
+        let (residual_blocks, _) = residuals.as_chunks_mut::<8>();
+        let [squared, l1, ip_bias] =
+            encode_blocks::<IP>(blocks, centers, &mut sign_bits, residual_blocks);
         let mut norm_squared = squared.into_iter().map(f64::from).sum::<f64>();
         let mut norm_l1 = l1.into_iter().map(f64::from).sum::<f64>();
         let mut bias = ip_bias.into_iter().map(f64::from).sum::<f64>();
         for (lane, (&value, &center)) in tail.iter().zip(center_tail).enumerate() {
             sign_bits[blocks.len()] |= u8::from(value > center) << lane;
+            residuals[blocks.len() * 8 + lane] = value - center;
             let (value, center) = (f64::from(value), f64::from(center));
             let residual = value - center;
             norm_squared += residual * residual;
@@ -234,16 +271,21 @@ impl RaBitQ {
         let (Ok(bias), Ok(multiplier)) = (finite_f32(bias), finite_f32(multiplier)) else {
             return self.encode_wide::<IP>(vector);
         };
+        let residuals: Vec<f64> = residuals.into_iter().map(f64::from).collect();
+        let (refine_code, refine_scale) = sq8_codes(&residuals)?;
         Ok(EncodedVector {
             parameters: Arc::clone(&self.parameters),
             sign_bits: sign_bits.into_boxed_slice(),
             factors: [bias, multiplier],
+            refine_code,
+            refine_scale,
         })
     }
 
     #[cold]
     fn encode_wide<const IP: bool>(&self, vector: &[f32]) -> Result<EncodedVector, RabitqError> {
         let mut sign_bits = vec![0u8; self.dimension().div_ceil(8)];
+        let mut residuals = vec![0.0_f64; self.dimension()];
         // Four lanes per statistic keep the three reductions independent
         // without the register pressure of three eight-lane accumulators.
         let mut squared = [0.0; 4];
@@ -251,7 +293,12 @@ impl RaBitQ {
         let mut ip_bias = [0.0; 4];
         let (blocks, tail) = vector.as_chunks::<8>();
         let (centers, center_tail) = self.centroid().as_chunks::<8>();
-        for ((values, centers), bits) in blocks.iter().zip(centers).zip(&mut sign_bits) {
+        for (((values, centers), bits), residual_block) in blocks
+            .iter()
+            .zip(centers)
+            .zip(&mut sign_bits)
+            .zip(residuals.as_chunks_mut::<8>().0)
+        {
             let mut signs = 0u8;
             for lane in 0..8 {
                 // For finite inputs this comparison is equivalent to testing
@@ -263,6 +310,7 @@ impl RaBitQ {
                     let value = f64::from(values[offset + lane]);
                     let center = f64::from(centers[offset + lane]);
                     let residual = value - center;
+                    residual_block[offset + lane] = residual;
                     squared[lane] += residual * residual;
                     l1[lane] += residual.abs();
                     if IP {
@@ -278,6 +326,7 @@ impl RaBitQ {
             let (value, center) = (f64::from(value), f64::from(center));
             let residual = value - center;
             sign_bits[blocks.len()] |= u8::from(residual > 0.0) << lane;
+            residuals[blocks.len() * 8 + lane] = residual;
             let lane = lane % 4;
             squared[lane] += residual * residual;
             l1[lane] += residual.abs();
@@ -297,10 +346,13 @@ impl RaBitQ {
         } else {
             norm_squared
         };
+        let (refine_code, refine_scale) = sq8_codes(&residuals)?;
         Ok(EncodedVector {
             parameters: Arc::clone(&self.parameters),
             sign_bits: sign_bits.into_boxed_slice(),
             factors: [finite_f32(bias)?, finite_f32(multiplier)?],
+            refine_code,
+            refine_scale,
         })
     }
 
@@ -453,15 +505,23 @@ fn encode_blocks<const IP: bool>(
     vectors: &[[f32; 8]],
     centers: &[[f32; 8]],
     signs: &mut [u8],
+    residuals: &mut [[f32; 8]],
 ) -> [[f32; 8]; 3] {
     let mut squared = [0.0; 8];
     let mut l1 = [0.0; 8];
     let mut ip_bias = [0.0; 8];
-    for ((values, centers), bits) in vectors.iter().zip(centers).zip(signs) {
+    for (((values, centers), bits), out) in vectors
+        .iter()
+        .zip(centers)
+        .zip(signs)
+        .zip(residuals.iter_mut())
+    {
+        let diffs = std::array::from_fn(|lane| values[lane] - centers[lane]);
+        *out = diffs;
         let mut byte = 0;
         for lane in 0..8 {
             byte |= u8::from(values[lane] > centers[lane]) << lane;
-            let residual = values[lane] - centers[lane];
+            let residual = diffs[lane];
             squared[lane] += residual * residual;
             l1[lane] += residual.abs();
             if IP {
@@ -473,7 +533,8 @@ fn encode_blocks<const IP: bool>(
     [squared, l1, ip_bias]
 }
 
-/// Packed one-bit residual signs and two metric-specific f32 factors.
+/// Packed one-bit residual signs, the SQ8 refine codes, and the metric-specific
+/// f32 factors.
 ///
 /// Construction is restricted to [`RaBitQ::encode`], keeping dimensions,
 /// padding, finite factors and context valid. This is an in-memory algorithm
@@ -483,6 +544,8 @@ pub struct EncodedVector {
     parameters: Arc<Parameters>,
     sign_bits: Box<[u8]>,
     factors: [f32; 2],
+    refine_code: Box<[u8]>,
+    refine_scale: f32,
 }
 
 impl EncodedVector {
@@ -499,6 +562,20 @@ impl EncodedVector {
     #[must_use]
     pub fn factors(&self) -> [f32; 2] {
         self.factors
+    }
+
+    /// The SQ8 refine codes: one signed byte per dimension, two's-complement,
+    /// all zero exactly when the residual is zero.
+    #[must_use]
+    pub fn refine_code(&self) -> &[u8] {
+        &self.refine_code
+    }
+
+    /// The refine scale `max|u_d| / 127`; zero exactly for a zero residual,
+    /// where it pairs with the coarse multiplier's zero sentinel.
+    #[must_use]
+    pub fn refine_scale(&self) -> f32 {
+        self.refine_scale
     }
 }
 
@@ -590,6 +667,220 @@ impl PreparedQuery {
         };
         finite_f32(estimate)
     }
+
+    /// Score persisted refine code bytes against this prepared query — the
+    /// refine stage's batch entry point. The bytes and the scale follow the
+    /// same validated conventions [`RaBitQ::restore_code`] enforces for the
+    /// coarse code: exact `d` length, a finite nonnegative scale whose zero
+    /// value pairs with all-zero code bytes.
+    ///
+    /// The estimate is the exact metric against the dequantized
+    /// reconstruction `x̂ = c + s·q8`: squared L2 returns
+    /// `‖r̂‖² + ‖t‖² − 2·s·⟨q8, t⟩` with `‖r̂‖² = s²·Σq8²` derived from the
+    /// code bytes (never stored, so it cannot underflow or disagree with
+    /// the scale), and inner product returns `⟨q, c⟩ + s·(⟨q8, t⟩ +
+    /// ⟨q8, c⟩)`. Unlike the coarse estimator these are true distances to
+    /// a representable vector; their ranking noise is only `‖x̂ − x‖`.
+    ///
+    /// # Errors
+    /// Returns [`RabitqError::InvalidCode`] for code bytes whose length or
+    /// scale values cannot satisfy the encoding invariants, and
+    /// [`RabitqError::NumericOverflow`] if the score cannot fit in finite
+    /// f32.
+    pub fn estimate_sq8_code(
+        &self,
+        refine_code: &[u8],
+        refine_scale: f32,
+    ) -> Result<f32, RabitqError> {
+        let scale =
+            validate_refine_bytes(self.parameters.centroid.len(), refine_code, refine_scale)?;
+        // A zero scale marks the known centroid exactly — the same special
+        // case the coarse estimate keeps for its inner-product cancellation
+        // hazard.
+        if self.parameters.metric == Metric::InnerProduct && scale == 0.0 {
+            return finite_f32(self.centroid_dot_query);
+        }
+        let scale = f64::from(scale);
+        let estimate = match self.parameters.metric {
+            Metric::SquaredL2 => {
+                let (dot, sum_squares) = match &self.residual {
+                    QueryResidual::Narrow(values) => sq8_stats(values, refine_code),
+                    QueryResidual::Wide(values) => sq8_stats_wide(values, refine_code),
+                };
+                // ‖r̂ − t‖² = s²·Σq8² + ‖t‖² − 2·s·⟨q8, t⟩: exact for the
+                // reconstruction, nonnegative in real arithmetic. The clamp
+                // only absorbs f32 rounding at zero.
+                (scale * scale * sum_squares + self.additive - 2.0 * scale * dot).max(0.0)
+            }
+            Metric::InnerProduct => {
+                let dot = match &self.residual {
+                    QueryResidual::Narrow(values) => sq8_dot(values, refine_code),
+                    QueryResidual::Wide(values) => sq8_dot_wide(values, refine_code),
+                };
+                // ⟨q, x̂⟩ = ⟨q, c⟩ + s·(⟨q8, t⟩ + ⟨q8, c⟩).
+                let centroid_dot = sq8_dot(&self.parameters.centroid, refine_code);
+                self.centroid_dot_query + scale * (dot + centroid_dot)
+            }
+        };
+        finite_f32(estimate)
+    }
+}
+
+/// Signed-byte dot of the query values against the SQ8 codes: `dot(q8, t)`
+/// over the codes interpreted as i8. Same eight-lane accumulation shape as
+/// [`signed_dot`]; the i8 widening replaces the sign-flip trick.
+fn sq8_dot(values: &[f32], codes: &[u8]) -> f64 {
+    let mut sums = [0.0_f32; 8];
+    let (blocks, tail) = values.as_chunks::<8>();
+    for (block_index, values) in blocks.iter().enumerate() {
+        let codes = &codes[block_index * 8..block_index * 8 + 8];
+        for (lane, &value) in values.iter().enumerate() {
+            sums[lane] += value * f32::from(i8::from_le_bytes([codes[lane]]));
+        }
+    }
+    let mut tail_sum = 0.0;
+    for (offset, &value) in tail.iter().enumerate() {
+        let quantized = f64::from(i8::from_le_bytes([codes[blocks.len() * 8 + offset]]));
+        tail_sum += f64::from(value) * quantized;
+    }
+    sums.into_iter().map(f64::from).sum::<f64>() + tail_sum
+}
+
+/// The [`sq8_dot`] shape over the wide residual path.
+#[cold]
+fn sq8_dot_wide(values: &[f64], codes: &[u8]) -> f64 {
+    let mut sums = [0.0; 8];
+    let (blocks, tail) = values.as_chunks::<8>();
+    for (block_index, values) in blocks.iter().enumerate() {
+        let codes = &codes[block_index * 8..block_index * 8 + 8];
+        for (lane, &value) in values.iter().enumerate() {
+            sums[lane] += value * f64::from(i8::from_le_bytes([codes[lane]]));
+        }
+    }
+    let mut tail_sum = 0.0;
+    for (offset, &value) in tail.iter().enumerate() {
+        let quantized = f64::from(i8::from_le_bytes([codes[blocks.len() * 8 + offset]]));
+        tail_sum += value * quantized;
+    }
+    sums.iter().sum::<f64>() + tail_sum
+}
+
+/// The [`sq8_dot`] kernel with a second accumulator for `Σq8²`, sharing one
+/// pass over the code bytes. The squared sum feeds the reconstruction norm
+/// `s²·Σq8²` on the L2 estimate; it is discarded for the centroid dot.
+fn sq8_stats(values: &[f32], codes: &[u8]) -> (f64, f64) {
+    let mut sums = [0.0_f32; 8];
+    let mut squares = [0.0_f32; 8];
+    let (blocks, tail) = values.as_chunks::<8>();
+    for (block_index, values) in blocks.iter().enumerate() {
+        let codes = &codes[block_index * 8..block_index * 8 + 8];
+        for (lane, &value) in values.iter().enumerate() {
+            let quantized = f32::from(i8::from_le_bytes([codes[lane]]));
+            sums[lane] += value * quantized;
+            squares[lane] += quantized * quantized;
+        }
+    }
+    let mut tail_dot = 0.0;
+    let mut tail_squares = 0.0;
+    for (offset, &value) in tail.iter().enumerate() {
+        let quantized = f64::from(i8::from_le_bytes([codes[blocks.len() * 8 + offset]]));
+        tail_dot += f64::from(value) * quantized;
+        tail_squares += quantized * quantized;
+    }
+    (
+        sums.into_iter().map(f64::from).sum::<f64>() + tail_dot,
+        squares.into_iter().map(f64::from).sum::<f64>() + tail_squares,
+    )
+}
+
+/// The [`sq8_stats`] shape over the wide residual path.
+#[cold]
+fn sq8_stats_wide(values: &[f64], codes: &[u8]) -> (f64, f64) {
+    let mut sums = [0.0; 8];
+    let mut squares = [0.0; 8];
+    let (blocks, tail) = values.as_chunks::<8>();
+    for (block_index, values) in blocks.iter().enumerate() {
+        let codes = &codes[block_index * 8..block_index * 8 + 8];
+        for (lane, &value) in values.iter().enumerate() {
+            let quantized = f64::from(i8::from_le_bytes([codes[lane]]));
+            sums[lane] += value * quantized;
+            squares[lane] += quantized * quantized;
+        }
+    }
+    let mut tail_dot = 0.0;
+    let mut tail_squares = 0.0;
+    for (offset, &value) in tail.iter().enumerate() {
+        let quantized = f64::from(i8::from_le_bytes([codes[blocks.len() * 8 + offset]]));
+        tail_dot += value * quantized;
+        tail_squares += quantized * quantized;
+    }
+    (
+        sums.iter().sum::<f64>() + tail_dot,
+        squares.iter().sum::<f64>() + tail_squares,
+    )
+}
+
+/// Validate persisted refine code bytes against the dimension's encoding
+/// invariants and return the scale. Zero scale pairs with all-zero code
+/// bytes exactly as the coarse multiplier's sentinel does.
+///
+/// # Errors
+/// [`RabitqError::InvalidCode`] for wrong lengths or invalid scale values.
+fn validate_refine_bytes(dimension: usize, code: &[u8], scale: f32) -> Result<f32, RabitqError> {
+    let expected_len =
+        refine_code_len_bytes(u32::try_from(dimension).map_err(|_| RabitqError::InvalidCode)?);
+    if code.len() != usize::try_from(expected_len).map_err(|_| RabitqError::InvalidCode)? {
+        return Err(RabitqError::InvalidCode);
+    }
+    if !scale.is_finite() || scale < 0.0 {
+        return Err(RabitqError::InvalidCode);
+    }
+    if scale == 0.0 && code.iter().any(|&byte| byte != 0) {
+        return Err(RabitqError::InvalidCode);
+    }
+    Ok(scale)
+}
+
+/// Encode one residual as signed 8-bit scalar-quantized codes with a
+/// per-vector scale: `s = max|u_d| / 127` and `q8_d = round(u_d / s)`,
+/// stored two's-complement, one byte per dimension. The
+/// maximum-magnitude coordinate quantizes to exactly ±127, so no clamping
+/// ever fires and no value can overflow i8. A residual so small that its
+/// scale cannot be a positive f32 degrades to the zero sentinel — the row
+/// scores as exactly the centroid, mirroring how the coarse stage treats
+/// residuals below its narrow-norm floor.
+///
+/// Deterministic: every step is a pure function of the input, so identical
+/// residuals encode to identical bytes.
+///
+/// # Errors
+/// [`RabitqError::NumericOverflow`] when the scale exceeds the finite f32
+/// range (only reachable on the wide residual path).
+fn sq8_codes(residuals: &[f64]) -> Result<(Box<[u8]>, f32), RabitqError> {
+    let dimension = residuals.len();
+    u32::try_from(dimension).map_err(|_| RabitqError::InvalidCode)?;
+    let max_absolute = residuals
+        .iter()
+        .fold(0.0_f64, |acc, &residual| acc.max(residual.abs()));
+    let scale = finite_f32(max_absolute / 127.0)?;
+    // A scale that rounds to zero cannot pair with nonzero code bytes: the
+    // sentinel (all-zero bytes, zero scale) is the only consistent
+    // representation for a residual this small.
+    if scale == 0.0 {
+        return Ok((vec![0u8; dimension].into_boxed_slice(), 0.0));
+    }
+    // Quantize against the stored (f32-rounded) scale so the reconstruction
+    // the query scores is exactly `s·q8` with the bytes it reads.
+    let scale = f64::from(scale);
+    let mut code = Vec::with_capacity(dimension);
+    for &residual in residuals {
+        let quantized = (residual / scale).round().clamp(-127.0, 127.0);
+        // The clamp bounds the value to i8's range exactly.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let byte = quantized as i8;
+        code.push(i8::cast_unsigned(byte));
+    }
+    Ok((code.into_boxed_slice(), finite_f32(scale)?))
 }
 
 fn signed_dot(values: &[f32], signs: &[u8]) -> f64 {

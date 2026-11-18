@@ -25,23 +25,27 @@
 //!   76  dimension u32
 //!   80  global_num_clusters u32
 //!   84  num_segments u32
-//!   88  record_version u16 = 1
+//!   88  record_version u16 = 2
 //!   90  scalar_field_count u16       // 0: this release encodes no scalars
-//!   92  bits_per_dim u8              // 1
-//!   93  reserved u8[3] = 0
+//!   92  bits_per_dim u8              // 1 (the coarse code width)
+//!   93  refine_encoding u8           // 1 = SQ8 residual + per-vector scale
+//!   94  reserved u8[2] = 0
 //!   96  input_file_count u32
 //!   100 reserved u64 = 0
 //!   108 input-file entries, each:
 //!         input_file_id u32
 //!         identity_len u32
 //!         identity UTF-8 bytes
-//! Records (record_len = 20 + ceil(D/8)), repeated record_count times:
+//! Records (record_len = 24 + ceil(D/8) + D), repeated
+//! record_count times:
 //!   0   global_cluster_id u32
 //!   4   input_file_id u32
 //!   8   physical_row_offset u32
 //!   12  bias f32
 //!   16  multiplier f32
-//!   20  code bytes [ceil(D/8)]
+//!   20  refine_scale f32
+//!   24  code bytes [ceil(D/8)]
+//!       refine_code bytes [D] (signed SQ8, two's complement)
 //! Trailer (16 B)
 //!   0   record_count u32
 //!   4   crc32c u32                   // header + records, not the trailer
@@ -58,6 +62,7 @@
 
 use std::collections::BTreeSet;
 
+use crate::config::RefineEncoding;
 use crate::crc32c::{Crc32c, crc32c};
 use crate::identity::{
     GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId, SegmentOrdinal,
@@ -72,15 +77,16 @@ pub const MAGIC: [u8; 4] = *b"TSPL";
 pub const TRAILER_MAGIC: [u8; 4] = *b"SPL0";
 /// The only header version this release writes and reads.
 pub const HEADER_VERSION: u16 = 1;
-/// The only record layout version this release defines.
-pub const RECORD_VERSION: u16 = 1;
+/// The only record layout version this release defines: the version-2
+/// record adds the refine scale and the packed SQ8 refine codes.
+pub const RECORD_VERSION: u16 = 2;
 /// Fixed trailer size.
 pub const TRAILER_LEN: usize = 16;
 /// Minimum header size: everything through `input_file_count` with no
 /// mapping entries.
 pub const MIN_HEADER_LEN: usize = 108;
 /// Fixed part of one record, before the code bytes.
-const RECORD_FIXED_LEN: u32 = 20;
+const RECORD_FIXED_LEN: u32 = 24;
 
 /// The binding stamped into one spill part's header.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -107,10 +113,10 @@ pub struct InputFile {
 
 /// One encoded record, as the writer accepts it and the reader returns it.
 ///
-/// `bias`/`multiplier` and `code` follow the `RaBitQ` conventions of
-/// [`crate::rabitq`]: finite factors, a nonnegative multiplier whose zero
-/// value marks an exactly-zero residual, and LSB-first sign bytes with
-/// clear tail bits.
+/// `bias`/`multiplier`, `code`, `refine_scale` and `refine_code` follow the
+/// `RaBitQ` conventions of [`crate::rabitq`]: finite factors, nonnegative
+/// multipliers whose zero values mark an exactly-zero residual (the two
+/// sentinels agree), and LSB-first code bytes with clear tail bits.
 #[derive(Clone, Debug)]
 pub struct SpillRecord {
     pub global_cluster_id: GlobalClusterId,
@@ -118,7 +124,9 @@ pub struct SpillRecord {
     pub physical_row_offset: PhysicalRowOffset,
     pub bias: f32,
     pub multiplier: f32,
+    pub refine_scale: f32,
     pub code: Vec<u8>,
+    pub refine_code: Vec<u8>,
 }
 
 /// A borrowed record view over the reader's buffer.
@@ -129,7 +137,9 @@ pub struct SpillRecordView<'a> {
     pub physical_row_offset: PhysicalRowOffset,
     pub bias: f32,
     pub multiplier: f32,
+    pub refine_scale: f32,
     pub code: &'a [u8],
+    pub refine_code: &'a [u8],
 }
 
 /// Spill write/read failures.
@@ -191,16 +201,23 @@ impl Default for SpillLimits {
     }
 }
 
-/// Code bytes per record for the given dimension.
+/// Coarse code bytes per record for the given dimension.
 #[must_use]
 pub fn record_code_len(dimension: u32) -> u32 {
     dimension.div_ceil(8)
 }
 
+/// Refine code bytes per record for the given dimension: the SQ8 encoding
+/// stores one signed byte per dimension.
+#[must_use]
+pub fn record_refine_code_len(dimension: u32) -> u32 {
+    dimension
+}
+
 /// Full record length in bytes for the given dimension.
 #[must_use]
 pub fn record_len(dimension: u32) -> u32 {
-    RECORD_FIXED_LEN + record_code_len(dimension)
+    RECORD_FIXED_LEN + record_code_len(dimension) + record_refine_code_len(dimension)
 }
 
 /// Streaming writer for one spill part. Records are written and
@@ -273,7 +290,8 @@ impl<W: std::io::Write> SpillWriter<W> {
         // This release encodes no scalar values.
         header.extend_from_slice(&0u16.to_le_bytes());
         header.push(BITS_PER_DIM);
-        header.extend_from_slice(&[0u8; 3]);
+        header.push(RefineEncoding::Sq8ResidualScale.code());
+        header.extend_from_slice(&[0u8; 2]);
         header.extend_from_slice(
             &u32::try_from(input_files.len())
                 .map_err(|_| SpillError::Overflow("input files"))?
@@ -369,6 +387,11 @@ impl<W: std::io::Write> SpillWriter<W> {
         if crate::bitset::code_tail_bits_set(&record.code, u64::from(self.identity.dimension % 8)) {
             return Err(SpillError::Invalid("record code tail bits are set"));
         }
+        let refine_len = u32::try_from(record.refine_code.len())
+            .map_err(|_| SpillError::Overflow("refine code length"))?;
+        if refine_len != record_refine_code_len(self.identity.dimension) {
+            return Err(SpillError::Invalid("record refine code length mismatch"));
+        }
         if !record.bias.is_finite() || !record.multiplier.is_finite() {
             return Err(SpillError::Invalid("record factors must be finite"));
         }
@@ -378,6 +401,21 @@ impl<W: std::io::Write> SpillWriter<W> {
         if record.multiplier == 0.0 && record.code.iter().any(|&byte| byte != 0) {
             return Err(SpillError::Invalid(
                 "zero multiplier requires an exactly-zero residual",
+            ));
+        }
+        if !record.refine_scale.is_finite() || record.refine_scale < 0.0 {
+            return Err(SpillError::Invalid(
+                "record refine scale must be finite and nonnegative",
+            ));
+        }
+        if record.refine_scale == 0.0 && record.refine_code.iter().any(|&byte| byte != 0) {
+            return Err(SpillError::Invalid(
+                "zero refine scale requires an exactly-zero residual",
+            ));
+        }
+        if (record.multiplier == 0.0) != (record.refine_scale == 0.0) {
+            return Err(SpillError::Invalid(
+                "the coarse and refine zero-residual sentinels must agree",
             ));
         }
         let next = self
@@ -391,7 +429,9 @@ impl<W: std::io::Write> SpillWriter<W> {
         row.extend_from_slice(&record.physical_row_offset.get().to_le_bytes());
         row.extend_from_slice(&record.bias.to_le_bytes());
         row.extend_from_slice(&record.multiplier.to_le_bytes());
+        row.extend_from_slice(&record.refine_scale.to_le_bytes());
         row.extend_from_slice(&record.code);
+        row.extend_from_slice(&record.refine_code);
         self.crc.update(&row);
         self.sink.write_all(&row)?;
         Ok(())
@@ -540,20 +580,27 @@ impl<'a> SpillReader<'a> {
         let record_len = self.record_len as usize;
         let records =
             &self.bytes[self.header_len..self.header_len + record_len * self.record_count as usize];
-        records.chunks_exact(record_len).map(|row| SpillRecordView {
-            global_cluster_id: GlobalClusterId::new(u32::from_le_bytes(
-                row[0..4].try_into().expect("record layout"),
-            )),
-            input_file_id: InputFileId::new(u32::from_le_bytes(
-                row[4..8].try_into().expect("record layout"),
-            )),
-            physical_row_offset: PhysicalRowOffset::new(u32::from_le_bytes(
-                row[8..12].try_into().expect("record layout"),
-            )),
-            bias: f32::from_le_bytes(row[12..16].try_into().expect("record layout")),
-            multiplier: f32::from_le_bytes(row[16..20].try_into().expect("record layout")),
-            code: &row[usize::try_from(RECORD_FIXED_LEN).expect("constant fits usize")..],
-        })
+        let code_len = record_code_len(self.identity.dimension) as usize;
+        let refine_len = record_refine_code_len(self.identity.dimension) as usize;
+        let fixed = usize::try_from(RECORD_FIXED_LEN).expect("constant fits usize");
+        records
+            .chunks_exact(record_len)
+            .map(move |row| SpillRecordView {
+                global_cluster_id: GlobalClusterId::new(u32::from_le_bytes(
+                    row[0..4].try_into().expect("record layout"),
+                )),
+                input_file_id: InputFileId::new(u32::from_le_bytes(
+                    row[4..8].try_into().expect("record layout"),
+                )),
+                physical_row_offset: PhysicalRowOffset::new(u32::from_le_bytes(
+                    row[8..12].try_into().expect("record layout"),
+                )),
+                bias: f32::from_le_bytes(row[12..16].try_into().expect("record layout")),
+                multiplier: f32::from_le_bytes(row[16..20].try_into().expect("record layout")),
+                refine_scale: f32::from_le_bytes(row[20..24].try_into().expect("record layout")),
+                code: &row[fixed..fixed + code_len],
+                refine_code: &row[fixed + code_len..fixed + code_len + refine_len],
+            })
     }
 }
 
@@ -697,7 +744,12 @@ fn parse_header(
     if bytes[92] != BITS_PER_DIM {
         return Err(SpillError::Invalid("bits_per_dim is fixed to 1"));
     }
-    if bytes[93..96] != [0; 3] {
+    if bytes[93] != RefineEncoding::Sq8ResidualScale.code() {
+        return Err(SpillError::Invalid(
+            "refine_encoding is fixed to sq8_residual_scale",
+        ));
+    }
+    if bytes[94..96] != [0; 2] {
         return Err(SpillError::Invalid("header reserved field is not zero"));
     }
     // The frozen K/S pair must form valid routing for record checks.
@@ -819,6 +871,21 @@ fn validate_record(
             "zero multiplier requires an exactly-zero residual",
         ));
     }
+    if !record.refine_scale.is_finite() || record.refine_scale < 0.0 {
+        return Err(SpillError::Invalid(
+            "record refine scale must be finite and nonnegative",
+        ));
+    }
+    if record.refine_scale == 0.0 && record.refine_code.iter().any(|&byte| byte != 0) {
+        return Err(SpillError::Invalid(
+            "zero refine scale requires an exactly-zero residual",
+        ));
+    }
+    if (record.multiplier == 0.0) != (record.refine_scale == 0.0) {
+        return Err(SpillError::Invalid(
+            "the coarse and refine zero-residual sentinels must agree",
+        ));
+    }
     // Code tail bits must be clear.
     if crate::bitset::code_tail_bits_set(record.code, u64::from(reader.identity.dimension % 8)) {
         return Err(SpillError::Invalid("record code tail bits are set"));
@@ -884,6 +951,9 @@ mod tests {
             physical_row_offset: PhysicalRowOffset::new(42),
             bias: 1.5,
             multiplier: 2.5,
+            refine_scale: 3.5,
+            // Dimension 10: one signed SQ8 byte per dimension.
+            refine_code: vec![0b0101_1010; 10],
             code,
         }
     }
@@ -915,6 +985,8 @@ mod tests {
         assert_eq!(records[0].bias, 1.5);
         assert_eq!(records[0].multiplier, 2.5);
         assert_eq!(records[0].code, &[0b0101_0101, 0b0000_0011]);
+        assert_eq!(records[0].refine_scale, 3.5);
+        assert_eq!(records[0].refine_code, &[0b0101_1010; 10]);
         assert_eq!(records[1].global_cluster_id, GlobalClusterId::new(3));
         assert_eq!(records[1].code, &[0; 2]);
     }
