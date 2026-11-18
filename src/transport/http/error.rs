@@ -164,13 +164,18 @@ mod tests {
         );
 
         // A vault failure is internal, with the vault's own reason.
-        let (status, body) =
-            rendered(RepoError::Vault(tarn_core::vault::VaultError::NotConfigured).into()).await;
+        let (status, body) = rendered(
+            RepoError::Vault(tarn_core::vault::VaultError::ProviderMismatch(
+                "none".into(),
+            ))
+            .into(),
+        )
+        .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
         assert_eq!(body["error"], "internal");
         assert_eq!(
             body["message"],
-            "internal error: credentials vault: sealed credentials need a vault provider; none is configured"
+            "internal error: credentials vault: sealed object was produced by the `none` provider, which is not the configured vault"
         );
 
         // An unsupported schema is refused rather than served.

@@ -95,9 +95,13 @@ body 与校验和不符 → 解码前响亮失败（`Corrupt`）——撕裂或�
   写入的新 UUID——不透明、只做相等比较——delete/recreate 必然产生新的化身。条目
   缺席即删除；没有 `deleted_at`。
 
-Source 静态凭据在快照编码时经凭据 vault 封存、解码时解封。关联数据为
-`tenant/{tenant}/source/{name}/cred`，封存的 blob 无法被重放到另一个租户的同名
-Source 下。
+快照 body 是 vault 的保护单元：编码时整个序列化后的 body 进入带版本号的 JSON
+信封——加密 vault 下是 AES-256-GCM 密文，`Vault::Noop` 下是原样嵌套的明文
+JSON——解码时先开封再解析 body。版本对象自身的 key
+（`tenants/<tenant>/catalog/versions/<v>.json`）作为关联数据绑入信封，因此
+信封无法被重放到另一个租户或另一个链版本；对存储 payload 字节的 checksum
+则在不接触任何密钥的情况下检出断裂写。不存在逐字段的「要不要保护」决策：
+未来新增的实体字段天然被覆盖。
 
 ## 4. Head 发现与新鲜度 probe
 
@@ -281,12 +285,12 @@ compaction/defrag 的同构——而不是改 schema。
 
 单元测试跑在 `ram` 上——条件创建原生原子，竞争由存储决定而不是锁的时序：
 
-- 版本 key 数学（`u64::MAX` 减法、20 位填充、非法拒绝）与 genesis body 字节的手推
-  fixture；
-- 校验和信封的篡改矩阵（翻转字节、截断、未知字段、错误 schema 版本）与
-  body-vs-key 版本绑定；
+- 版本 key 数学（`u64::MAX` 减法、20 位填充、非法拒绝）、typed genesis 字节与
+  信封 JSON 精确形态的手推 fixture；
+- vault 信封的篡改矩阵（翻转密文字节、陈旧 checksum、截断、未知字段、错误
+  provider、错误信封版本）与 body-vs-key 版本绑定；
 - 生命周期：create/update/no-op/delete/recreate、时间戳与 revision 新鲜度；封存
-  凭据不落存储字节；封存 blob 的跨租户重放失败；
+  的 body 不以明文落存储字节；信封的跨租户、跨版本重放失败；
 - 竞争性质：N 个并发写者连续落地、每个版本号恰一次提交；相同 spec 的并发 PUT
   折叠成一个版本；不同 spec 竞争收敛到 last-writer-wins；
 - compaction 恰好保留最新窗口且所有实体仍可读；

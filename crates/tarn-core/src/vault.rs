@@ -1,42 +1,53 @@
-//! Application-layer encryption for the secrets a Source carries.
+//! Envelope encryption for catalog snapshot objects.
 //!
-//! The vault seals a Source's static credentials before its record is written
-//! to the catalog store and unseals them after decoding, so the metadata
-//! storage alone — a leaked bucket, a backup, a support dump — never exposes
-//! a secret. The ciphertext is self-describing,
-//! `tarnenc:v1:<provider>:<key_id>:<blob>`, so further providers (KMS) slot in
-//! without a storage migration, and every blob binds its Source identity as
-//! AES-GCM associated data so it cannot be replayed under another record.
+//! The unit of protection is the whole snapshot body, not individual fields:
+//! the catalog serializes a snapshot to JSON and hands the value to the
+//! vault, which wraps it in a versioned JSON envelope. A leaked bucket, a
+//! backup or a support dump therefore exposes no catalog content at all —
+//! metadata and credentials alike — and every future field is covered
+//! without a per-field sealing step.
 //!
-//! Providers are a small closed set known at compile time, so this is a plain
-//! enum rather than a trait object. Both current providers are synchronous;
-//! when a KMS provider lands (network I/O), the two methods become `async` —
-//! a mechanical change confined to the catalog repository.
+//! The envelope is plain JSON, [`SealedObject`]: a `provider` tag (`none`
+//! for plaintext, `static` for a locally configured AES-256-GCM key), an
+//! envelope version, a key id slot (a future KMS provider hangs its
+//! wrapped-DEK metadata off the same shape) and a SHA-256 checksum of the
+//! payload, so a torn write is detected without needing the key. Sealed
+//! payloads additionally bind the snapshot's own object key — tenant and
+//! chain version — as AES-GCM associated data, so an object cannot be
+//! replayed under another tenant or another version.
+//!
+//! Providers are a small closed set known at compile time, so this is a
+//! plain enum rather than a trait object. Both current providers are
+//! synchronous; when a KMS provider lands (network I/O), the two methods
+//! become `async` — a mechanical change confined to the catalog repository.
 
 use aes_gcm::aead::{Aead, AeadCore, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
+use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
-/// Prefix of every sealed blob: `tarnenc:v1:<provider>:<key_id>:<blob>`.
-pub const SEALED_PREFIX: &str = "tarnenc:";
+/// Schema version of the stored [`SealedObject`] envelope. An unknown value
+/// must fail closed.
+pub const ENVELOPE_VERSION: u32 = 1;
 
-const FORMAT_VERSION: &str = "v1";
-const PROVIDER_STATIC: &str = "static";
+const CIPHER_AES_256_GCM: &str = "aes-256-gcm";
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
 
 #[derive(Clone, Debug, Eq, thiserror::Error, PartialEq)]
 pub enum VaultError {
-    #[error("sealed credentials need a vault provider; none is configured")]
-    NotConfigured,
-    #[error("sealed blob is malformed: {0}")]
+    #[error("snapshot body does not serialize: {0}")]
+    Encode(String),
+    #[error("sealed object is malformed: {0}")]
     Malformed(String),
-    #[error("sealed blob was produced by the `{0}` provider, which is not configured")]
+    #[error("sealed object was produced by the `{0}` provider, which is not the configured vault")]
     ProviderMismatch(String),
     #[error(
-        "sealed blob uses key `{found}` but the configured key is `{expected}`; \
+        "sealed object uses key `{found}` but the configured key is `{expected}`; \
          key rotation is not supported yet"
     )]
     KeyMismatch { expected: String, found: String },
@@ -44,26 +55,15 @@ pub enum VaultError {
     KeyLength(usize),
     #[error("invalid vault key id `{0}`: use 1-64 ASCII letters, digits, '.', '_' or '-'")]
     KeyId(String),
-    #[error("sealed blob failed authentication: wrong key or tampered ciphertext")]
+    #[error(
+        "sealed object failed authentication: wrong key, wrong associated data or tampered ciphertext"
+    )]
     Crypto,
 }
 
-fn validate_key_id(key_id: &str) -> Result<(), VaultError> {
-    let ok = !key_id.is_empty()
-        && key_id.len() <= 64
-        && key_id
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
-    if ok {
-        Ok(())
-    } else {
-        Err(VaultError::KeyId(key_id.into()))
-    }
-}
-
-/// A 256-bit key under which static credentials are sealed locally. The key
+/// A 256-bit key under which snapshot bodies are sealed locally. The key
 /// material never leaves the process; only [`StaticKey::key_id`] is ever
-/// logged or embedded in blobs.
+/// logged or embedded in envelopes.
 #[derive(Clone, Eq, PartialEq)]
 pub struct StaticKey {
     key_id: String,
@@ -106,73 +106,6 @@ impl StaticKey {
     fn cipher(&self) -> Aes256Gcm {
         Aes256Gcm::new_from_slice(&self.key).expect("key length is enforced at construction")
     }
-
-    fn seal(&self, plaintext: &[u8], aad: &str) -> Result<String, VaultError> {
-        let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
-        let ciphertext = self
-            .cipher()
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: plaintext,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| VaultError::Crypto)?;
-        let mut blob = Vec::with_capacity(NONCE_LEN + ciphertext.len());
-        blob.extend_from_slice(nonce.as_slice());
-        blob.extend_from_slice(&ciphertext);
-        let key_id = &self.key_id;
-        let encoded = URL_SAFE_NO_PAD.encode(blob);
-        Ok(format!(
-            "{SEALED_PREFIX}{FORMAT_VERSION}:{PROVIDER_STATIC}:{key_id}:{encoded}"
-        ))
-    }
-
-    fn unseal(&self, sealed: &str, aad: &str) -> Result<Vec<u8>, VaultError> {
-        let parts: Vec<&str> = sealed.splitn(5, ':').collect();
-        if parts.len() != 5 {
-            return Err(VaultError::Malformed(
-                "expected tarnenc:v1:<provider>:<key_id>:<blob>".into(),
-            ));
-        }
-        if parts[0].trim_end_matches(':') != SEALED_PREFIX.trim_end_matches(':') {
-            return Err(VaultError::Malformed("missing tarnenc prefix".into()));
-        }
-        if parts[1] != FORMAT_VERSION {
-            return Err(VaultError::Malformed(format!(
-                "unsupported format version {}",
-                parts[1]
-            )));
-        }
-        if parts[2] != PROVIDER_STATIC {
-            return Err(VaultError::ProviderMismatch(parts[2].into()));
-        }
-        if parts[3] != self.key_id {
-            return Err(VaultError::KeyMismatch {
-                expected: self.key_id.clone(),
-                found: parts[3].into(),
-            });
-        }
-        let blob = URL_SAFE_NO_PAD
-            .decode(parts[4])
-            .map_err(|_| VaultError::Malformed("blob is not valid base64".into()))?;
-        if blob.len() < NONCE_LEN + TAG_LEN {
-            return Err(VaultError::Malformed(
-                "blob is too short for a nonce and tag".into(),
-            ));
-        }
-        let (nonce, ciphertext) = blob.split_at(NONCE_LEN);
-        self.cipher()
-            .decrypt(
-                Nonce::from_slice(nonce),
-                Payload {
-                    msg: ciphertext,
-                    aad: aad.as_bytes(),
-                },
-            )
-            .map_err(|_| VaultError::Crypto)
-    }
 }
 
 impl std::fmt::Debug for StaticKey {
@@ -183,50 +116,219 @@ impl std::fmt::Debug for StaticKey {
     }
 }
 
-/// Credentials vault: seals Source secrets before they reach the catalog
-/// store and unseals them on read.
+/// The stored form of one snapshot body: a versioned JSON envelope whose
+/// `provider` tag selects the carrier. Both carriers carry the same SHA-256
+/// checksum over the exact payload bytes, so corruption is detected before
+/// any key is involved.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "provider", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SealedObject {
+    /// [`Vault::Noop`] carrier: the snapshot JSON nested verbatim, still
+    /// human-readable and `jq`-inspectable.
+    None {
+        enc_version: u32,
+        checksum: String,
+        body: Json,
+    },
+    /// [`Vault::Static`] carrier: AES-256-GCM over the serialized body, the
+    /// authentication tag included in `body`; `nonce` and `body` are base64
+    /// (URL-safe, unpadded), `checksum` is hex over the raw ciphertext.
+    Static {
+        enc_version: u32,
+        key_id: String,
+        cipher: String,
+        nonce: String,
+        checksum: String,
+        body: String,
+    },
+}
+
+/// Credentials vault: seals catalog snapshot bodies before they reach the
+/// store and opens them again on read.
 #[derive(Clone, Debug)]
 pub enum Vault {
-    /// Store credentials as plain JSON. The development default; records
-    /// written this way stay readable when a vault is configured later.
+    /// Store snapshot bodies as plain JSON under the `none` provider. The
+    /// development default.
     Noop,
-    /// Seal static credentials locally under a fixed 256-bit key.
+    /// Seal snapshot bodies locally under a fixed 256-bit key (`static`
+    /// provider).
     Static(StaticKey),
 }
 
 impl Vault {
-    /// Whether this provider encrypts anything. Only an encrypting vault
-    /// replaces static credentials with sealed blobs.
+    /// Whether this provider encrypts anything.
     #[must_use]
     pub fn is_encrypting(&self) -> bool {
         matches!(self, Self::Static(_))
     }
 
-    /// Seal `plaintext` into a self-describing blob; `aad` binds the blob to
-    /// the record it belongs to.
+    /// Wrap a snapshot body in the object envelope. `aad` binds a sealed
+    /// payload to the object it belongs to — the snapshot's own storage key;
+    /// under [`Vault::Noop`] it is unused.
     ///
     /// # Errors
-    /// Returns [`VaultError::NotConfigured`] on [`Vault::Noop`] (sealing is
-    /// never attempted without an encrypting provider) and
+    /// Returns [`VaultError::Encode`] when the body cannot be serialized and
     /// [`VaultError::Crypto`] on cipher failure.
-    pub fn seal(&self, plaintext: &[u8], aad: &str) -> Result<String, VaultError> {
+    pub fn seal_object(&self, body: Json, aad: &str) -> Result<SealedObject, VaultError> {
         match self {
-            Self::Noop => Err(VaultError::NotConfigured),
-            Self::Static(key) => key.seal(plaintext, aad),
+            Self::Noop => {
+                let payload = serialize_body(&body)?;
+                let checksum = checksum_hex(&payload);
+                Ok(SealedObject::None {
+                    enc_version: ENVELOPE_VERSION,
+                    checksum,
+                    body,
+                })
+            }
+            Self::Static(key) => {
+                let payload = serialize_body(&body)?;
+                let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
+                let ciphertext = key
+                    .cipher()
+                    .encrypt(
+                        &nonce,
+                        Payload {
+                            msg: &payload,
+                            aad: aad.as_bytes(),
+                        },
+                    )
+                    .map_err(|_| VaultError::Crypto)?;
+                // The checksum always covers the stored `body` bytes — the
+                // ciphertext here — so corruption is detected without any
+                // key, symmetrically with the `none` carrier.
+                let checksum = checksum_hex(&ciphertext);
+                Ok(SealedObject::Static {
+                    enc_version: ENVELOPE_VERSION,
+                    key_id: key.key_id().to_owned(),
+                    cipher: CIPHER_AES_256_GCM.into(),
+                    nonce: URL_SAFE_NO_PAD.encode(nonce),
+                    checksum,
+                    body: URL_SAFE_NO_PAD.encode(ciphertext),
+                })
+            }
         }
     }
 
-    /// Reverse of [`Vault::seal`].
+    /// Reverse of [`Vault::seal_object`]: verify the envelope's shape,
+    /// checksum and provider against this vault, then return the body.
     ///
     /// # Errors
-    /// Returns [`VaultError::NotConfigured`] when the blob was sealed but no
-    /// vault provider is configured, plus `Malformed`, `ProviderMismatch`,
-    /// `KeyMismatch` and `Crypto` as the blob dictates.
-    pub fn unseal(&self, sealed: &str, aad: &str) -> Result<Vec<u8>, VaultError> {
-        match self {
-            Self::Noop => Err(VaultError::NotConfigured),
-            Self::Static(key) => key.unseal(sealed, aad),
-        }
+    /// Returns [`VaultError::Malformed`] for an unknown envelope version,
+    /// unsupported cipher or bad encoding/checksum, [`VaultError::ProviderMismatch`]
+    /// when the object was written by another provider,
+    /// [`VaultError::KeyMismatch`] when it was written under another key id,
+    /// and [`VaultError::Crypto`] when authentication fails.
+    pub fn unseal_object(&self, sealed: &SealedObject, aad: &str) -> Result<Json, VaultError> {
+        let payload = match sealed {
+            SealedObject::None {
+                enc_version,
+                checksum,
+                body,
+            } => {
+                expect_enc_version(*enc_version)?;
+                if !matches!(self, Self::Noop) {
+                    return Err(VaultError::ProviderMismatch("none".into()));
+                }
+                let payload = serialize_body(body)?;
+                expect_checksum(checksum, &payload)?;
+                payload
+            }
+            SealedObject::Static {
+                enc_version,
+                key_id,
+                cipher,
+                nonce,
+                checksum,
+                body,
+            } => {
+                expect_enc_version(*enc_version)?;
+                let Self::Static(key) = self else {
+                    return Err(VaultError::ProviderMismatch("static".into()));
+                };
+                if cipher != CIPHER_AES_256_GCM {
+                    return Err(VaultError::Malformed(format!(
+                        "unsupported cipher {cipher}"
+                    )));
+                }
+                let ciphertext = URL_SAFE_NO_PAD
+                    .decode(body)
+                    .map_err(|_| VaultError::Malformed("body is not valid base64".into()))?;
+                expect_checksum(checksum, &ciphertext)?;
+                let nonce_bytes = URL_SAFE_NO_PAD
+                    .decode(nonce)
+                    .map_err(|_| VaultError::Malformed("nonce is not valid base64".into()))?;
+                let nonce_bytes: [u8; NONCE_LEN] =
+                    nonce_bytes.try_into().map_err(|bytes: Vec<u8>| {
+                        VaultError::Malformed(format!(
+                            "nonce is {} bytes, expected {NONCE_LEN}",
+                            bytes.len()
+                        ))
+                    })?;
+                if key.key_id() != key_id {
+                    return Err(VaultError::KeyMismatch {
+                        expected: key.key_id().to_owned(),
+                        found: key_id.clone(),
+                    });
+                }
+                key.cipher()
+                    .decrypt(
+                        Nonce::from_slice(&nonce_bytes),
+                        Payload {
+                            msg: &ciphertext,
+                            aad: aad.as_bytes(),
+                        },
+                    )
+                    .map_err(|_| VaultError::Crypto)?
+            }
+        };
+        serde_json::from_slice(&payload)
+            .map_err(|err| VaultError::Malformed(format!("unsealed body is not valid JSON: {err}")))
+    }
+}
+
+fn expect_enc_version(found: u32) -> Result<(), VaultError> {
+    if found == ENVELOPE_VERSION {
+        Ok(())
+    } else {
+        Err(VaultError::Malformed(format!(
+            "unsupported envelope version {found}"
+        )))
+    }
+}
+
+fn expect_checksum(checksum: &str, payload: &[u8]) -> Result<(), VaultError> {
+    if checksum == checksum_hex(payload) {
+        Ok(())
+    } else {
+        Err(VaultError::Malformed(
+            "payload does not match its checksum".into(),
+        ))
+    }
+}
+
+fn serialize_body(body: &Json) -> Result<Vec<u8>, VaultError> {
+    serde_json::to_vec(body).map_err(|err| VaultError::Encode(err.to_string()))
+}
+
+fn checksum_hex(payload: &[u8]) -> String {
+    let digest = Sha256::digest(payload);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn validate_key_id(key_id: &str) -> Result<(), VaultError> {
+    let ok = !key_id.is_empty()
+        && key_id.len() <= 64
+        && key_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
+    if ok {
+        Ok(())
+    } else {
+        Err(VaultError::KeyId(key_id.into()))
     }
 }
 
@@ -238,34 +340,74 @@ mod tests {
         Vault::Static(StaticKey::new("k1", &[7u8; KEY_LEN]).unwrap())
     }
 
-    #[test]
-    fn seal_round_trips_with_bound_aad() {
-        let vault = static_vault();
-        let blob = vault.seal(b"super secret", "source/prod/cred").unwrap();
-        assert!(blob.starts_with("tarnenc:v1:static:k1:"), "{blob}");
-        assert!(!blob.contains("secret"), "{blob}");
-        assert_eq!(
-            vault.unseal(&blob, "source/prod/cred").unwrap(),
-            b"super secret"
-        );
+    fn snapshot_body() -> Json {
+        serde_json::json!({"epoch": "epoch-1", "sources": {}})
     }
 
     #[test]
-    fn aad_and_key_material_bind_the_blob() {
+    fn a_none_envelope_is_exactly_this_json() {
+        // Hand-derived golden: provider tag, envelope fields in order, the
+        // body nested verbatim, nothing else. Any shape drift changes these
+        // bytes and must change this test.
+        let envelope = Vault::Noop
+            .seal_object(snapshot_body(), "tenant/acme")
+            .unwrap();
+        let body_text = serde_json::to_string(&snapshot_body()).unwrap();
+        let digest = Sha256::digest(body_text.as_bytes());
+        let mut checksum = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(checksum, "{byte:02x}");
+        }
+        let expected = format!(
+            r#"{{"provider":"none","enc_version":1,"checksum":"{checksum}","body":{body_text}}}"#
+        );
+        assert_eq!(serde_json::to_string(&envelope).unwrap(), expected);
+    }
+
+    #[test]
+    fn a_static_envelope_hides_the_body_and_round_trips() {
         let vault = static_vault();
-        let blob = vault.seal(b"super secret", "source/prod/cred").unwrap();
+        let body = serde_json::json!({"epoch": "s3cret-epoch"});
+        let envelope = vault.seal_object(body.clone(), "tenant/acme").unwrap();
+        let text = serde_json::to_string(&envelope).unwrap();
+        assert!(!text.contains("s3cret-epoch"), "{text}");
+        let SealedObject::Static {
+            key_id,
+            cipher,
+            nonce,
+            checksum,
+            ..
+        } = &envelope
+        else {
+            panic!("expected the static carrier: {envelope:?}");
+        };
+        assert_eq!(key_id, "k1");
+        assert_eq!(cipher, "aes-256-gcm");
+        assert_eq!(checksum.len(), 64);
         assert_eq!(
-            vault.unseal(&blob, "source/other/cred"),
+            URL_SAFE_NO_PAD.decode(nonce).unwrap().len(),
+            NONCE_LEN,
+            "{text}"
+        );
+        assert_eq!(vault.unseal_object(&envelope, "tenant/acme").unwrap(), body);
+    }
+
+    #[test]
+    fn aad_and_key_material_bind_the_envelope() {
+        let vault = static_vault();
+        let envelope = vault.seal_object(snapshot_body(), "tenant/acme").unwrap();
+        assert_eq!(
+            vault.unseal_object(&envelope, "tenant/other"),
             Err(VaultError::Crypto)
         );
         let other_material = Vault::Static(StaticKey::new("k1", &[8u8; KEY_LEN]).unwrap());
         assert_eq!(
-            other_material.unseal(&blob, "source/prod/cred"),
+            other_material.unseal_object(&envelope, "tenant/acme"),
             Err(VaultError::Crypto)
         );
         let other_id = Vault::Static(StaticKey::new("k2", &[7u8; KEY_LEN]).unwrap());
         assert_eq!(
-            other_id.unseal(&blob, "source/prod/cred"),
+            other_id.unseal_object(&envelope, "tenant/acme"),
             Err(VaultError::KeyMismatch {
                 expected: "k2".into(),
                 found: "k1".into(),
@@ -274,53 +416,152 @@ mod tests {
     }
 
     #[test]
-    fn tampered_ciphertexts_fail_authentication() {
+    fn tampering_is_rejected_at_each_layer() {
         let vault = static_vault();
-        let blob = vault.seal(b"super secret", "aad").unwrap();
-        let (prefix, encoded) = blob.rsplit_once(':').unwrap();
-        let mut decoded = URL_SAFE_NO_PAD.decode(encoded).unwrap();
-        let last = decoded.len() - 1;
-        decoded[last] ^= 0x01;
-        let tampered = format!("{prefix}:{}", URL_SAFE_NO_PAD.encode(decoded));
-        assert_eq!(vault.unseal(&tampered, "aad"), Err(VaultError::Crypto));
-    }
+        let envelope = vault.seal_object(snapshot_body(), "aad").unwrap();
+        let SealedObject::Static {
+            nonce,
+            checksum,
+            body,
+            ..
+        } = envelope
+        else {
+            unreachable!()
+        };
+        let rebuild = |nonce: &str, checksum: String, body: String| SealedObject::Static {
+            enc_version: ENVELOPE_VERSION,
+            key_id: "k1".into(),
+            cipher: CIPHER_AES_256_GCM.into(),
+            nonce: nonce.to_owned(),
+            checksum,
+            body,
+        };
 
-    #[test]
-    fn blobs_from_other_providers_or_versions_are_rejected() {
-        let vault = static_vault();
-        assert_eq!(
-            vault.unseal("tarnenc:v1:kms:arn:aws:kms:blob", "aad"),
-            Err(VaultError::ProviderMismatch("kms".into()))
+        // A flipped ciphertext byte trips the checksum first: corruption is
+        // detected without involving any key.
+        let mut flipped = URL_SAFE_NO_PAD.decode(&body).unwrap();
+        let last = flipped.len() - 1;
+        flipped[last] ^= 0x01;
+        let flipped_body = URL_SAFE_NO_PAD.encode(&flipped);
+        let stale_over_flipped = rebuild(&nonce, checksum.clone(), flipped_body.clone());
+        assert!(matches!(
+            vault.unseal_object(&stale_over_flipped, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("checksum"),
+        ));
+
+        // The same flip with a corrected checksum reaches the AEAD tag.
+        let forged = rebuild(&nonce, checksum_hex(&flipped), flipped_body);
+        assert_eq!(vault.unseal_object(&forged, "aad"), Err(VaultError::Crypto));
+
+        // A stale checksum alone is malformed.
+        let stale_checksum = SealedObject::None {
+            enc_version: ENVELOPE_VERSION,
+            checksum: "00".repeat(64),
+            body: snapshot_body(),
+        };
+        assert!(matches!(
+            Vault::Noop.unseal_object(&stale_checksum, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("checksum"),
+        ));
+
+        // Bad envelope versions fail closed.
+        let newer = SealedObject::None {
+            enc_version: ENVELOPE_VERSION + 1,
+            checksum: checksum_hex(&serde_json::to_vec(&snapshot_body()).unwrap()),
+            body: snapshot_body(),
+        };
+        assert!(matches!(
+            Vault::Noop.unseal_object(&newer, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("envelope version"),
+        ));
+
+        // Unsupported ciphers and broken base64 are malformed, not crypto.
+        let carrier =
+            |nonce: &str, cipher: &str, checksum: String, body: String| SealedObject::Static {
+                enc_version: ENVELOPE_VERSION,
+                key_id: "k1".into(),
+                cipher: cipher.to_owned(),
+                nonce: nonce.to_owned(),
+                checksum,
+                body,
+            };
+        let bad_cipher = carrier(&nonce, "aes-128-gcm", checksum.clone(), body.clone());
+        assert!(matches!(
+            vault.unseal_object(&bad_cipher, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("cipher"),
+        ));
+        let short_nonce = carrier(
+            &URL_SAFE_NO_PAD.encode([0u8; NONCE_LEN - 1]),
+            CIPHER_AES_256_GCM,
+            checksum.clone(),
+            body.clone(),
         );
         assert!(matches!(
-            vault.unseal("tarnenc:v2:static:k1:blob", "aad"),
-            Err(VaultError::Malformed(_))
+            vault.unseal_object(&short_nonce, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("nonce"),
         ));
+        let bad_body = carrier(&nonce, CIPHER_AES_256_GCM, checksum, "!!!".into());
         assert!(matches!(
-            vault.unseal("plaintext", "aad"),
-            Err(VaultError::Malformed(_))
+            vault.unseal_object(&bad_body, "aad"),
+            Err(VaultError::Malformed(detail)) if detail.contains("base64"),
         ));
     }
 
     #[test]
-    fn noop_vault_refuses_both_directions() {
-        assert_eq!(
-            Vault::Noop.seal(b"x", "aad"),
-            Err(VaultError::NotConfigured)
+    fn the_envelope_schema_is_closed() {
+        // Unknown fields and unknown providers must fail the parse, not leak
+        // through as ignored data.
+        assert!(
+            serde_json::from_str::<SealedObject>(
+                r#"{"provider":"none","enc_version":1,"checksum":"c","body":{},"extra":1}"#
+            )
+            .is_err()
         );
-        assert_eq!(
-            Vault::Noop.unseal("tarnenc:v1:static:k1:blob", "aad"),
-            Err(VaultError::NotConfigured)
+        assert!(
+            serde_json::from_str::<SealedObject>(
+                r#"{"provider":"kms","enc_version":1,"wrapped_dek":"x","body":"x"}"#
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn nonces_are_random_so_identical_plaintexts_seal_differently() {
-        let vault = static_vault();
-        assert_ne!(
-            vault.seal(b"x", "aad").unwrap(),
-            vault.seal(b"x", "aad").unwrap()
+    fn the_provider_must_match_the_configured_vault() {
+        let none = Vault::Noop.seal_object(snapshot_body(), "aad").unwrap();
+        assert_eq!(
+            static_vault().unseal_object(&none, "aad"),
+            Err(VaultError::ProviderMismatch("none".into()))
         );
+        let sealed = static_vault().seal_object(snapshot_body(), "aad").unwrap();
+        assert_eq!(
+            Vault::Noop.unseal_object(&sealed, "aad"),
+            Err(VaultError::ProviderMismatch("static".into()))
+        );
+    }
+
+    #[test]
+    fn none_envelopes_are_deterministic_and_static_ones_are_not() {
+        let none_a = Vault::Noop.seal_object(snapshot_body(), "aad").unwrap();
+        let none_b = Vault::Noop.seal_object(snapshot_body(), "aad").unwrap();
+        assert_eq!(none_a, none_b);
+        let sealed_a = static_vault().seal_object(snapshot_body(), "aad").unwrap();
+        let sealed_b = static_vault().seal_object(snapshot_body(), "aad").unwrap();
+        assert_ne!(sealed_a, sealed_b);
+    }
+
+    #[test]
+    fn noop_vault_round_trips_verbatim() {
+        let body = snapshot_body();
+        let envelope = Vault::Noop.seal_object(body.clone(), "aad").unwrap();
+        assert_eq!(
+            envelope,
+            SealedObject::None {
+                enc_version: ENVELOPE_VERSION,
+                checksum: checksum_hex(&serde_json::to_vec(&body).unwrap()),
+                body: body.clone(),
+            }
+        );
+        assert_eq!(Vault::Noop.unseal_object(&envelope, "aad").unwrap(), body);
     }
 
     #[test]

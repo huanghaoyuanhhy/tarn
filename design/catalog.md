@@ -115,10 +115,15 @@ decoding — a torn or tampered commit is never silently skipped.
   — so a delete/recreate always produces a new incarnation. Absence of the
   entry is deletion; there is no `deleted_at`.
 
-Source static credentials are sealed through the credentials vault when a
-snapshot is encoded and unsealed when it is decoded. The associated data is
-`tenant/{tenant}/source/{name}/cred`, so a sealed blob cannot be replayed
-under another tenant's same-named Source.
+The snapshot body is the vault's unit of protection: at encode time the whole
+serialized body goes into a versioned JSON envelope — AES-256-GCM ciphertext
+under an encrypting vault, nested plain JSON under `Vault::Noop` — and at
+decode time the envelope is opened before the body parses. The version
+object's own key (`tenants/<tenant>/catalog/versions/<v>.json`) is bound as
+associated data, so an envelope cannot be replayed under another tenant or
+another chain version, and a checksum over the stored payload bytes detects
+torn writes without involving any key. No per-field decision ever decides
+what is protected: every future entity field is covered by construction.
 
 ## 4. Head discovery and the freshness probe
 
@@ -366,13 +371,14 @@ Unit tests run on `ram`, where conditional creates are natively atomic and
 races are decided by the store, not by lock timing:
 
 - hand-derived fixtures for the version-key arithmetic (`u64::MAX`
-  subtraction, 20-digit padding, malformed rejections) and the genesis body
-  bytes;
-- a tamper matrix over the checksum envelope (flipped byte, truncation,
-  unknown field, wrong schema version) and the body-vs-key version binding;
+  subtraction, 20-digit padding, malformed rejections), the typed genesis
+  bytes and the exact envelope JSON;
+- a tamper matrix over the vault envelope (flipped ciphertext byte, stale
+  checksum, truncation, unknown field, wrong provider, wrong envelope
+  version) and the body-vs-key version binding;
 - lifecycle: create/update/no-op/delete/recreate, timestamps and revision
-  freshness; sealed credentials never touch stored bytes; cross-tenant
-  replay of a sealed blob fails;
+  freshness; a sealed body never touches stored bytes in plaintext;
+  cross-tenant and cross-version replay of an envelope fails;
 - race properties: N concurrent writers land contiguously with exactly one
   commit per version; identical puts collapse into one version; different
   specs race to a last-writer-wins state;

@@ -13,11 +13,13 @@
 //! snapshot, and the delete/recreate race of the per-entity record model is
 //! gone — both operations are ordered by the version chain.
 //!
-//! Source static credentials are sealed through the credentials vault
-//! ([`tarn_core::vault`]) when a snapshot is encoded and unsealed when it is
-//! decoded, with the tenant and source bound into the associated data, so
-//! the store never holds plaintext secrets and a sealed blob cannot be
-//! replayed across tenants.
+//! Snapshot bodies are sealed through the credentials vault
+//! ([`tarn_core::vault`]) when a version object is encoded and opened when it
+//! is decoded: the whole body is the unit of protection, and the version
+//! object's own key is bound into the associated data, so the store never
+//! holds plaintext catalog content and an object cannot be replayed across
+//! tenants or versions. [`Vault::Noop`] writes the same envelope with the
+//! body in plain JSON.
 //!
 //! History and audit are deliberately not part of the chain. An append-only
 //! event stream, if required, is a separate system that never sits on the
@@ -328,7 +330,7 @@ impl CatalogState {
                     detail: "version chain is exhausted".into(),
                 });
             };
-            let bytes = applied.snapshot.encode(&self.vault, tenant)?;
+            let bytes = applied.snapshot.encode(&self.vault, tenant, next_version)?;
             match self.store.create_new(&key, &bytes).await {
                 Ok(()) => {
                     // Head assertion and compaction scan in one listing.
@@ -635,8 +637,9 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Build a catalog over one object store. The vault seals Source static
-    /// credentials at rest; [`Vault::Noop`] keeps snapshots plaintext.
+    /// Build a catalog over one object store. The vault seals snapshot
+    /// bodies at rest; [`Vault::Noop`] stores them as plain JSON in the same
+    /// envelope.
     #[must_use]
     pub fn new(store: ObjectStore, vault: Vault) -> Self {
         Self {
@@ -709,7 +712,7 @@ impl Catalog {
     pub async fn init(&self, epoch: &str) -> Result<String, RepoError> {
         let tenant = request_tenant();
         let snapshot = CatalogSnapshot::genesis(1, epoch);
-        let bytes = snapshot.encode(&self.state.vault, &tenant)?;
+        let bytes = snapshot.encode(&self.state.vault, &tenant, 1)?;
         let key = version_key(&tenant, 1).expect("the genesis version is 1");
         match self.state.store.create_new(&key, &bytes).await {
             Ok(()) => {

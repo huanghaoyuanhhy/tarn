@@ -60,10 +60,11 @@ type = "iam"
 # [storage]
 # provider = "ram"
 
-# Credentials vault: seals Source static credentials before they are written
-# to the catalog, so the metadata storage alone (a leaked bucket, a backup)
-# never exposes a secret. Provider shapes mirror the [storage] section.
-# Defaults to "noop" — plain JSON — when the section is absent.
+# Credentials vault: seals whole catalog snapshot bodies before they are
+# written, so the metadata storage alone (a leaked bucket, a backup) never
+# exposes any catalog content — credentials and metadata alike. Provider
+# shapes mirror the [storage] section. Defaults to "noop" — the same JSON
+# envelope with the body in plain JSON — when the section is absent.
 
 # Fixed-key vault: AES-256-GCM under a 256-bit key. Exactly one of `key`
 # (inline base64, convenient for tests) or `key_env` (name of the environment
@@ -74,7 +75,7 @@ type = "iam"
 # provider = "static"
 #
 # [vault.provider_config]
-# # Identifier embedded in every sealed blob; change it together with the
+# # Identifier embedded in every sealed object; change it together with the
 # # material when rotating.
 # key_id = "k1"
 # # export TARN_VAULT_KEY_K1="$(openssl rand -base64 32)"

@@ -114,7 +114,7 @@ mod tests {
     async fn put_version(store: &ObjectStore, tenant: &TenantId, version: u64, epoch: &str) {
         let key = version_key(tenant, version).unwrap();
         let bytes = CatalogSnapshot::genesis(version, epoch)
-            .encode(&Vault::Noop, tenant)
+            .encode(&Vault::Noop, tenant, version)
             .unwrap();
         store.create_new(&key, &bytes).await.unwrap();
     }

@@ -95,15 +95,6 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
                 // No static keys: OpenDAL falls back to its default
                 // credential chain (env, profile, IMDS).
                 Credentials::Iam => {}
-                // Sealed blobs are the catalog's storage-internal form; they
-                // must have been unsealed before an operator is built.
-                Credentials::Sealed { .. } => {
-                    return Err(Error::new(
-                        ErrorKind::ConfigInvalid,
-                        "sealed credentials are a catalog-internal storage form \
-                         and cannot build an operator",
-                    ));
-                }
             }
             Operator::new(builder)
         }

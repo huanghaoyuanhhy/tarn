@@ -179,7 +179,7 @@ async fn delete_removes_and_then_404s() {
 }
 
 #[tokio::test]
-async fn credentials_are_sealed_at_rest_and_plaintext_in_memory() {
+async fn snapshot_bodies_are_sealed_at_rest_and_plaintext_in_memory() {
     let catalog = ram_catalog(Vault::Static(
         StaticKey::new("test-key", &[0x2Au8; 32]).unwrap(),
     ));

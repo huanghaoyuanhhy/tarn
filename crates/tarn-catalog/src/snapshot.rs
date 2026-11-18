@@ -1,19 +1,23 @@
 //! The catalog snapshot: one commit of one tenant's version chain.
 //!
-//! Every chain object is a complete snapshot of the tenant's entities. There
-//! are no tombstones — a deleted entity is simply absent from newer
-//! snapshots — and no per-entity objects. Each file is a checksum envelope:
-//! the SHA-256 of the JSON body in hex, a newline, the JSON body. Any torn or
-//! tampered file fails the checksum before decoding, loudly, and a body whose
-//! embedded `version` disagrees with the key it was read under is rejected.
+//! Every chain object is a complete snapshot of the tenant's entities,
+//! wrapped in the vault's JSON envelope ([`tarn_core::vault::SealedObject`]):
+//! under an encrypting vault the whole body is AES-256-GCM ciphertext bound
+//! to the object's own storage key, under [`Vault::Noop`] the body is nested
+//! verbatim — either way the envelope is the only stored shape, so no
+//! per-field decision ever decides what is protected. There are no
+//! tombstones — a deleted entity is simply absent from newer snapshots — and
+//! no per-entity objects. A body whose embedded `version` disagrees with the
+//! key it is read under is rejected, and the same key binds the envelope's
+//! associated data, so an object cannot be replayed under another tenant or
+//! another chain version.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tarn_core::mount::{MountPath, MountSpec};
-use tarn_core::source::{Credentials, SourceName, SourceSpec};
-use tarn_core::vault::Vault;
+use tarn_core::source::{SourceName, SourceSpec};
+use tarn_core::vault::{SealedObject, Vault};
 
 use crate::layout::TenantId;
 use crate::repository::RepoError;
@@ -84,36 +88,45 @@ impl CatalogSnapshot {
         }
     }
 
-    /// Encode the snapshot for storage: seal Source static credentials, then
-    /// prepend the body's SHA-256 to the JSON body.
+    /// Encode the snapshot for storage: serialize the body and hand it to
+    /// the vault's object envelope, which seals it — or nests it verbatim
+    /// under [`Vault::Noop`] — with the version object's own key bound as
+    /// associated data.
     ///
     /// # Errors
     /// Returns [`RepoError::Encode`] when the snapshot cannot be serialized
-    /// or a credential cannot be sealed.
-    pub fn encode(&self, vault: &Vault, tenant: &TenantId) -> Result<Vec<u8>, RepoError> {
-        let mut sealed = self.clone();
-        for (name, entry) in &mut sealed.sources {
-            let spec =
-                seal_source_credentials(vault, &credentials_aad(tenant, name), entry.spec.clone())?;
-            entry.spec = spec;
+    /// or `version` is not the version the snapshot commits as, and
+    /// [`RepoError::Vault`] when sealing fails.
+    pub fn encode(
+        &self,
+        vault: &Vault,
+        tenant: &TenantId,
+        version: u64,
+    ) -> Result<Vec<u8>, RepoError> {
+        if version != self.version {
+            return Err(RepoError::Encode(format!(
+                "snapshot body says version {} but is encoded as {version}",
+                self.version
+            )));
         }
-        let json = serde_json::to_vec(&sealed)
-            .map_err(|err| RepoError::Encode(format!("version {}: {err}", self.version)))?;
-        let mut bytes = checksum_hex(&json).into_bytes();
-        bytes.push(b'\n');
-        bytes.extend_from_slice(&json);
-        Ok(bytes)
+        let aad = object_aad(tenant, version)?;
+        let body = serde_json::to_value(self)
+            .map_err(|err| RepoError::Encode(format!("version {version}: {err}")))?;
+        let envelope = vault.seal_object(body, &aad)?;
+        serde_json::to_vec(&envelope)
+            .map_err(|err| RepoError::Encode(format!("version {version}: {err}")))
     }
 
-    /// Decode and fully validate one stored snapshot: checksum first, then
-    /// structure, then the key-version binding, then entity keys, specs and
-    /// credential unsealing. Every failure is a loud
-    /// [`RepoError::Corrupt`] — a commit that does not parse must never be
-    /// silently skipped.
+    /// Decode and fully validate one stored snapshot: envelope shape and
+    /// checksum first, then unsealing, then structure, then the
+    /// key-version binding, then entity keys and specs. Every failure is a
+    /// loud [`RepoError::Corrupt`] — a commit that does not parse must never
+    /// be silently skipped.
     ///
     /// # Errors
-    /// Returns [`RepoError::Corrupt`] for any checksum, shape, version or
-    /// credential problem.
+    /// Returns [`RepoError::Corrupt`] for any envelope, version or
+    /// validation problem, and [`RepoError::Vault`] is impossible here:
+    /// unsealing failures are corruption of this object, not of the vault.
     pub fn decode(
         bytes: &[u8],
         vault: &Vault,
@@ -124,16 +137,13 @@ impl CatalogSnapshot {
             key: version_key_name(tenant, key_version),
             detail,
         };
-        let Some(split) = bytes.iter().position(|byte| *byte == b'\n') else {
-            return Err(corrupt(
-                "snapshot envelope is missing its checksum line".into(),
-            ));
-        };
-        let (checksum, json) = (&bytes[..split], &bytes[split + 1..]);
-        if checksum_hex(json).as_bytes() != checksum {
-            return Err(corrupt("snapshot body does not match its checksum".into()));
-        }
-        let mut snapshot: Self = serde_json::from_slice(json)
+        let aad = object_aad(tenant, key_version).map_err(|err| corrupt(err.to_string()))?;
+        let envelope: SealedObject = serde_json::from_slice(bytes)
+            .map_err(|err| corrupt(format!("snapshot envelope does not parse: {err}")))?;
+        let body = vault
+            .unseal_object(&envelope, &aad)
+            .map_err(|err| corrupt(format!("snapshot envelope does not open: {err}")))?;
+        let snapshot: Self = serde_json::from_value(body)
             .map_err(|err| corrupt(format!("snapshot body does not parse: {err}")))?;
         if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {
             return Err(corrupt(format!(
@@ -150,7 +160,7 @@ impl CatalogSnapshot {
         if snapshot.epoch.is_empty() {
             return Err(corrupt("snapshot epoch is empty".into()));
         }
-        for (name, entry) in &mut snapshot.sources {
+        for (name, entry) in &snapshot.sources {
             if entry.revision.is_empty() {
                 return Err(corrupt(format!("source {name:?} has an empty revision")));
             }
@@ -160,18 +170,6 @@ impl CatalogSnapshot {
                 .spec
                 .validate()
                 .map_err(|err| corrupt(format!("stored source {name:?} is invalid: {err}")))?;
-            let spec = unseal_source_credentials(
-                vault,
-                &credentials_aad(tenant, name),
-                entry.spec.clone(),
-            )
-            .map_err(|err| match err {
-                // Unsealing failures are corruption of this object, not of
-                // the vault.
-                RepoError::Corrupt { detail, .. } => corrupt(detail),
-                other => other,
-            })?;
-            entry.spec = spec;
         }
         for (path, entry) in &snapshot.mounts {
             if entry.revision.is_empty() {
@@ -194,10 +192,11 @@ impl CatalogSnapshot {
     }
 }
 
-/// Whether the value is a canonical hyphenated lowercase UUID — the one
-/// spelling index-plane keys and records share with entity revisions.
-fn is_canonical_uuid(value: &str) -> bool {
-    uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
+/// Associated data binding a sealed snapshot to its own object key, so an
+/// object cannot be replayed under another tenant or another chain version.
+fn object_aad(tenant: &TenantId, version: u64) -> Result<String, RepoError> {
+    crate::layout::version_key(tenant, version)
+        .ok_or_else(|| RepoError::Encode(format!("version {version} is not a chain version")))
 }
 
 /// Rebuild the version object key from the tenant and version — for error
@@ -207,74 +206,18 @@ fn version_key_name(tenant: &TenantId, version: u64) -> String {
         .unwrap_or_else(|| format!("tenants/{}/versions/<invalid:{version}>", tenant.as_str()))
 }
 
-/// Associated data binding a sealed credential blob to one tenant's one
-/// Source, so a blob cannot be replayed under another tenant's same-named
-/// Source — or anywhere else.
-fn credentials_aad(tenant: &TenantId, name: &str) -> String {
-    format!("tenant/{tenant}/source/{name}/cred")
-}
-
-fn checksum_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
-}
-
-fn seal_source_credentials(
-    vault: &Vault,
-    aad: &str,
-    spec: SourceSpec,
-) -> Result<SourceSpec, RepoError> {
-    let SourceSpec::S3(mut config) = spec else {
-        return Ok(spec);
-    };
-    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
-    config.cred = match cred {
-        cred @ Credentials::Static { .. } if vault.is_encrypting() => {
-            let plaintext =
-                serde_json::to_vec(&cred).map_err(|err| RepoError::Encode(format!("{err}")))?;
-            let blob = vault.seal(&plaintext, aad)?;
-            Credentials::Sealed { blob }
-        }
-        cred => cred,
-    };
-    Ok(SourceSpec::S3(config))
-}
-
-fn unseal_source_credentials(
-    vault: &Vault,
-    aad: &str,
-    spec: SourceSpec,
-) -> Result<SourceSpec, RepoError> {
-    let SourceSpec::S3(mut config) = spec else {
-        return Ok(spec);
-    };
-    let cred = std::mem::replace(&mut config.cred, Credentials::Anonymous);
-    config.cred = match cred {
-        Credentials::Sealed { blob } => {
-            let plaintext = vault.unseal(&blob, aad).map_err(|err| RepoError::Corrupt {
-                key: String::new(),
-                detail: format!("sealed credentials do not unseal: {err}"),
-            })?;
-            serde_json::from_slice(&plaintext).map_err(|err| RepoError::Corrupt {
-                key: String::new(),
-                detail: format!("sealed credentials do not decode: {err}"),
-            })?
-        }
-        cred => cred,
-    };
-    Ok(SourceSpec::S3(config))
+/// Whether the value is a canonical hyphenated lowercase UUID — the one
+/// spelling index-plane keys and records share with entity revisions.
+fn is_canonical_uuid(value: &str) -> bool {
+    uuid::Uuid::parse_str(value).is_ok_and(|parsed| parsed.to_string() == value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sha2::{Digest, Sha256};
     use tarn_core::mount::{CachePolicy, DistanceMetric, TableFormat, VectorSchema};
-    use tarn_core::source::S3ProviderConfig;
+    use tarn_core::source::{Credentials, S3ProviderConfig};
     use tarn_core::vault::StaticKey;
 
     fn tenant() -> TenantId {
@@ -297,21 +240,29 @@ mod tests {
     }
 
     #[test]
-    fn the_genesis_body_is_exactly_this_json() {
-        // Hand-derived golden: field order, map shapes, nothing else. Any
-        // schema drift changes these bytes and must change this test.
-        let bytes = CatalogSnapshot::genesis(1, "epoch-1")
-            .encode(&Vault::Noop, &tenant())
-            .unwrap();
-        let (checksum, body) = bytes.split_at(65);
-        assert_eq!(checksum[64], b'\n');
+    fn a_none_envelope_is_exactly_this_json() {
+        // Hand-derived golden. Two shapes are pinned: the typed snapshot
+        // serializes with schema_version first (schema drift changes those
+        // bytes), and the stored envelope nests the body — re-canonicalized
+        // with sorted keys — under its checksum, nothing else around it.
+        let snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         assert_eq!(
-            std::str::from_utf8(body).unwrap(),
+            serde_json::to_string(&snapshot).unwrap(),
             r#"{"schema_version":2,"version":1,"epoch":"epoch-1","sources":{},"mounts":{}}"#
         );
-        assert_eq!(checksum.len(), 65);
-        // The checksum line is 64 lowercase hex characters.
-        assert!(checksum[..64].iter().all(u8::is_ascii_hexdigit));
+        let bytes = snapshot.encode(&Vault::Noop, &tenant(), 1).unwrap();
+        let body_text =
+            r#"{"epoch":"epoch-1","mounts":{},"schema_version":2,"sources":{},"version":1}"#;
+        let digest = Sha256::digest(body_text.as_bytes());
+        let mut checksum = String::with_capacity(64);
+        for byte in digest {
+            use std::fmt::Write as _;
+            let _ = write!(checksum, "{byte:02x}");
+        }
+        let expected = format!(
+            r#"{{"provider":"none","enc_version":1,"checksum":"{checksum}","body":{body_text}}}"#
+        );
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
     }
 
     fn mount_fixture() -> MountSpec {
@@ -359,7 +310,7 @@ mod tests {
         // The entry survives the envelope's encode/decode round trip.
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         snapshot.mounts.insert("/finance/reports".into(), entry);
-        let bytes = snapshot.encode(&Vault::Noop, &tenant()).unwrap();
+        let bytes = snapshot.encode(&Vault::Noop, &tenant(), 1).unwrap();
         let decoded = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant(), 1).unwrap();
         assert_eq!(
             decoded.mounts["/finance/reports"].system.index_id,
@@ -391,7 +342,7 @@ mod tests {
                     },
                 },
             );
-            let bytes = snapshot.encode(&Vault::Noop, &tenant).unwrap();
+            let bytes = snapshot.encode(&Vault::Noop, &tenant, 1).unwrap();
             let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 1).unwrap_err();
             let RepoError::Corrupt { detail, .. } = err else {
                 panic!("expected corruption for {bad:?}");
@@ -404,30 +355,41 @@ mod tests {
     fn decode_rejects_tampered_bodies() {
         let tenant = tenant();
         let good = CatalogSnapshot::genesis(1, "epoch-1")
-            .encode(&Vault::Noop, &tenant)
+            .encode(&Vault::Noop, &tenant, 1)
             .unwrap();
 
-        // A flipped byte in the body fails the checksum.
+        // A flipped byte inside a string value stays valid JSON but fails
+        // the envelope checksum.
         let mut tampered = good.clone();
-        let last = tampered.len() - 1;
-        tampered[last] ^= 0x01;
-        assert!(CatalogSnapshot::decode(&tampered, &Vault::Noop, &tenant, 1).is_err());
+        let mark = b"epoch-1";
+        let at = tampered
+            .windows(mark.len())
+            .position(|window| window == mark)
+            .unwrap();
+        tampered[at] ^= 0x01;
+        let err = CatalogSnapshot::decode(&tampered, &Vault::Noop, &tenant, 1).unwrap_err();
+        let RepoError::Corrupt { detail, .. } = err else {
+            panic!("expected corruption");
+        };
+        assert!(
+            detail.contains("checksum") || detail.contains("parse"),
+            "{detail}"
+        );
 
-        // A truncated envelope has no complete checksum line.
+        // A truncated envelope does not parse.
         assert!(CatalogSnapshot::decode(&good[..40], &Vault::Noop, &tenant, 1).is_err());
 
-        // A valid checksum around a body with an unknown field still fails:
-        // the schema is closed.
-        let mut foreign: CatalogSnapshot = CatalogSnapshot::genesis(1, "epoch-1");
+        // A correctly checksummed envelope around a body with an unknown
+        // field still fails: the snapshot schema is closed.
+        let mut foreign = CatalogSnapshot::genesis(2, "epoch-1");
         foreign.version = 2;
-        let json = serde_json::to_vec(&foreign).unwrap();
-        let mut hacked = serde_json::from_slice::<serde_json::Value>(&json).unwrap();
+        let mut hacked = serde_json::to_value(&foreign).unwrap();
         hacked["surprise"] = serde_json::Value::Bool(true);
-        let body = serde_json::to_vec(&hacked).unwrap();
-        let mut envelope = checksum_hex(&body).into_bytes();
-        envelope.push(b'\n');
-        envelope.extend_from_slice(&body);
-        let err = CatalogSnapshot::decode(&envelope, &Vault::Noop, &tenant, 2).unwrap_err();
+        let bytes = Vault::Noop
+            .seal_object(hacked, &object_aad(&tenant, 2).unwrap())
+            .unwrap();
+        let bytes = serde_json::to_vec(&bytes).unwrap();
+        let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 2).unwrap_err();
         assert!(
             matches!(err, RepoError::Corrupt { .. }),
             "unknown fields must be rejected: {err}"
@@ -438,13 +400,23 @@ mod tests {
     fn the_body_must_agree_with_its_key_version() {
         let tenant = tenant();
         let bytes = CatalogSnapshot::genesis(4, "epoch-1")
-            .encode(&Vault::Noop, &tenant)
+            .encode(&Vault::Noop, &tenant, 4)
             .unwrap();
         let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 5).unwrap_err();
         let RepoError::Corrupt { detail, .. } = err else {
             panic!("expected corruption: {err}");
         };
         assert!(detail.contains("version 4"), "{detail}");
+    }
+
+    #[test]
+    fn encoding_a_snapshot_under_the_wrong_version_is_rejected() {
+        // The encode-side guard mirrors decode's: an envelope committed as
+        // version 2 must not carry a body that says 1.
+        let err = CatalogSnapshot::genesis(1, "epoch-1")
+            .encode(&Vault::Noop, &tenant(), 2)
+            .unwrap_err();
+        assert!(matches!(err, RepoError::Encode(_)), "{err}");
     }
 
     #[test]
@@ -455,16 +427,16 @@ mod tests {
         )
         .unwrap();
         hacked["schema_version"] = serde_json::Value::from(99);
-        let body = serde_json::to_vec(&hacked).unwrap();
-        let mut envelope = checksum_hex(&body).into_bytes();
-        envelope.push(b'\n');
-        envelope.extend_from_slice(&body);
-        let err = CatalogSnapshot::decode(&envelope, &Vault::Noop, &tenant, 1).unwrap_err();
+        let bytes = Vault::Noop
+            .seal_object(hacked, &object_aad(&tenant, 1).unwrap())
+            .unwrap();
+        let bytes = serde_json::to_vec(&bytes).unwrap();
+        let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 1).unwrap_err();
         assert!(matches!(err, RepoError::Corrupt { .. }), "{err}");
     }
 
     #[test]
-    fn sealed_credentials_never_touch_the_stored_bytes() {
+    fn the_whole_body_never_reaches_storage_plaintext() {
         let tenant = tenant();
         let vault = Vault::Static(StaticKey::new("test-key", &[0x2Au8; 32]).unwrap());
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
@@ -478,7 +450,9 @@ mod tests {
             },
         );
 
-        let bytes = snapshot.encode(&vault, &tenant).unwrap();
+        let bytes = snapshot.encode(&vault, &tenant, 1).unwrap();
+        // Credentials and metadata alike: the envelope's only plaintexts are
+        // its own carrier fields.
         assert!(
             !window_contains(&bytes, b"AKIA_EXAMPLE"),
             "stored bytes leak the access key"
@@ -486,6 +460,10 @@ mod tests {
         assert!(
             !window_contains(&bytes, b"secret"),
             "stored bytes leak the secret key"
+        );
+        assert!(
+            !window_contains(&bytes, b"epoch-1"),
+            "stored bytes leak snapshot metadata"
         );
 
         let decoded = CatalogSnapshot::decode(&bytes, &vault, &tenant, 1).unwrap();
@@ -504,7 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sealed_blob_is_bound_to_its_tenant_and_source() {
+    fn a_sealed_object_is_bound_to_its_tenant_and_version() {
         let vault = Vault::Static(StaticKey::new("test-key", &[0x2Au8; 32]).unwrap());
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         snapshot.sources.insert(
@@ -517,16 +495,24 @@ mod tests {
             },
         );
         let bytes = snapshot
-            .encode(&vault, &TenantId::new("acme").unwrap())
+            .encode(&vault, &TenantId::new("acme").unwrap(), 1)
             .unwrap();
 
-        // Replaying the blob under another tenant's same-named source must
-        // not unseal.
+        // Replaying the object under another tenant's same version must not
+        // open.
         let err = CatalogSnapshot::decode(&bytes, &vault, &TenantId::new("default").unwrap(), 1)
             .unwrap_err();
         assert!(
             matches!(err, RepoError::Corrupt { .. }),
             "cross-tenant replay must fail: {err}"
+        );
+
+        // Nor under the same tenant's other version.
+        let err = CatalogSnapshot::decode(&bytes, &vault, &TenantId::new("acme").unwrap(), 2)
+            .unwrap_err();
+        assert!(
+            matches!(err, RepoError::Corrupt { .. }),
+            "cross-version replay must fail: {err}"
         );
     }
 

@@ -7,14 +7,14 @@
 //! shape mirrors the Source API request body (`PUT /v1/sources/{source_name}`)
 //! from the design document, so the same storage can later be registered as a
 //! Source verbatim. The `vault` section uses the same provider-tagged shape
-//! and controls how Source credentials are sealed at rest in the catalog.
+//! and controls how catalog snapshot bodies are sealed at rest.
 
 use std::path::{Path, PathBuf};
 
 use tokio::fs;
 
 use serde::Deserialize;
-use tarn_core::source::{Credentials, SourceSpec};
+use tarn_core::source::SourceSpec;
 use tarn_core::vault::{StaticKey, Vault};
 
 /// Top-level startup configuration.
@@ -27,8 +27,9 @@ pub struct Config {
     /// Tarn's own object storage, shared by both planes: every tenant's
     /// subtree under `_tarn/v1/tenants/<tenant>/`.
     pub storage: SourceSpec,
-    /// Credentials vault sealing Source secrets at rest. Defaults to
-    /// [`VaultConfig::Noop`] — plain JSON — when the section is absent.
+    /// Credentials vault sealing catalog snapshot bodies at rest. Defaults
+    /// to [`VaultConfig::Noop`] — the same envelope with the body in plain
+    /// JSON — when the section is absent.
     #[serde(default)]
     pub vault: VaultConfig,
 }
@@ -63,12 +64,11 @@ fn default_bind() -> String {
     rename_all = "snake_case"
 )]
 pub enum VaultConfig {
-    /// Store Source credentials as plain JSON in the catalog records. The
-    /// development default; records written this way stay readable when a
-    /// vault is configured later.
+    /// Store snapshot bodies as plain JSON inside the catalog envelope. The
+    /// development default.
     #[default]
     Noop,
-    /// Seal static credentials locally with AES-256-GCM under a fixed key.
+    /// Seal snapshot bodies locally with AES-256-GCM under a fixed key.
     Static(StaticVaultConfig),
     /// Reserved for a KMS-backed provider; not implemented yet.
     Kms,
@@ -128,8 +128,8 @@ impl VaultConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticVaultConfig {
-    /// Identifier embedded in every sealed blob; change it together with the
-    /// material when rotating.
+    /// Identifier embedded in every sealed object; change it together with
+    /// the material when rotating.
     #[serde(default = "default_key_id")]
     pub key_id: String,
     /// Inline base64 of the 32 key bytes. Convenient for tests; prefer
@@ -191,21 +191,11 @@ impl Config {
         Ok(config)
     }
 
-    /// Fail fast at startup: semantic requirements of the catalog provider
-    /// and the vault.
+    /// Fail fast at startup: semantic requirements of the storage provider.
     fn validate(&self) -> Result<(), ConfigError> {
         self.storage
             .validate()
-            .map_err(|err| ConfigError::Invalid(err.to_string()))?;
-        if let SourceSpec::S3(pc) = &self.storage
-            && matches!(pc.cred, Credentials::Sealed { .. })
-        {
-            return Err(ConfigError::Invalid(
-                "cred.type = sealed is a storage-internal form and cannot be used in configuration"
-                    .into(),
-            ));
-        }
-        Ok(())
+            .map_err(|err| ConfigError::Invalid(err.to_string()))
     }
 }
 
@@ -509,8 +499,19 @@ mod tests {
         assert_eq!(config.vault.provider_name(), "static");
         let vault = config.vault.build().unwrap();
         assert!(vault.is_encrypting());
-        let sealed = vault.seal(b"secret", "aad").unwrap();
-        assert!(sealed.starts_with("tarnenc:v1:static:k1:"), "{sealed}");
+        let sealed = vault
+            .seal_object(serde_json::json!({"epoch": "secret-epoch"}), "aad")
+            .unwrap();
+        let tarn_core::vault::SealedObject::Static {
+            ref key_id,
+            ref cipher,
+            ..
+        } = sealed
+        else {
+            panic!("expected the static carrier: {sealed:?}");
+        };
+        assert_eq!(key_id, "k1");
+        assert_eq!(cipher, "aes-256-gcm");
     }
 
     #[test]
@@ -621,6 +622,8 @@ mod tests {
 
     #[test]
     fn rejects_sealed_storage_credentials() {
+        // `sealed` was once a catalog-internal credential form; the schema is
+        // closed, so it now fails the parse itself, not a later validation.
         let err = Config::parse(
             r#"
             [storage]
@@ -635,7 +638,7 @@ mod tests {
             "#,
         )
         .unwrap_err();
-        assert!(matches!(err, ConfigError::Invalid(_)));
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
     }
 
     /// The storage section parses to a `SourceSpec`, serializes back to TOML,

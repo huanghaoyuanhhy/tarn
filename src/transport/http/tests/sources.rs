@@ -99,8 +99,8 @@ async fn invalid_requests_map_to_400_and_404() {
     assert_eq!(body["error"], "invalid_input");
 }
 
-/// Sealed credentials are the catalog's storage-internal form; a client must
-/// not be able to plant one through the API.
+/// `sealed` was once a catalog-internal credential form; the credential
+/// schema is closed, so a client cannot plant a foreign type through the API.
 #[tokio::test]
 async fn sealed_credentials_are_rejected_as_input() {
     let app = app().await;
@@ -116,7 +116,7 @@ async fn sealed_credentials_are_rejected_as_input() {
         body["message"]
             .as_str()
             .unwrap()
-            .contains("sealed credentials"),
+            .contains("unknown variant"),
         "{body}"
     );
 }
