@@ -1,143 +1,228 @@
+<div align="center">
+
 # Tarn
 
-[简体中文](README.zh-CN.md)
+**Stateless vector and scalar search engine for Lakehouse tables on object storage.**
 
-Tarn is a search engine for the Lakehouse. It aims to provide a unified logical namespace, vector similarity search, and scalar filtering for Iceberg, Parquet, and other data stored on object storage systems such as S3.
+[![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
+[![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen)](Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](Cargo.toml)
 
-Inspired by the Linux VFS, Tarn uses a three-layer architecture that separates physical storage, logical mounts, and query execution. Queries target logical paths without exposing the location or credentials of the underlying object storage.
+English · [简体中文](README.zh-CN.md)
 
-> **Project status**: Tarn is in early development. The Source and Mount control planes are working end to end: Sources and Mounts are stored as single objects in an object-storage catalog and committed with atomic conditional writes, and the HTTP service exposes the Source and Mount APIs below. The search pipeline is still design-stage, and Mount responses currently carry the published mapping only—snapshot, schema, and stats fields arrive with the table-format readers.
+[Highlights](#highlights) · [Quick Start](#quick-start) · [Architecture](#architecture) · [API and CLI](#api-and-cli) · [Configuration](#configuration) · [Roadmap](#project-status-and-roadmap) · [Design Docs](#design-documents)
 
-## Core Design Principles
+</div>
 
-- **Object-storage-only persistence**: Object storage—not necessarily S3—is the sole persistence layer and the single source of truth for all data and metadata. Tarn does not persist state on local disks or in an external database.
-- **Completely stateless services**: Service processes retain no state across requests. Source registrations, Mount mappings, and other control-plane metadata are stored in object storage, allowing every node to rebuild its working state and be replaced or scaled independently.
-- **Disposable caches**: In-memory routing and metadata caches can always be reconstructed from object storage. Cache loss or process restarts never lose authoritative data or metadata.
+---
 
-## Design Goals
+Tarn searches embeddings and scalar predicates directly over Apache Iceberg tables backed by Parquet on object storage — without copying data into a stateful vector database or exposing storage credentials to query callers.
 
-- **Decouple storage from compute**: Centrally manage object storage connections and credentials, allowing tables to reuse storage configurations through mounts.
-- **Provide a unified logical namespace**: Map storage subpaths to logical paths such as `/finance/reports`, hiding physical data layouts from queries.
-- **Support hybrid vector and scalar search**: Offer Cosine, L2, and Inner Product distance metrics alongside structured JSON filters.
-- **Read object storage on demand**: Reduce scan volume with metadata pruning and HTTP Range requests, fetching projection columns only for the final Top-K results.
-- **Embrace Lakehouse-native data**: Design query execution around Iceberg snapshots, manifest statistics, and the Parquet columnar layout.
+Inspired by the Linux VFS, Tarn separates **physical storage (`Source`)**, **logical mounts (`Mount`)**, and **query execution (`Search`)**. Queries address canonical logical paths such as `/finance/reports` and run over either a parallel exact scan or an immutable sidecar ANN index (`.tidx`) stored in object storage.
 
-## Architecture
+> [!WARNING]
+> **Early development — no compatibility guarantees.** Tarn is still in an early stage of development and is not yet production-ready. HTTP APIs, CLI commands, TOML configuration, catalog snapshot schemas, index metadata, and `.tidx` storage formats may change in breaking ways without backward compatibility or migration support.
 
-```text
-┌───────────────────────────────────────────────────────────────┐
-│ Source: Physical Storage                                      │
-│ S3 endpoint / region / bucket / credentials / connections     │
-└──────────────────────────┬────────────────────────────────────┘
-                           │ Source + subpath
-                           ▼
-┌───────────────────────────────────────────────────────────────┐
-│ Mount: Logical Namespace (VFS)                                │
-│ Logical path / format / vector column / metric / cache TTL    │
-└──────────────────────────┬────────────────────────────────────┘
-                           │ Path + vector + filter
-                           ▼
-┌───────────────────────────────────────────────────────────────┐
-│ Search: Query Execution                                       │
-│ Routing → metadata pruning → vector scan → Top-K → projection │
-└───────────────────────────────────────────────────────────────┘
-```
+## Highlights
 
-| Concept | Responsibility |
-| --- | --- |
-| **Source** | Manages the S3 bucket, base path, region, endpoint, and credentials independently of table schemas. |
-| **Mount** | Maps a Source subpath to a logical path and binds the table format, vector column, distance metric, and metadata cache TTL. |
-| **Search** | Executes queries against logical paths and accesses data through mounts without directly handling storage credentials. |
+- **Object-storage-only persistence**: Object storage is the sole source of truth for control-plane metadata, `.tidx` sidecar indexes, and build staging. Tarn keeps no local database and no cross-request server state.
+- **Disposable caches**: Every node can be replaced or scaled horizontally at any time; in-memory and local NVMe caches are purely rebuildable projections.
+- **VFS-style namespace decoupling**: Register physical storage once as a `Source`, mount table subpaths to logical paths, and run searches without passing storage locations or credentials on the query path.
+- **Dual execution (Exact Scan + IVF-RaBitQ / SQ8 ANN)**: Automatically serves unfiltered queries through published immutable `.tidx` indexes (1-bit RaBitQ coarse retrieval + in-index SQ8 refine + exact supplement scan for unindexed files), and falls back transparently to a parallel exact scan with Iceberg manifest pruning, Parquet row-group pruning, position-delete subtraction, and page-index late projection.
+- **Durable, resumable index construction**: `tarn index-build` and `tarn index-resume` execute budgeted sampling, deterministic IVF + orthogonal rotation training, single-scan Map with bounded spill, streaming `.tidx` Reduce, row-identity auditing, and atomic version-chain publication.
+- **Two-tier read-through index cache**: Optional Foyer cache (`mem`, `hybrid`, or `disk_all`, with `psync` or Linux `io_uring`) keeps hot centroids and routing metadata in RAM and chunk extents on local NVMe with zero invalidation logic.
+- **Encrypted control plane in pure safe Rust**: Optional AES-256-GCM `[vault]` seals catalog snapshots at rest; the entire workspace enforces `#![forbid(unsafe_code)]` with LLVM auto-vectorized Cosine, L2, and Inner Product kernels.
 
-## Query Execution Pipeline
+## Quick Start
 
-1. **Route resolution**: Resolve the request path to its Mount using an in-memory longest-prefix-match (LPM) radix tree.
-2. **Metadata pruning**: Skip irrelevant data files using min/max statistics from Iceberg manifests or Parquet footers.
-3. **Vector scanning**: Use S3 HTTP Range requests to read only the target vector column chunks from candidate Parquet files.
-4. **Distance calculation**: Calculate distances with SIMD-accelerated kernels and maintain results in a heap bounded by `top_k`.
-5. **Lazy projection**: Fetch the scalar columns specified by `columns` only for the final Top-K rows, reducing network overhead for wide tables.
-
-## Build and Run
+Try the complete end-to-end flow locally in about a minute — no S3 bucket required.
 
 ### Prerequisites
 
-- Rust 1.89 or later (the project uses Rust 2024 edition)
-- Cargo
+- **Rust 1.94+** (Rust 2024 edition) and Cargo
 
-### Local Development
+### 1. Seed a sample Iceberg table locally
 
 ```bash
-cargo build --workspace
-cargo run
-cargo test --workspace
+cargo run --example seed_fs_fixture -- /tmp/tarn-data
 ```
 
-The server loads the startup configuration, initializes the catalog in the configured object storage, and serves the Source and Mount APIs on `127.0.0.1:8080` by default (see the `[server]` section below). `provider = "ram"` keeps all metadata in process memory, which is handy for trying the API without any storage setup.
+This writes a 3-row, 3-dimensional Iceberg v2 + Parquet table under `/tmp/tarn-data/table/`.
 
-## Configuration
+### 2. Configure and start Tarn
 
-On startup, Tarn reads a TOML configuration file. The path is resolved in the following order:
-
-1. `--config <path>` command-line argument
-2. `TARN_CONFIG` environment variable
-3. `tarn.toml` in the working directory (default)
-
-The optional `server` section sets the HTTP listener:
+Create a minimal `tarn.toml` (git-ignored) backed by a local directory for Tarn's catalog and index plane:
 
 ```toml
 [server]
 bind = "127.0.0.1:8080"
-```
 
-The `storage` section defines Tarn's own object storage, shared by both planes: the catalog keeps its control-plane records here under `_tarn/v1/catalog/`, and the planned index plane keeps immutable artifacts and a stable `index-meta.json` under its own key prefix. Its structure mirrors the Source API (`PUT /v1/sources/{source_name}`) request body, so the same storage can later be registered as a Source verbatim. Three providers are supported:
-
-```toml
-# S3 and S3-compatible stores (MinIO, OSS, R2, ...)
-[storage]
-provider = "s3"
-
-[storage.provider_config]
-bucket = "corp-lakehouse"
-base_path = "warehouse"
-region = "us-west-2"
-
-[storage.provider_config.cred]
-type = "iam"
-
-# A local directory (single-host: catalog writers are serialized with a
-# file lock, sharing the root across hosts is not supported)
 [storage]
 provider = "fs"
 
 [storage.provider_config]
-root = "/tmp/tarn-data"
-
-# Process-local memory for tests and development; metadata is lost on restart
-[storage]
-provider = "ram"
+root = "/tmp/tarn-catalog"
 ```
 
-For `s3`, credential types are `iam`, `static` (with `access_key_id`, `secret_access_key`, and an optional `session_token`), and `anonymous`. S3-compatible stores such as MinIO can set `endpoint` and `force_path_style`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template; copy it to `tarn.toml` (git-ignored) and edit.
+Start the HTTP server:
 
-The catalog is a **per-tenant version chain**: every commit is a complete JSON snapshot of the tenant's entities, published by atomically creating the next version object (`If-None-Match: *`). There are no tombstones — a delete is absence from the next snapshot — and no overwrite CAS anywhere in the write path. See the [Catalog design](design/catalog.md) for the snapshot schema, the freshness probe and the submit loop. `fs` and `ram` serialize conditional writes in-process, so they are scoped to one writer process: `fs` is a local testing and experience backend, and production requires an S3-compatible store with atomic and conditional writes. The S3 path is exercised against RustFS by `crates/tarn-catalog/tests/s3_live.rs` (ignored by default).
+```bash
+cargo run
+```
 
-## API
+> **Tip**: For zero-disk control-plane testing, set `provider = "ram"` under `[storage]` (metadata is lost on restart). Production deployments should use an S3-compatible store with server-side conditional writes (`If-None-Match: *`).
 
-All endpoints use `/v1/{action}/{*path}` prefix routing. The Source and Mount endpoints below are implemented; the Search endpoints are still design-stage. Mount responses currently carry the published mapping only; snapshot, schema, and stats fields arrive with the table-format readers.
+### 3. Register a Source, mount the table, and search
 
-| Method | Path | Purpose | Status |
+In another terminal:
+
+```bash
+# 1. Register the local fixture directory as a physical Source
+curl -sS -X PUT http://localhost:8080/v1/sources/local-lake \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "provider": "fs",
+    "provider_config": { "root": "/tmp/tarn-data" }
+  }'
+
+# 2. Mount the Iceberg table at a logical path
+curl -sS -X PUT http://localhost:8080/v1/mounts/demo/reports \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "source": "local-lake",
+    "subpath": "table",
+    "format": "iceberg",
+    "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
+    "cache_policy": { "metadata_ttl_seconds": 300 }
+  }'
+
+# 3. Inspect live table metadata (snapshot, schema, file/row stats)
+curl -sS http://localhost:8080/v1/mounts/demo/reports
+
+# 4. Run a vector search (uses exact scan because no index is published yet)
+curl -sS -X POST http://localhost:8080/v1/search/demo/reports \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "vector": [1.0, 2.0, 1.0],
+    "top_k": 2,
+    "columns": ["id"]
+  }'
+```
+
+### 4. Build an ANN index and search again
+
+Build and atomically publish a `.tidx` index generation for `/demo/reports`:
+
+```bash
+cargo run -- index-build --mount /demo/reports
+```
+
+Re-run the same `POST /v1/search/demo/reports` request — Tarn automatically discovers the published generation and serves it over the ANN path (`"execution": "ann"`, `"plan_reason": "ann"`), while `"mode": "exact"` forces a full exact scan at any time.
+
+## Architecture
+
+```mermaid
+flowchart TB
+    Client["Client (HTTP / CLI)"]
+
+    subgraph Server["Tarn Stateless Process"]
+        direction TB
+        API["HTTP API (/v1/sources, /v1/mounts, /v1/search)"]
+        CLI["CLI (index-build / index-resume)"]
+        Catalog["Catalog + Vault (AES-256-GCM)"]
+        Planner["Query Planner & Executor (Scan / ANN)"]
+        Builder["Index Builder (Sample -> Map -> Reduce -> Audit)"]
+        Cache["Foyer Read-Through Cache (RAM / NVMe, disposable)"]
+    end
+
+    subgraph OwnStore["Tarn-Owned Object Storage (_tarn/v1/tenants/...)"]
+        Meta["Catalog Version Chain (catalog/versions/)"]
+        Idx["Published TIDX Segments & Index Meta (indexes/)"]
+        Stage["Durable Build Staging (staging/)"]
+    end
+
+    subgraph DataStore["User Data Sources (S3 / FS / RAM)"]
+        Iceberg["Iceberg Metadata & Manifests"]
+        Parquet["Parquet Data & Position-Delete Files (HTTP Range)"]
+    end
+
+    Client --> API
+    Client --> CLI
+    API --> Catalog
+    API --> Planner
+    CLI --> Catalog
+    CLI --> Builder
+
+    Catalog --> Meta
+    Builder --> Stage
+    Builder --> Idx
+    Builder --> Iceberg
+    Builder --> Parquet
+
+    Planner --> Idx
+    Planner --> Cache
+    Cache --> Idx
+    Planner --> Iceberg
+    Planner --> Parquet
+```
+
+### Core Concepts
+
+| Concept | Responsibility |
+| --- | --- |
+| **Source** | Manages physical storage configuration (`s3`, `fs`, `ram`), endpoints, and credentials independently of table schemas. Never echoed back over HTTP. |
+| **Mount** | Maps a Source subpath to a canonical logical path (`/finance/reports`) and binds table format, vector schema, optional `id_column`, cache policy, and an engine-minted write-once `index_id` (UUIDv7). |
+| **Search** | Resolves a mount once per request from a single catalog snapshot and executes hybrid vector + scalar search without exposing storage credentials to the executor. |
+
+### Query Execution Paths
+
+A rule-based planner validates the query against the resolved table schema and selects one of two execution paths:
+
+1. **ANN Path (`mode = "auto"`, published index matches snapshot, unfiltered)**:
+   - Pins the head of the mount's immutable index-meta version chain and verifies binding against the resolved snapshot, schema identity, and vector configuration.
+   - Probes top `nprobe` IVF centroids from the shared training artifact, fetches bounded byte ranges from immutable `.tidx` segments (optionally through the Foyer cache), generates candidates with **1-bit RaBitQ**, and rescores them against the chunks' **SQ8 refine** blocks.
+   - Merges exact scan results from any unindexed `scan_files` in the same snapshot, performs late projection for the final Top-K rows, and transparently falls back to a full exact scan on any index fault.
+2. **Exact Scan Path (`mode = "exact"`, filtered queries, or no applicable index)**:
+   - Prunes files with Iceberg manifest min/max bounds and null counts, then prunes Parquet row groups using footer statistics.
+   - Applies Iceberg position deletes, reads only required columns via bounded parallel HTTP Range requests (`FileScanner` morsel pump), evaluates the JSON filter AST with SQL three-valued logic, scores surviving rows with auto-vectorized Cosine/L2/IP kernels into a bounded Top-K heap, and fetches payload columns only for the final `k` hits using Parquet offset indexes when present.
+
+### Durable Index Build Pipeline
+
+`tarn index-build` runs a stage-checkpointed pipeline whose intermediate records live in object storage so interrupted runs can resume cleanly via `tarn index-resume`:
+
+```text
+Plan Capture (pin snapshot + files)
+  → Stage 1: Budgeted Row-Group Sampling & Deterministic IVF + Rotation Training
+  → Stage 2: Single-Scan Parallel Map (assign clusters, encode, write bounded spills)
+  → Stage 3: Bounded Reduce per Partition (assemble immutable .tidx segments + SQ8 refine)
+  → Stage 4: Generation-Wide Source-Row Identity Audit
+  → Stage 5: Atomic Version-Chain Index-Meta Publication
+```
+
+## API and CLI
+
+### HTTP Endpoints
+
+All endpoints use `/v1/{action}/{*path}` prefix routing. Every endpoint below is implemented.
+
+| Method | Path | Purpose | Notes |
 | --- | --- | --- | --- |
-| `PUT` | `/v1/sources/{source_name}` | Register or update a physical storage Source | Implemented |
-| `GET` | `/v1/sources/{source_name}` | Check Source connectivity | Implemented |
-| `GET` | `/v1/sources` | List registered Sources | Implemented |
-| `DELETE` | `/v1/sources/{source_name}` | Delete a Source (removes it from the catalog; data is untouched) | Implemented |
-| `PUT` | `/v1/mounts/{*path}` | Create or update a logical mount | Implemented |
-| `GET` | `/v1/mounts/{*path}` | Get Mount metadata | Implemented |
-| `GET` | `/v1/mounts` | List all mounts | Implemented |
-| `DELETE` | `/v1/mounts/{*path}` | Unmount a path (removes it from the catalog) | Implemented |
-| `POST` | `/v1/search/{*path}` | Execute vector search and scalar filtering | Planned |
+| `PUT` | `/v1/sources/{source_name}` | Register or update a Source | `201 Created` / `200 OK`; credentials never echoed |
+| `GET` | `/v1/sources/{source_name}` | Probe Source reachability | `200 OK` with observed `status.phase`: `ready` or `unreachable` |
+| `GET` | `/v1/sources` | List registered Sources | `200 OK`, ordered by name (`status.phase = "published"`) |
+| `DELETE` | `/v1/sources/{source_name}` | Remove a Source from catalog | `204 No Content`; underlying data untouched |
+| `PUT` | `/v1/mounts/{*path}` | Create or update a logical Mount | `201 Created` / `200 OK`; mints write-once `index_id` |
+| `GET` | `/v1/mounts/{*path}` | Inspect Mount + live table state | `200 OK` with observed `status` (`snapshot_id`, `schema`, `stats`) |
+| `GET` | `/v1/mounts` | List all Mounts | `200 OK`, ordered by path (`status.phase = "published"`) |
+| `DELETE` | `/v1/mounts/{*path}` | Unmount a logical path | `204 No Content` |
+| `POST` | `/v1/search/{*path}` | Execute vector + scalar search | `200 OK`; supports `auto` (ANN/fallback) and `exact` modes |
 
-### 1. Register a Source
+> **Observed state vs. request errors**: Single-resource `GET` for Sources and Mounts separates published metadata from server-observed state under `status` (analogous to Kubernetes `status`). Reachability or table-observation failures are reported under `status.phase` + `status.reason` with `200 OK`; only missing catalog records (`404`) or catalog outages (`5xx`) fail the HTTP request. `POST /v1/search/{*path}` always fails the request on resolution or read faults so errors are never confused with empty results.
+>
+> All error responses use `{"error": "<code>", "message": "..."}` with codes `invalid_input` (`400`), `not_found` (`404`), `conflict` (`409`), `unavailable` (`503`), and `internal` (`500`).
+
+<details>
+<summary><strong>1. Source API example (PUT / GET)</strong></summary>
 
 ```bash
 curl -X PUT http://localhost:8080/v1/sources/s3-prod \
@@ -155,22 +240,25 @@ curl -X PUT http://localhost:8080/v1/sources/s3-prod \
   }'
 ```
 
-The first registration answers `201 Created`, updates answer `200 OK`, and responses never echo credentials:
+`PUT` and `GET /v1/sources` return `"status": { "phase": "published" }` without probing the backend:
 
 ```json
 {
   "source_name": "s3-prod",
   "provider": "s3",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
   "created_at": 1793404800,
   "updated_at": 1793404900
 }
 ```
 
-`GET` probes the configured backend (a `list` against its root) and answers `200 OK` with the same body when reachable, or `503 Service Unavailable` when the probe fails. As with Mounts, the server-observed state lives under the `status` object (`phase` only for Sources today). `DELETE` answers `204 No Content` and removes the record from the catalog; re-registering the same name later is an ordinary create with a fresh revision. Errors use `{"error": "<code>", "message": "..."}` with codes `invalid_input`, `not_found`, `conflict`, `unavailable`, and `internal`.
+`GET /v1/sources/s3-prod` runs a root `list` connectivity probe and returns `200 OK` with `"phase": "ready"` or `"phase": "unreachable"` (plus `"reason"`).
 
-### 2. Mount a Source subpath
+</details>
+
+<details>
+<summary><strong>2. Mount API example (PUT / GET)</strong></summary>
 
 ```bash
 curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
@@ -184,13 +272,14 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
       "metric": "cosine",
       "dimension": 3
     },
+    "id_column": "doc_id",
     "cache_policy": {
       "metadata_ttl_seconds": 300
     }
   }'
 ```
 
-`source` must be a registered Source; mounting an unregistered one answers `404 Not Found`. The first mount of a path answers `201 Created`, updates answer `200 OK`:
+Response (`201 Created` on create, `200 OK` on update):
 
 ```json
 {
@@ -198,27 +287,39 @@ curl -X PUT http://localhost:8080/v1/mounts/finance/reports \
   "source": "s3-prod",
   "subpath": "finance/quarterly_reports",
   "format": "iceberg",
-  "status": { "phase": "ready" },
+  "status": { "phase": "published" },
   "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
   "cache_policy": { "metadata_ttl_seconds": 300 },
   "revision": "8f14e45fceea167a5a36dedd4bea2543",
+  "index_id": "0196f8a2-7c4e-7b20-9a1d-3f8c2e6b1d04",
   "created_at": 1793404800,
   "updated_at": 1793404900
 }
 ```
 
-`subpath` is optional and defaults to the Source root; it must be a relative path without empty, `.`, or `..` segments. `format` accepts `iceberg`, `parquet`, `milvus_backup`, and `auto` (default). Distance metrics are `cosine` (default), `l2`, and `ip`. `vector_schema.dimension` declares the vector length the column carries; it is required, and a query whose vector has a different length is rejected with `400 Bad Request` at resolution time, before any table metadata is read. A `metadata_ttl_seconds` of `-1` pins the metadata without expiration. Logical paths must be canonical (no empty, `.`, or `..` segments, no trailing slash).
+- `subpath`: optional relative canonical path (defaults to Source root).
+- `format`: `iceberg`, `parquet`, `milvus_backup`, or `auto` (default). Iceberg and `auto` (detecting Iceberg) currently have table readers.
+- `vector_schema`: `column`, `metric` (`cosine` default, `l2`, `ip`), and required `dimension` (wrong-length query vectors are rejected with `400` before reading table metadata).
+- `id_column`: optional string column for hit IDs; when omitted, falls back to the first non-nullable string column, then to the physical row locator (`"<file>#<row>"`).
+- `cache_policy.metadata_ttl_seconds`: non-negative seconds, or `-1` (pinned).
+- `GET /v1/mounts/finance/reports` computes live table observation under `status`: `phase` (`ready`, `pending`, `published`, `unresolvable`, `invalid`, `unreachable`, or `error`), plus `snapshot_id`, `schema`, and `stats` (`total_data_files`, `total_records`) when resolved.
 
-`GET /v1/mounts/{*path}` keeps the published mapping at the top level and puts the observed table state under `status` (the Kubernetes status analogue), computed on read from object storage and never persisted: `status.phase` is always present, while `status.snapshot_id`, `status.schema` (rendered field types such as `list[float32]`), and `status.stats` (`total_data_files`, `total_records`) appear for formats with a reader. An `iceberg` mount whose subpath holds no table answers `404 Not Found`, and a vector column that is not a `list<float32>` field of the table schema answers `400 Bad Request`. `DELETE` answers `204 No Content` and removes the record from the catalog. Re-mounting a deleted path is an ordinary create with a fresh revision, and Mounts hold only the Source's logical name—deleting a Source later does not transactionally delete its Mounts (see the [Catalog design](design/catalog.md)).
+</details>
 
-### 3. Execute a Search (planned)
+<details>
+<summary><strong>3. Search API example (POST /v1/search/{*path})</strong></summary>
 
 ```bash
 curl -X POST http://localhost:8080/v1/search/finance/reports \
   -H 'Content-Type: application/json' \
   -d '{
-    "vector": [0.034, -0.125, 0.892, 0.007],
+    "vector": [0.034, -0.125, 0.892],
     "top_k": 10,
+    "mode": "auto",
+    "ann": {
+      "nprobe": 16,
+      "candidate_limit": 256
+    },
     "filter": {
       "and": [
         { "field": "year", "op": "gte", "value": 2025 },
@@ -229,50 +330,211 @@ curl -X POST http://localhost:8080/v1/search/finance/reports \
   }'
 ```
 
-Filters use a JSON AST with `and`, `or`, and `not` logical branches, together with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, and `in` comparison operators. `is_null` and `is_not_null` test missing values without a `value` field. Ordinary comparisons follow SQL three-valued logic: null comparisons are `UNKNOWN`, remain `UNKNOWN` under `not`, and do not pass the filter; use `is_null` to select them explicitly.
+- `mode`: `"auto"` (default — uses published ANN index when applicable, otherwise scans) or `"exact"` (never consults the index plane; rejects `ann` params with `400`).
+- `ann`: optional `nprobe` (default `16`, max `4096`) and per-segment `candidate_limit` (default `256`, max `65536`, must be `>= top_k`).
+- `filter`: JSON AST with `and`, `or`, `not`, comparisons `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in`, and null predicates `is_null`, `is_not_null` (without `value`). Ordinary comparisons follow SQL three-valued logic (`UNKNOWN` remains `UNKNOWN` under `not` and does not pass; use `is_null` explicitly).
+
+Example response (includes full execution and I/O telemetry):
+
+```json
+{
+  "took_ms": 12,
+  "returned_hits": 1,
+  "execution": "scan",
+  "plan_reason": "the published index provides no scalar predicate execution; scanning the full snapshot",
+  "io": { "object_gets": 3, "range_gets": 4, "bytes_read": 65536 },
+  "index_io": { "object_gets": 2, "range_gets": 0, "bytes_read": 4096 },
+  "counters": {
+    "files_total": 8,
+    "files_scanned": 2,
+    "row_groups_total": 16,
+    "row_groups_scanned": 3,
+    "rows_scanned": 24576,
+    "rows_selected": 412
+  },
+  "hits": [
+    {
+      "id": "doc-42",
+      "score": 0.9412,
+      "fields": { "doc_id": "doc-42", "title": "Q4 Earnings" }
+    }
+  ]
+}
+```
+
+When the ANN path executes, `execution` is `"ann"`, `index_generation` carries the generation UUID, and `ann` reports `probed_clusters`, `empty_clusters`, `segments_opened`, `chunks_read`, `rows_scored`, `candidates_kept`, `rerank_rows`, `rerank_row_groups`, and `supplement_files`.
+
+</details>
+
+### CLI Subcommands
+
+```bash
+# Serve the HTTP API (default subcommand)
+tarn [--config <path>] serve
+
+# Capture a build plan and build + publish an index generation for a mount
+tarn [--config <path>] index-build --mount /finance/reports
+
+# Resume an interrupted or failed build from its durable checkpoints
+tarn [--config <path>] index-resume --tenant default --index <index_id> --plan <plan_id>
+```
+
+## Configuration
+
+Tarn reads a TOML config file resolved in order: `--config <path>` → `TARN_CONFIG` env var → `./tarn.toml`. See [`tarn.example.toml`](tarn.example.toml) for a fully commented template.
+
+| Section | Required | Purpose |
+| --- | --- | --- |
+| `[server]` | Optional | HTTP listener address (`bind`, default `127.0.0.1:8080`). |
+| `[storage]` | Required | Tarn's own object storage (`s3`, `fs`, or `ram`), mirroring the Source API schema. |
+| `[vault]` | Optional | At-rest envelope sealing for catalog snapshots: `noop` (default), `static` (AES-256-GCM), `kms` (reserved). |
+| `[index.cache]` | Optional | Foyer two-tier read-through cache for immutable index artifacts (`mem`, `hybrid`, `disk_all`). Disabled when omitted. |
+
+```toml
+[server]
+bind = "127.0.0.1:8080"
+
+[storage]
+provider = "s3"
+
+[storage.provider_config]
+bucket = "corp-lakehouse"
+base_path = "warehouse"
+region = "us-west-2"
+# endpoint = "http://127.0.0.1:9000"  # for S3-compatible stores (MinIO, RustFS, OSS, R2)
+# force_path_style = true
+
+[storage.provider_config.cred]
+type = "iam"                          # "iam" | "static" | "anonymous"
+
+# Optional: seal catalog snapshots at rest with AES-256-GCM
+[vault]
+provider = "static"
+
+[vault.provider_config]
+key_id = "k1"
+key_env = "TARN_VAULT_KEY_K1"         # export TARN_VAULT_KEY_K1="$(openssl rand -base64 32)"
+
+# Optional: two-tier Foyer read-through cache for published index artifacts
+[index.cache]
+layout = "hybrid"                     # "mem" | "hybrid" | "disk_all"
+engine = "psync"                      # "psync" (default) | "uring" (Linux io_uring)
+direct = false                        # true enables O_DIRECT on Linux
+dir = "/var/cache/tarn"
+meta_memory_bytes = 268435456         # 256 MiB (centroids & routing metadata)
+data_memory_bytes = 67108864          # 64 MiB resident slice for chunk extents
+disk_bytes = 4294967296               # 4 GiB per hybrid tier
+```
+
+<details>
+<summary><strong>Local development storage backends (fs / ram) & storage layout</strong></summary>
+
+```toml
+# Single-process local directory (testing and local experience only)
+[storage]
+provider = "fs"
+
+[storage.provider_config]
+root = "/tmp/tarn-catalog"
+
+# Process-local memory (zero setup; metadata lost on restart)
+[storage]
+provider = "ram"
+```
+
+Tarn namespaces all internal state per tenant under `_tarn/v1/tenants/<tenant>/`:
+
+- `catalog/versions/{u64::MAX - version:020}.json` — reverse-ordered immutable JSON snapshots committed via `If-None-Match: *` (no tombstones, no overwrite CAS; newest 8 versions retained).
+- `indexes/<index_id>/` — published training artifacts, immutable `.tidx` segments, and the index-meta version chain.
+- `staging/` — resumable build plans, attempt records, and Map spills.
+
+`fs` and `ram` serialize conditional writes with an in-process mutex (one writer process per store). Production multi-node deployments require an S3-compatible object store supporting server-side `If-None-Match: *`.
+
+</details>
+
+## Project Status and Roadmap
+
+Tarn is in **early, active development** and makes **no backward compatibility guarantees** across commits or releases — APIs, configuration, catalog schemas, and `.tidx` index formats remain subject to breaking changes. The control plane, Iceberg/Parquet read path, exact hybrid search, durable `.tidx` index construction, ANN query execution, credential vault, and Foyer index cache are all implemented and verified end to end.
+
+### Implemented
+
+- [x] **Per-tenant version-chain catalog & HTTP control plane**: Atomic `If-None-Match: *` commits, Source/Mount CRUD, connectivity probes, and Kubernetes-style `status` observation.
+- [x] **At-rest catalog sealing**: `[vault]` envelope encryption (`static` AES-256-GCM via `key_env` or inline `key`; `noop` default).
+- [x] **Iceberg v2 & Parquet readers**: Metadata/manifest discovery, schema & statistics normalization, field-ID column resolution, Iceberg position-delete subtraction, and offset-index-aware page projection.
+- [x] **Exact hybrid search (`POST /v1/search/{*path}`)**: File & row-group pruning, JSON AST filters with SQL three-valued logic, auto-vectorized Cosine/L2/IP kernels, bounded Top-K, late projection, and I/O telemetry.
+- [x] **Durable `.tidx` index builder (`tarn index-build` / `index-resume`)**: Budgeted sampling, deterministic IVF + rotation training, single-scan Map + spill, streaming Reduce (1-bit RaBitQ + SQ8 refine), row-identity audit, and atomic version-chain publication.
+- [x] **End-to-end ANN search**: Rule planner (`auto` / `exact`), bounded `.tidx` range reads, 1-bit RaBitQ candidate generation, in-index SQ8 refine, unindexed `scan_files` supplement merge, and automatic fallback to exact scan.
+- [x] **Disposable Foyer index cache (`[index.cache]`)**: Two-tier `mem` / `hybrid` / `disk_all` read-through cache with `psync` and Linux `io_uring` engines.
+- [x] **Verification harnesses**: Live S3 conditional-write test suite against RustFS, NumPy float64 exact search oracle, and 1M-scale ANN recall/latency harness (SIFT1M / GIST1M).
+
+### Planned
+
+- [ ] **Scalar index sections in `.tidx`**: Filtered ANN execution (filtered queries on non-empty indexes currently fall back to exact scan).
+- [ ] **Additional table readers**: Standalone bare `parquet` and `milvus_backup` mount readers (vocabulary accepted; Iceberg & `auto` currently implemented).
+- [ ] **HTTP multi-tenancy**: Expose tenant routing on the HTTP surface (storage and catalog already isolate per tenant).
+- [ ] **In-memory routing & metadata TTL caches**: Longest-prefix-match (LPM) route snapshots and TTL-bounded table-metadata caching.
+- [ ] **Extended Iceberg delete semantics**: Equality deletes and Iceberg v3 deletion vectors (currently rejected explicitly with `Unsupported`).
+- [ ] **KMS vault provider**: Cloud KMS integration for `[vault]` (`provider = "kms"` is reserved).
+- [ ] **Distributed & API-driven index builds**: Remote Map/Reduce workers and HTTP-triggered index lifecycle endpoints.
 
 ## Project Structure
 
 ```text
 .
-├── Cargo.toml             # Workspace and executable configuration
+├── Cargo.toml                  # Workspace manifest, root binary, lints (forbid unsafe)
+├── tarn.example.toml           # Commented configuration template
+├── src/                        # Root `tarn` binary
+│   ├── main.rs                 # CLI (`serve`, `index-build`, `index-resume`) & wiring
+│   ├── config.rs               # TOML config loading & validation (`server`, `storage`, `vault`, `index.cache`)
+│   ├── service.rs              # Mount resolution, live table observation, SearchService
+│   ├── index_build.rs          # CLI build/resume composition over `tarn-index-build`
+│   └── transport/http/         # axum router, DTOs, handlers, stable error mapping
 ├── crates/
-│   ├── tarn-core/         # Domain types: Source, Mount, query and schema
-│   ├── tarn-catalog/      # Object layout, record schema, atomic Source/Mount repositories
-│   ├── tarn-index/        # Vector index algorithms: one-bit RaBitQ quantization
-│   └── tarn-storage/      # Object locations + OpenDAL store (conditional writes)
-├── design/
-│   ├── en.md / ch.md      # Product and API design
-│   ├── arch.md / arch.zh-CN.md
-│   └── catalog.md / catalog.zh-CN.md
-├── src/
-│   ├── config.rs          # Startup configuration
-│   ├── main.rs            # Entry point and dependency assembly
-│   └── transport/http/    # axum router, DTOs, handlers, error mapping
-└── tarn.example.toml      # Commented configuration template
+│   ├── tarn-core/              # Format-neutral domain types (Source, Mount, Query, Schema, Vault)
+│   ├── tarn-storage/           # Object locations, OpenDAL conditional-write store, DataPlane, Foyer cache
+│   ├── tarn-catalog/           # Per-tenant version-chain snapshots, freshness probe, Source/Mount repos
+│   ├── tarn-format-iceberg/    # Iceberg v2 metadata, manifest stats, position-delete discovery
+│   ├── tarn-format-parquet/    # Byte-range Parquet decoder, field-ID projection, page-index reads
+│   ├── tarn-query/             # Rule planner, pruning, filter VM, distance kernels, Top-K, Scan & ANN
+│   ├── tarn-index/             # 1-bit RaBitQ, SQ8 refine, `.tidx` codec, training/spill/meta formats
+│   └── tarn-index-build/       # Durable plan, sampling, training, Map, Reduce, audit, CAS publish driver
+├── examples/                   # Local/S3 fixtures (`seed_fs_fixture`, `seed_e2e_s3`) & eval runners
+├── scripts/                    # RustFS live test, search correctness & ANN benchmark harnesses
+└── design/                     # Bilingual product, architecture, catalog, search, build & TIDX specs
 ```
+
+## Testing and Evaluation
+
+```bash
+# Format, lint, and run the full workspace test suite
+cargo fmt --all --check
+cargo clippy --workspace --all-targets
+cargo test --workspace
+
+# Run live S3 conditional-write tests against a local RustFS instance
+./scripts/rustfs-live-test.sh
+
+# Run 1-bit RaBitQ encoding / scoring microbenchmarks
+RUSTFLAGS="-C target-cpu=native" cargo bench -p tarn-index --bench rabitq
+```
+
+For large-scale correctness verification against a NumPy float64 oracle and 1M-vector ANN recall/latency evaluation (SIFT1M / GIST1M), see:
+
+- [Search Correctness Evaluation](scripts/SEARCH_EVAL.md)
+- [ANN Recall & Performance Evaluation](scripts/ANN_EVAL.md)
 
 ## Design Documents
 
-For complete API fields, response examples, and execution details, see:
+| Topic | English | 中文 |
+| --- | --- | --- |
+| Product & API Design | [design/en.md](design/en.md) | [design/ch.md](design/ch.md) |
+| Code Architecture & Crate Boundaries | [design/arch.md](design/arch.md) | [design/arch.zh-CN.md](design/arch.zh-CN.md) |
+| Catalog Version-Chain Protocol | [design/catalog.md](design/catalog.md) | [design/catalog.zh-CN.md](design/catalog.zh-CN.md) |
+| Search Execution (Scan & ANN) | [design/search.md](design/search.md) | [design/search.zh-CN.md](design/search.zh-CN.md) |
+| Durable Index Construction | [design/index-build.md](design/index-build.md) | [design/index-build.zh-CN.md](design/index-build.zh-CN.md) |
+| TIDX Sidecar Index Format | [design/tidx.md](design/tidx.md) | [design/tidx.zh-CN.md](design/tidx.zh-CN.md) |
+| `tarn-index` RaBitQ Notes | [crates/tarn-index/README.md](crates/tarn-index/README.md) | — |
 
-- [English Design Document](design/en.md)
-- [中文设计文档](design/ch.md)
+## License
 
-For crate boundaries, module responsibilities, and the implementation roadmap, see:
-
-- [English Code Architecture](design/arch.md)
-- [中文代码架构](design/arch.zh-CN.md)
-
-For the version-chain snapshot model, the freshness probe, the backend contract, and the history/audit boundary, see:
-
-- [English Catalog Design](design/catalog.md)
-- [中文 Catalog 设计](design/catalog.zh-CN.md)
-
-For sampled index training, a single normal-path scan with durable spill,
-static cluster routing, TIDX storage, and atomic publication, see:
-
-- [English Index Build Design](design/index-build.md)
-- [中文索引构建设计](design/index-build.zh-CN.md)
-- [English TIDX Format Design](design/tidx.md)
-- [中文 TIDX 格式设计](design/tidx.zh-CN.md)
+Tarn is licensed under the **Apache License 2.0** (see [`Cargo.toml`](Cargo.toml)).
