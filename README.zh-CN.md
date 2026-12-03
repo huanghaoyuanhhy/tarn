@@ -5,12 +5,13 @@
 **面向 Lakehouse 对象存储的无状态向量与标量搜索引擎。**
 
 [![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-lightgrey?logo=linux)](#环境要求)
 [![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen)](Cargo.toml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 [English](README.md) · 简体中文
 
-[核心特性](#核心特性) · [快速开始](#快速开始) · [架构设计](#架构设计) · [API 与 CLI](#api-与-cli) · [配置说明](#配置说明) · [路线图](#项目状态与路线图) · [设计文档](#设计文档)
+[核心特性](#核心特性) · [快速开始](#快速开始) · [架构设计](#架构设计) · [API 与 CLI](#api-与-cli) · [配置说明](#配置说明) · [安全模型](#安全与信任模型) · [路线图](#项目状态与路线图) · [设计文档](#设计文档)
 
 </div>
 
@@ -39,6 +40,7 @@ Tarn 直接在对象存储上的 Apache Iceberg（Parquet）数据表之上提�
 
 ### 环境要求
 
+- **平台支持：仅支持 Linux** —— Tarn 当前仅支持在 **Linux** 上编译和运行，因为 `foyer` 索引缓存后端直接集成了 Linux 专有的 `io_uring` 与 `O_DIRECT` 设备接口。暂不支持 macOS 与 Windows（Windows 环境可使用 WSL2 Linux）。
 - **Rust 1.94+**（Rust 2024 edition）与 Cargo
 
 ### 1. 生成本地示例 Iceberg 表
@@ -47,7 +49,7 @@ Tarn 直接在对象存储上的 Apache Iceberg（Parquet）数据表之上提�
 cargo run --example seed_fs_fixture -- /tmp/tarn-data
 ```
 
-该命令会在 `/tmp/tarn-data/table/` 下生成一张包含 3 行、3 维向量的 Iceberg v2 + Parquet 示例表。
+该命令会在 `/tmp/tarn-data/table/` 下生成一张包含 3 行、3 维向量的 Iceberg v2 + Parquet 示例表，字段包括 `id`（`5`、`6`、`9`）、可空 `label`（`"apple"`、`"zebra"`、`null`）与 `embedding`（`[1.0, 0.0, 0.0]`、`[0.0, 1.0, 0.0]`、`[1.0, 1.0, 0.0]`）。对同一目录重复执行会幂等覆盖示例文件。
 
 ### 2. 配置并启动 Tarn
 
@@ -70,7 +72,7 @@ root = "/tmp/tarn-catalog"
 cargo run
 ```
 
-> **提示**：如仅需零磁盘体验控制面 API，可将 `[storage]` 设为 `provider = "ram"`（进程重启后元数据丢失）。生产多节点部署需要具备服务端条件写（`If-None-Match: *`）的 S3 兼容对象存储。
+> **注意**：`fs` 存储仅通过进程内互斥锁串行化条件写（无跨进程文件锁），切勿对同一个 `fs` 根目录并发执行写操作。如仅需零磁盘体验控制面 API，可将 `[storage]` 设为 `provider = "ram"`（进程重启后元数据丢失）。生产多节点部署需要具备服务端条件写（`If-None-Match: *`）的 S3 兼容对象存储。
 
 ### 3. 注册 Source、挂载数据表并执行检索
 
@@ -103,15 +105,15 @@ curl -sS http://localhost:8080/v1/mounts/demo/reports
 curl -sS -X POST http://localhost:8080/v1/search/demo/reports \
   -H 'Content-Type: application/json' \
   -d '{
-    "vector": [1.0, 2.0, 1.0],
+    "vector": [1.0, 0.2, 0.0],
     "top_k": 2,
-    "columns": ["id"]
+    "columns": ["id", "label"]
   }'
 ```
 
 ### 4. 构建 ANN 索引并再次检索
 
-为 `/demo/reports` 构建并原子发布一代 `.tidx` 索引：
+为 `/demo/reports` 构建并原子发布一代 `.tidx` 索引（使用本地 `fs` 存储时，避免同时对同一 `fs` 根目录发起修改 catalog 的 `PUT`/`DELETE` 请求或并行构建）：
 
 ```bash
 cargo run -- index-build --mount /demo/reports
@@ -203,7 +205,7 @@ Plan Capture（锁定快照与输入文件）
 
 ### HTTP 端点一览
 
-所有接口采用 `/v1/{action}/{*path}` 前缀路由，下表全部端点均已实现。
+所有接口采用 `/v1/{action}/{*path}` 前缀路由，下表全部端点均已实现。HTTP API 默认提供未鉴权的明文 HTTP 服务，在监听环回地址以外的网络前请先阅读[安全与信任模型](#安全与信任模型)。
 
 | 方法 | 路径 | 用途 | 说明 |
 | --- | --- | --- | --- |
@@ -452,6 +454,15 @@ Tarn 将内部持久化数据按租户隔离在 `_tarn/v1/tenants/<tenant>/` 下
 
 </details>
 
+## 安全与信任模型
+
+> [!IMPORTANT]
+> **未鉴权的明文 HTTP。** Tarn 的 HTTP 服务不内置身份认证、访问授权或 TLS 加密，且 `PUT /v1/sources/{source_name}` 会通过 JSON 请求体传输物理存储凭证（例如 S3 静态密钥）。
+
+- **网络边界**：本地开发时请保持 `[server].bind` 绑定环回地址（`127.0.0.1:8080`）。在共享或非本地环境中，仅应将 Tarn 部署在受信任的私有网络内，并置于具备身份认证与 TLS 终止能力的反向代理之后——切勿将 Tarn HTTP 端口直接暴露到不受信任的网络或公网。
+- **凭证处理**：Source 凭证永不在 HTTP 响应中回显，开启 `[vault]`（`provider = "static"`，AES-256-GCM）可对对象存储中的 catalog 快照进行静态加密，避免仅凭泄漏的存储对象反推出已注册凭证。但任何可访问 HTTP API 的调用方都可以注册 Source（包括本地 `fs` 目录或 S3 endpoint）、修改 Mount 并发起检索。
+- **漏洞报告**：安全策略及私密漏洞反馈方式请参阅 [`SECURITY.md`](SECURITY.md)。
+
 ## 项目状态与路线图
 
 Tarn 仍处于**早期开发中**，**不作任何向后兼容性承诺**——HTTP API、配置项、Catalog 结构及 `.tidx` 索引格式均可能随演进发生破坏性调整。目前控制面、Iceberg/Parquet 读取链路、精确混合检索、持久化 `.tidx` 索引构建、ANN 检索执行、凭证加密 Vault 以及 Foyer 索引缓存均已端到端实现并经过测试验证。
@@ -533,8 +544,9 @@ RUSTFLAGS="-C target-cpu=native" cargo bench -p tarn-index --bench rabitq
 | 查询执行（Scan 与 ANN） | [design/search.zh-CN.md](design/search.zh-CN.md) | [design/search.md](design/search.md) |
 | 持久化索引构建 | [design/index-build.zh-CN.md](design/index-build.zh-CN.md) | [design/index-build.md](design/index-build.md) |
 | TIDX 旁路索引格式 | [design/tidx.zh-CN.md](design/tidx.zh-CN.md) | [design/tidx.md](design/tidx.md) |
-| `tarn-index` RaBitQ 实现说明 | — | [crates/tarn-index/README.md](crates/tarn-index/README.md) |
+| `tarn-index` 算法与格式说明 | — | [crates/tarn-index/README.md](crates/tarn-index/README.md) |
+| `tarn-index-build` 索引构建说明 | — | [crates/tarn-index-build/README.md](crates/tarn-index-build/README.md) |
 
 ## 许可证
 
-Tarn 使用 **Apache License 2.0** 许可协议（详见 [`Cargo.toml`](Cargo.toml)）。
+Tarn 使用 **Apache License 2.0** 许可协议（详见 [`LICENSE`](LICENSE)）。

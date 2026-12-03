@@ -4,16 +4,19 @@
 通过真实 `BuildDriver` 完成训练、Map、Reduce、审计和发布，再调用真实
 `SearchExecutor` 查询。评测目录放在 Git 忽略的 `target/ann-eval/` 下。
 
-本轮主要数据为完整 GIST1M：1,000,000 条 960 维向量、L2，准备了 1,000 条独立查询。
-完整 SIFT1M（1,000,000 条 128 维向量、L2）作为低维对照。具体测量值和机器环境
-应与本轮结果报告一起阅读；下面只描述复现工具和测量口径。
+参考评测数据为完整 GIST1M（1,000,000 条 960 维向量、L2，配 1,000 条独立查询），
+并以完整 SIFT1M（1,000,000 条 128 维向量、L2）作为低维对照。本文档描述复现工具、
+本地工作目录约定与测量口径；所有生成的数据集、索引和评测输出均保存在本地 Git 忽略
+的 `target/ann-eval/` 下，不提交到仓库。
 
 ## 输入与构建
 
 准备 suite 的格式、Python 依赖、公开数据来源和精确 oracle 见
-[SEARCH_EVAL.md](SEARCH_EVAL.md)。这次准备好的路径为：
+[SEARCH_EVAL.md](SEARCH_EVAL.md)。下方示例命令假设已按 `SEARCH_EVAL.md` 在本地
+准备了对应的数据集 suite、独立查询集（含精确 Top-K ground truth）以及可选的
+RG512 对照目录，例如放在如下本地路径：
 
-| 数据 | 基准 suite | 查询及 Top-10 ground truth | 相同行的 RG512 版本 |
+| 数据 | 基准 suite（本地生成） | 查询及 Top-10 ground truth（本地生成） | 相同行的 RG512 对照目录（可选） |
 | --- | --- | --- | --- |
 | GIST1M | `target/ann-eval/gist/suite.json` | `target/ann-eval/gist-queries.json` | `target/ann-eval/gist-rg512/` |
 | SIFT1M | `target/search-eval/sift/suite.json` | `target/ann-eval/sift-queries.json` | `target/ann-eval/sift-rg512/` |
@@ -33,10 +36,9 @@ cargo build --release --example evaluate_ann
 工作目录中的 `inputs.json` 绑定 suite 的绝对路径、内容 CRC、metric 和构建参数。
 重复调用会复用已发布索引；参数或 suite 变更必须使用新的工作目录。`build.json`
 记录构建时间、generation 和实际路由信息。构建时间不计入查询延迟。
-本轮两套索引均为 **K=1024、S=8、sample_rows=32768**。
-`target/ann-eval/build-audit.json` 保存构建审计，`target/ann-eval/datasets.json`
-保存数据来源与校验信息。逐条实际执行命令保存在
-`target/ann-eval/run_measurements.py`，运行记录为 `measurement-run.log`。
+下文参考评测配置对两套索引均采用 **K=1024、S=8、sample_rows=32768**；
+开展正式评测时，建议在本地工作目录中同步记录数据集校验信息、构建参数与执行日志，
+便于历史结果归档与复核。
 
 先分别完成构建，再开始查询测量：
 
@@ -77,7 +79,7 @@ segment 数固定，并同时查看 `segments_opened` 和 `candidates_kept`。
 ANN 自动回退、存在 supplement scan 或命中不足 Top-K 都会使 runner 报错，
 避免把完整扫描算成 ANN 性能。加 `--exact` 可以测相同输入和布局的精确扫描。
 
-## 本轮正式运行
+## 参考正式运行
 
 以下命令保持默认 8 个 Tokio worker、`max_file_tasks=8`，并将进程固定在逻辑
 CPU 0–7。`/usr/bin/time -v` 记录进程资源使用；`.jsonl` 保存逐查询数据。
@@ -237,7 +239,7 @@ exact 路径没有 scan 阶段事件，因此 exact 的阶段日志不能解释�
 `--source-root-override` 仅替换查询 scanner 的文件根目录，继续使用相同索引、
 训练结果、候选和逻辑绑定。必须先验证替代数据的文件路径、schema、行内容、
 文件内顺序、行号和 ID 全部一致；该参数只用于受控实验，不是生产配置。
-本轮 RG8192 与 RG512 的准备过程做了逐文件 decoded-table 等值校验。
+准备 RG8192 与 RG512 对照数据时，需做逐文件 decoded-table 等值校验。
 
 在原命令上加入以下参数，并使用新输出文件：
 
@@ -296,5 +298,6 @@ target/release/examples/evaluate_ann \
 - `--cache-direct` 打开 O_DIRECT（Linux）：缓存文件绕过 page cache，
   暖读变成真实设备读；本地 NVMe + 充足内存时通常比不开更慢。
 - `--cache-engine uring` 用 io_uring 引擎；内核不支持时构建报错，不回退。
-- 矩阵脚本：`.zcode/bench/ann-cache-matrix.sh`（GIST/SIFT 各布局 × 引擎，
-  并对 hybrid/disk_all 做一次同目录重启的暖启动复测）。
+- 如需对比完整的缓存矩阵，可依次组合 `--cache-layout`（`mem`、`hybrid`、`disk_all`）
+  与 `--cache-engine`（`psync`、`uring`）运行上述命令；对 `hybrid` / `disk_all`
+  复用同一 `--cache-dir` 重新启动进程即可复测暖启动恢复。

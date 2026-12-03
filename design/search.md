@@ -511,8 +511,8 @@ better); ordering semantics belong to the metric, not to the engine.
   `as_chunks::<8>()` with a fixed inner loop updating an `[f32; 8]`
   accumulator array; cosine keeps the 4-accumulator slice form, because the
   vectorizer packs that two-output loop 4 lanes wide and scalarizes the
-  8-lane variants. Two measured pitfalls dictate these shapes (benchmarked on
-  this dev machine's Zen 2, harness in `.zcode/bench/`): floating-point
+  8-lane variants. Two measured pitfalls dictate these shapes (measured in
+  local microbenchmarks on an AMD Zen 2 CPU): floating-point
   reductions never auto-vectorize (exact FP semantics forbid reassociation, so
   `iter().zip().map().sum()` stays scalar), and a hand-written
   `while i + 8 <= n` unrolled loop does not vectorize either (per-element

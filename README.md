@@ -5,12 +5,13 @@
 **Stateless vector and scalar search engine for Lakehouse tables on object storage.**
 
 [![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
+[![Platform: Linux](https://img.shields.io/badge/Platform-Linux-lightgrey?logo=linux)](#prerequisites)
 [![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen)](Cargo.toml)
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](Cargo.toml)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
 
 English · [简体中文](README.zh-CN.md)
 
-[Highlights](#highlights) · [Quick Start](#quick-start) · [Architecture](#architecture) · [API and CLI](#api-and-cli) · [Configuration](#configuration) · [Roadmap](#project-status-and-roadmap) · [Design Docs](#design-documents)
+[Highlights](#highlights) · [Quick Start](#quick-start) · [Architecture](#architecture) · [API and CLI](#api-and-cli) · [Configuration](#configuration) · [Security](#security-and-trust-model) · [Roadmap](#project-status-and-roadmap) · [Design Docs](#design-documents)
 
 </div>
 
@@ -39,6 +40,7 @@ Try the complete end-to-end flow locally in about a minute — no S3 bucket requ
 
 ### Prerequisites
 
+- **Platform Support: Linux only** — Tarn currently builds and runs on **Linux** only because the `foyer` index cache backend integrates Linux-specific `io_uring` and `O_DIRECT` device APIs. macOS and Windows are not supported (on Windows, use WSL2 with Linux).
 - **Rust 1.94+** (Rust 2024 edition) and Cargo
 
 ### 1. Seed a sample Iceberg table locally
@@ -47,7 +49,7 @@ Try the complete end-to-end flow locally in about a minute — no S3 bucket requ
 cargo run --example seed_fs_fixture -- /tmp/tarn-data
 ```
 
-This writes a 3-row, 3-dimensional Iceberg v2 + Parquet table under `/tmp/tarn-data/table/`.
+This writes a 3-row, 3-dimensional Iceberg v2 + Parquet table under `/tmp/tarn-data/table/` with `id` (`5`, `6`, `9`), nullable `label` (`"apple"`, `"zebra"`, `null`), and `embedding` (`[1.0, 0.0, 0.0]`, `[0.0, 1.0, 0.0]`, `[1.0, 1.0, 0.0]`). Re-running against the same directory safely overwrites the fixture files in place.
 
 ### 2. Configure and start Tarn
 
@@ -70,7 +72,7 @@ Start the HTTP server:
 cargo run
 ```
 
-> **Tip**: For zero-disk control-plane testing, set `provider = "ram"` under `[storage]` (metadata is lost on restart). Production deployments should use an S3-compatible store with server-side conditional writes (`If-None-Match: *`).
+> **Note**: `fs` storage serializes conditional writes with an in-process mutex only (no cross-process lock) — do not run concurrent write operations against the same `fs` root. For zero-disk control-plane testing, set `provider = "ram"` under `[storage]` (metadata is lost on restart). Production deployments should use an S3-compatible store with server-side conditional writes (`If-None-Match: *`).
 
 ### 3. Register a Source, mount the table, and search
 
@@ -103,15 +105,15 @@ curl -sS http://localhost:8080/v1/mounts/demo/reports
 curl -sS -X POST http://localhost:8080/v1/search/demo/reports \
   -H 'Content-Type: application/json' \
   -d '{
-    "vector": [1.0, 2.0, 1.0],
+    "vector": [1.0, 0.2, 0.0],
     "top_k": 2,
-    "columns": ["id"]
+    "columns": ["id", "label"]
   }'
 ```
 
 ### 4. Build an ANN index and search again
 
-Build and atomically publish a `.tidx` index generation for `/demo/reports`:
+Build and atomically publish a `.tidx` index generation for `/demo/reports` (avoid concurrent catalog `PUT`/`DELETE` writes or parallel builds against the same `fs` root):
 
 ```bash
 cargo run -- index-build --mount /demo/reports
@@ -203,7 +205,7 @@ Plan Capture (pin snapshot + files)
 
 ### HTTP Endpoints
 
-All endpoints use `/v1/{action}/{*path}` prefix routing. Every endpoint below is implemented.
+All endpoints use `/v1/{action}/{*path}` prefix routing. Every endpoint below is implemented. The HTTP API is unauthenticated cleartext HTTP — review [Security and Trust Model](#security-and-trust-model) before exposing it beyond loopback.
 
 | Method | Path | Purpose | Notes |
 | --- | --- | --- | --- |
@@ -452,6 +454,15 @@ Tarn namespaces all internal state per tenant under `_tarn/v1/tenants/<tenant>/`
 
 </details>
 
+## Security and Trust Model
+
+> [!IMPORTANT]
+> **Unauthenticated cleartext HTTP.** Tarn's HTTP server does not implement authentication, authorization, or TLS, and `PUT /v1/sources/{source_name}` transmits physical storage credentials (such as S3 static access keys) in JSON request bodies.
+
+- **Network boundary**: Keep `[server].bind` on loopback (`127.0.0.1:8080`) for local development. In shared or non-local environments, deploy Tarn only on trusted private networks behind an authenticated, TLS-terminating reverse proxy — never expose the Tarn HTTP port directly to untrusted networks or the public internet.
+- **Credential handling**: Source credentials are never echoed in HTTP responses, and optional `[vault]` (`provider = "static"`, AES-256-GCM) seals catalog snapshots at rest in object storage so leaked storage objects alone do not expose registered credentials. However, anyone who can reach the HTTP API can register Sources (pointing at local `fs` paths or S3 endpoints), modify Mounts, and run queries.
+- **Reporting vulnerabilities**: See [`SECURITY.md`](SECURITY.md) for the security policy and private vulnerability reporting instructions.
+
 ## Project Status and Roadmap
 
 Tarn is in **early, active development** and makes **no backward compatibility guarantees** across commits or releases — APIs, configuration, catalog schemas, and `.tidx` index formats remain subject to breaking changes. The control plane, Iceberg/Parquet read path, exact hybrid search, durable `.tidx` index construction, ANN query execution, credential vault, and Foyer index cache are all implemented and verified end to end.
@@ -533,8 +544,9 @@ For large-scale correctness verification against a NumPy float64 oracle and 1M-v
 | Search Execution (Scan & ANN) | [design/search.md](design/search.md) | [design/search.zh-CN.md](design/search.zh-CN.md) |
 | Durable Index Construction | [design/index-build.md](design/index-build.md) | [design/index-build.zh-CN.md](design/index-build.zh-CN.md) |
 | TIDX Sidecar Index Format | [design/tidx.md](design/tidx.md) | [design/tidx.zh-CN.md](design/tidx.zh-CN.md) |
-| `tarn-index` RaBitQ Notes | [crates/tarn-index/README.md](crates/tarn-index/README.md) | — |
+| `tarn-index` Algorithms & Formats | [crates/tarn-index/README.md](crates/tarn-index/README.md) | — |
+| `tarn-index-build` Build Pipeline | [crates/tarn-index-build/README.md](crates/tarn-index-build/README.md) | — |
 
 ## License
 
-Tarn is licensed under the **Apache License 2.0** (see [`Cargo.toml`](Cargo.toml)).
+Tarn is licensed under the **Apache License 2.0** (see [`LICENSE`](LICENSE)).

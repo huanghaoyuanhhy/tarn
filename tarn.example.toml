@@ -5,20 +5,30 @@
 # env var → tarn.toml in the working directory.
 
 [server]
-# HTTP listener; defaults to "127.0.0.1:8080"
+# SECURITY WARNING: Tarn serves unauthenticated cleartext HTTP (no built-in
+# authentication, authorization, or TLS), and `PUT /v1/sources/{name}` accepts
+# storage credentials in JSON. Keep this bound to loopback ("127.0.0.1:8080")
+# or place Tarn behind an authenticated TLS reverse proxy on a trusted network.
+# Defaults to "127.0.0.1:8080".
 bind = "127.0.0.1:8080"
 
 [storage]
-# Tarn's own object storage, shared by both planes: the catalog keeps its
-# control-plane records here under `_tarn/v1/`, and the index plane keeps its
-# objects (segments, manifest, `current` pointer) here under its own key
-# prefix. This section is infrastructure owned by tarn — user data is reached
+# Tarn's own object storage, shared by both planes under per-tenant subtrees
+# `_tarn/v1/tenants/<tenant>/`:
+#   - `catalog/versions/`: immutable catalog snapshot version chain
+#   - `indexes/<index_id>/`: published training artifacts, `.tidx` segments,
+#     and the `meta/versions/` index-meta version chain
+#   - `staging/`: durable index-build plans, stage records, and Map spills
+# This section is infrastructure owned by tarn — user data is reached
 # through Sources registered via the API, not through this section. Fields
 # mirror the Source API request body (PUT /v1/sources/{source_name}).
 # Supported providers:
-#   - "s3": S3 and S3-compatible stores (MinIO, OSS, R2, ...)
-#   - "fs": a local directory (single host; catalog writers are serialized
-#           with a file lock, sharing the root across hosts is unsupported)
+#   - "s3": S3 and S3-compatible stores supporting server-side conditional
+#           writes (`If-None-Match: *`) (AWS S3, MinIO, RustFS, OSS, R2, ...)
+#   - "fs": a local directory for single-process testing and local development
+#           only (conditional writes are serialized by an in-process mutex;
+#           there is no cross-process lock, so concurrent writer processes
+#           against one root are unsupported)
 #   - "ram": process-local memory for tests and development
 provider = "s3"
 
@@ -54,7 +64,7 @@ type = "iam"
 # provider = "fs"
 #
 # [storage.provider_config]
-# root = "/tmp/tarn-data"
+# root = "/tmp/tarn-catalog"
 
 # In-memory catalog (metadata is lost on restart):
 # [storage]
@@ -85,3 +95,26 @@ type = "iam"
 # KMS-backed provider is reserved but not implemented yet:
 # [vault]
 # provider = "kms"
+
+# Optional read-through cache for immutable published index artifacts (Foyer).
+# Disabled when `[index.cache]` or `layout` is omitted. `dir` is required
+# whenever `layout` is set. Linux-only disk features: `engine = "uring"` uses
+# Linux io_uring (fails startup if unsupported, with no silent fallback) and
+# `direct = true` enables Linux O_DIRECT.
+#
+# [index.cache]
+# # Cache layout: "mem" (both tiers in RAM), "hybrid" (metadata in RAM, chunk
+# # extents on local SSD), or "disk_all" (both tiers backed by local SSD).
+# layout = "hybrid"
+# # Disk I/O engine for hybrid/disk_all tiers: "psync" (default) | "uring".
+# engine = "psync"
+# # Open cache device files with O_DIRECT on Linux (default: false).
+# direct = false
+# # Root directory for cache state (required when `layout` is set).
+# dir = "/var/cache/tarn"
+# # Metadata tier memory budget in bytes (default: 256 MiB).
+# meta_memory_bytes = 268435456
+# # Data tier memory budget in bytes (default: 64 MiB).
+# data_memory_bytes = 67108864
+# # Per-hybrid-tier disk capacity in bytes (default: 4 GiB).
+# disk_bytes = 4294967296
