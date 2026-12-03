@@ -157,7 +157,7 @@ impl CacheStats {
     }
 }
 
-/// A snapshot of [`CacheStats`].
+/// A snapshot of `CacheStats`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CacheStatsSnapshot {
     pub meta_hits: u64,

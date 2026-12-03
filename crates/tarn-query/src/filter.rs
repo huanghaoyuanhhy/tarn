@@ -9,7 +9,7 @@
 //! leaves are typed kernels. Each leaf dispatches once on (column type,
 //! literal type, operator) before any row is touched, compares raw typed
 //! values in one pass per 64-value chunk, and packs the hits into the same
-//! `u64` word layout as [`RowMask`](crate::batch::RowMask) — the analog of
+//! `u64` word layout as [`RowMask`] — the analog of
 //! `DuckDB`'s selection vectors. Validity composes word-wise afterwards, so
 //! nulls never enter the comparison loop.
 

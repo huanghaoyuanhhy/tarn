@@ -12,8 +12,10 @@ use serde::{Deserialize, Serialize};
 pub enum SourceSpec {
     /// S3 and S3-compatible object storage (AWS S3, `MinIO`, OSS, R2, ...).
     S3(S3ProviderConfig),
-    /// A local filesystem directory. Catalog writers are serialized with a
-    /// host-wide file lock; sharing the root across hosts is not supported.
+    /// A local filesystem directory for local testing and development.
+    /// Conditional writes are serialized by an in-process lock only — there is
+    /// no cross-process file lock, so at most one writer process may target a
+    /// given `fs` root at a time.
     Fs(FsProviderConfig),
     /// A process-local in-memory store for tests and development. Nothing
     /// outlives the process, and every operator starts with empty memory, so

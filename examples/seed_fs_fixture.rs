@@ -1,15 +1,22 @@
 //! Seed the searchable sample Iceberg table into a local `fs` root for
-//! exercising the command-line build entry point without an object store:
+//! exercising the server and command-line build entry points without an
+//! object store:
 //!
 //! ```text
 //! cargo run --example seed_fs_fixture -- <fs-root>
 //! ```
 //!
-//! Writes the same objects as the in-process build tests: the Iceberg
-//! metadata under `<root>/table/` plus the Parquet data file its manifest
-//! promises (3 rows of 3-dimensional embeddings). The
-//! table URIs use `file://<root>` so an `fs` Source rooted there resolves
-//! them.
+//! Writes the Iceberg metadata under `<root>/table/` plus the Parquet data
+//! file its manifest declares (3 live rows, no delete files, matching
+//! `examples/seed_e2e_s3.rs` and `DataFileDeclarations::three_rows()`):
+//!
+//! - `id = 5`, `label = "apple"`, `embedding = [1.0, 0.0, 0.0]`
+//! - `id = 6`, `label = "zebra"`, `embedding = [0.0, 1.0, 0.0]`
+//! - `id = 9`, `label = null`, `embedding = [1.0, 1.0, 0.0]`
+//!
+//! The table URIs use `file://<root>` so an `fs` Source rooted there resolves
+//! them. Re-running against an existing directory atomically overwrites the
+//! fixture files in place without failing.
 
 use tarn_core::source::{FsProviderConfig, SourceSpec};
 use tarn_format_iceberg::fixtures::{DeleteShape, sample_table_with_deletes_at};
@@ -30,46 +37,55 @@ async fn main() {
     let store = ObjectStore::from_source_spec(&spec).expect("valid fs source config");
 
     let table = sample_table_with_deletes_at(&format!("file://{root}"), DeleteShape::None).await;
-    table.seed(&store).await;
     println!("seeded sample Iceberg table under {root}:");
     for (key, bytes) in table.objects_with_metadata() {
+        store
+            .put(&key, &bytes)
+            .await
+            .expect("fixture metadata object writes");
         println!("  {key} ({} bytes)", bytes.len());
     }
 
     let parquet = searchable_data_file();
     store
-        .create_new("table/data/part-a.parquet", &parquet)
+        .put("table/data/part-a.parquet", &parquet)
         .await
-        .expect("data file seeds");
+        .expect("data file writes");
     println!("  table/data/part-a.parquet ({} bytes)", parquet.len());
 }
 
-/// The Parquet data file the fixture manifest promises: exactly its
-/// `record_count` 3 rows with 3-dimensional embeddings in one row group,
-/// one NULL vector so the sampling and Map counts are visible in the build
-/// report. Every non-NULL vector is encodable, so the build exercises the
-/// whole chain through Reduce's segment outputs instead of stopping at a
-/// whole-file fallback.
+/// The Parquet data file the fixture manifest declares: 3 rows with schema
+/// `id` (required `i64` in `5..=9`), `label` (optional `string` in
+/// `"apple"..="zebra"`, 1 null), and `embedding` (3-dimensional `list<float>`),
+/// matching `examples/seed_e2e_s3.rs` and `DataFileDeclarations::three_rows()`.
 fn searchable_data_file() -> Vec<u8> {
-    // Small synthetic coordinates, exact in f32; the first coordinate never
-    // vanishes, so the norm is nonzero.
-    #[allow(clippy::cast_precision_loss)]
-    let rows: Vec<Option<Vec<Option<f32>>>> = vec![
-        Some(vec![Some(1.0), Some(2.0), Some(1.0)]),
-        None, // a NULL vector: non-searchable, not a fallback
-        Some(vec![Some(4.0), Some(-3.0), Some(-1.0)]),
-    ];
     ParquetFixture {
-        columns: vec![FixtureColumn {
-            id: 1,
-            name: "id".into(),
-            values: ScalarValues::Int64(vec![Some(0), Some(1), Some(2)]),
-            nullable: false,
-        }],
+        columns: vec![
+            FixtureColumn {
+                id: 1,
+                name: "id".into(),
+                values: ScalarValues::Int64(vec![Some(5), Some(6), Some(9)]),
+                nullable: false,
+            },
+            FixtureColumn {
+                id: 2,
+                name: "label".into(),
+                values: ScalarValues::String(vec![
+                    Some("apple".into()),
+                    Some("zebra".into()),
+                    None,
+                ]),
+                nullable: true,
+            },
+        ],
         vector: Some(FixtureVector {
             id: 3,
             name: "embedding".into(),
-            rows,
+            rows: vec![
+                Some(vec![Some(1.0), Some(0.0), Some(0.0)]),
+                Some(vec![Some(0.0), Some(1.0), Some(0.0)]),
+                Some(vec![Some(1.0), Some(1.0), Some(0.0)]),
+            ],
         }),
         row_groups: vec![3],
         ..ParquetFixture::default()

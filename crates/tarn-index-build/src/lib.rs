@@ -1,19 +1,19 @@
 //! Durable index construction for Tarn.
 //!
-//! [`plan`] owns the fixed-input build plan and its revision-gated recovery.
-//! [`stage`] defines the single-process coordination protocol — worker
+//! `plan` owns the fixed-input build plan and its revision-gated recovery.
+//! `stage` defines the single-process coordination protocol — worker
 //! persistence order, completion records, and the checkpoint vocabulary.
-//! [`sampling`] and [`train`] implement the budgeted Stage-1 chain over the
-//! plan's pinned inputs; [`map`] implements Stage 2 — the frozen task
+//! `sampling` and `train` implement the budgeted Stage-1 chain over the
+//! plan's pinned inputs; `map` implements Stage 2 — the frozen task
 //! assignment, the one full scan, bounded spill persistence and per-task
-//! completion records; [`manifest`] owns the immutable accepted manifest
-//! that binds Reduce; [`reduce`] implements Stage 3 — the bounded merge of
+//! completion records; `manifest` owns the immutable accepted manifest
+//! that binds Reduce; `reduce` implements Stage 3 — the bounded merge of
 //! accepted spills into immutable TIDX segments with explicit empty results,
 //! the bounded upload and remote readback, per-ordinal completion records
-//! and the frozen output list; [`audit`] implements the Stage-4
-//! generation-wide source-row identity audit; [`meta`] owns the published
-//! index-meta record and the publish intent/result records; [`publish`]
-//! runs the CAS publication under the plan's original condition; [`driver`]
+//! and the frozen output list; `audit` implements the Stage-4
+//! generation-wide source-row identity audit; `meta` owns the published
+//! index-meta record and the publish intent/result records; `publish`
+//! runs the CAS publication under the plan's original condition; `driver`
 //! advances the durable stage boundaries. Mount/Source resolution stays at
 //! the composition site through [`BuildResolver`]; this crate depends on
 //! the catalog, table reader and object-store protocols, never on the

@@ -71,7 +71,7 @@ pub fn preprocess(normalization: Normalization, vector: &[f32]) -> Result<Vec<f6
 /// the summation order never depends on what the backend decides to emit.
 const DOT_LANES: usize = 8;
 
-/// `Σ a[i]·b[i]` over [`DOT_LANES`] independent `f64` accumulators.
+/// `Σ a[i]·b[i]` over `DOT_LANES` independent `f64` accumulators.
 ///
 /// Each lane is updated elementwise and the lanes fold in a fixed order, so
 /// there is no floating-point reassociation for the backend to invent: LLVM

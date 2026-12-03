@@ -1,9 +1,9 @@
 //! `OpenDAL` adapter carrying the write semantics the version-chain
-//! protocol requires ([Catalog design](../../design/catalog.md)).
+//! protocol requires (see `design/catalog.md`).
 //!
 //! Every catalog and index-plane commit is an atomic create
 //! ([`ObjectStore::create_new`]); the seam is deliberately narrow: reads
-//! ([`Self::read_plain`], ranged, suffix), `create_new`, an unconditional
+//! ([`ObjectStore::read_plain`], ranged, suffix), `create_new`, an unconditional
 //! `put` for advisory bookkeeping, `delete` for compaction, and `list`.
 //! There is no overwrite CAS anywhere.
 //!
@@ -11,15 +11,16 @@
 //!
 //! - `Native` (S3 and compatible stores): the create condition runs
 //!   server-side (`If-None-Match: *`). Whether a concrete S3-compatible
-//!   vendor honors it must be verified per backend; see design/catalog.md
+//!   vendor honors it must be verified per backend; see `design/catalog.md`
 //!   §7.
 //! - `Guarded` (`ram`, `fs`): the create condition is honored natively on
-//!   `ram` and in-process on `fs` under one in-process [`Mutex`]. The
-//!   contract is one writer process per store: two tarn processes against
+//!   `ram` and in-process on `fs` under one in-process [`tokio::sync::Mutex`].
+//!   The contract is one writer process per store: two tarn processes against
 //!   one `fs` root silently lose commits, which is why `fs` is a local
 //!   testing and experience backend — production requires an
 //!   S3-compatible store with atomic and conditional writes.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -98,17 +99,26 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
             }
             Operator::new(builder)
         }
-        SourceSpec::Fs(config) => Operator::new(
+        SourceSpec::Fs(config) => {
+            if config.root.trim().is_empty() {
+                return Err(Error::new(ErrorKind::ConfigInvalid, "empty fs root"));
+            }
             // Atomic write staging turns every completed write into a rename
             // and enables aborting streamed writes: readers never see torn
             // objects, and an aborted stream leaves no partial file behind.
-            // The staging directory sits inside the root so the rename stays
-            // on one filesystem; its dot-name keeps it out of every prefixed
-            // listing the catalog and the build stages issue.
-            Fs::default()
-                .root(&config.root)
-                .atomic_write_dir(".tarn-atomic-tmp"),
-        ),
+            // OpenDAL resolves `atomic_write_dir` relative to the process
+            // working directory rather than `root`, so anchor it under `root`
+            // explicitly to keep renames on one filesystem and avoid
+            // polluting the working directory. Its dot-name keeps it out of
+            // every prefixed listing the catalog and build stages issue.
+            let atomic_tmp = Path::new(&config.root).join(".tarn-atomic-tmp");
+            let Some(atomic_tmp) = atomic_tmp.to_str() else {
+                let msg = "fs atomic_write_dir path is not valid UTF-8";
+                return Err(Error::new(ErrorKind::ConfigInvalid, msg));
+            };
+            let builder = Fs::default().root(&config.root);
+            Operator::new(builder.atomic_write_dir(atomic_tmp))
+        }
         SourceSpec::Ram => Operator::new(Memory::default()),
     }
 }
@@ -211,14 +221,13 @@ impl ObjectStore {
         self.meter.as_deref()
     }
 
-    /// Read an object's bytes when nothing follows with a conditional write:
-    /// entity GETs, listings and table-format metadata chains. A plain GET is
-    /// atomic — the backend serves exactly one committed version — so the
-    /// returned bytes are consistent on their own; which committed version a
-    /// read lands on under a concurrent writer is the eventual consistency
-    /// these paths already accept. Native backends issue one GET instead of
-    /// the stat-plus-conditional-GET pair [`Self::read`] needs to bind a
-    /// replayable token.
+    /// Read an object's bytes as a single plain GET: entity GETs, listings,
+    /// and table-format metadata chains. A plain GET is atomic — the backend
+    /// serves exactly one committed version — so the returned bytes are
+    /// consistent on their own; which committed version a read lands on under
+    /// a concurrent writer is the eventual consistency these paths already
+    /// accept. Native backends issue a single GET without a preceding `stat`
+    /// or conditional check, since this seam has no conditional overwrite.
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
@@ -811,5 +820,64 @@ mod tests {
         store.read_plain("nothing").await.unwrap();
         assert_eq!(first.snapshot().object_gets, 1);
         assert_eq!(second.snapshot().object_gets, 1);
+    }
+
+    struct TempDirGuard(std::path::PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn empty_fs_root_is_rejected() {
+        let spec = SourceSpec::Fs(FsProviderConfig {
+            root: "   ".to_owned(),
+        });
+        let Err(err) = build_operator(&spec) else {
+            panic!("expected empty fs root to fail");
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+    }
+
+    #[tokio::test]
+    async fn fs_atomic_write_dir_lives_inside_root_not_cwd() {
+        let root = std::env::temp_dir().join(format!(
+            "tarn-atomic-dir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _cleanup = TempDirGuard(root.clone());
+
+        let cwd_staging = std::env::current_dir().unwrap().join(".tarn-atomic-tmp");
+        let cwd_staging_existed = cwd_staging.exists();
+
+        let store = ObjectStore::from_source_spec(&SourceSpec::Fs(FsProviderConfig {
+            root: root.to_string_lossy().into_owned(),
+        }))
+        .unwrap();
+        store
+            .create_new("data/blob", b"atomic payload")
+            .await
+            .unwrap();
+
+        assert!(
+            root.join(".tarn-atomic-tmp").is_dir(),
+            "atomic_write_dir must live inside config.root"
+        );
+        if !cwd_staging_existed {
+            assert!(
+                !cwd_staging.exists(),
+                "fs writes must not create .tarn-atomic-tmp in the current working directory"
+            );
+        }
+        assert_eq!(
+            store.read_plain("data/blob").await.unwrap().as_deref(),
+            Some(b"atomic payload".as_slice())
+        );
     }
 }
