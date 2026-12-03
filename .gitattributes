@@ -1,0 +1,10 @@
+# Automatically normalize line endings for text files.
+* text=auto
+
+# Shell scripts must keep LF line endings on all platforms.
+*.sh text eol=lf
+
+# Binary index and test fixture artifacts.
+*.tidx binary
+*.spill binary
+*.bin binary
