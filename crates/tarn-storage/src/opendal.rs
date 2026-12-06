@@ -222,6 +222,14 @@ impl ObjectStore {
         self.meter.as_deref()
     }
 
+    fn operator(&self) -> &Operator {
+        match &*self.inner {
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator
+            }
+        }
+    }
+
     /// Read an object's bytes as a single plain GET: entity GETs, listings,
     /// and table-format metadata chains. A plain GET is atomic — the backend
     /// serves exactly one committed version — so the returned bytes are
@@ -236,11 +244,7 @@ impl ObjectStore {
         if let Some(meter) = self.meter() {
             meter.bump_get();
         }
-        let read = match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.read(key).await
-            }
-        };
+        let read = self.operator().read(key).await;
         match read {
             Ok(buffer) => {
                 let bytes = buffer.to_bytes();
@@ -274,11 +278,7 @@ impl ObjectStore {
         if let Some(meter) = self.meter() {
             meter.bump_range_get();
         }
-        let bytes = match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.read_options(key, options).await?.to_bytes()
-            }
-        };
+        let bytes = self.operator().read_options(key, options).await?.to_bytes();
         if let Some(meter) = self.meter() {
             meter.add_bytes(bytes.len());
         }
@@ -303,11 +303,7 @@ impl ObjectStore {
         if let Some(meter) = self.meter() {
             meter.bump_range_get();
         }
-        let bytes = match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.read_options(key, options).await?.to_bytes()
-            }
-        };
+        let bytes = self.operator().read_options(key, options).await?.to_bytes();
         if let Some(meter) = self.meter() {
             meter.add_bytes(bytes.len());
         }
@@ -324,12 +320,7 @@ impl ObjectStore {
             recursive: true,
             ..ListOptions::default()
         };
-        let entries = match &*self.inner {
-            StoreInner::Native(operator) => operator.list_options(prefix, options).await?,
-            StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.list_options(prefix, options).await?
-            }
-        };
+        let entries = self.operator().list_options(prefix, options).await?;
         Ok(entries
             .iter()
             .map(|entry| entry.path().to_owned())
@@ -346,11 +337,7 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures.
     pub async fn delete(&self, key: &str) -> Result<(), StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.delete(key).await?;
-            }
-        }
+        self.operator().delete(key).await?;
         Ok(())
     }
 
@@ -363,11 +350,7 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError` on backend failures.
     pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.write(key, bytes.to_vec()).await?;
-            }
-        }
+        self.operator().write(key, bytes.to_vec()).await?;
         Ok(())
     }
 
@@ -377,27 +360,23 @@ impl ObjectStore {
     /// # Errors
     /// Returns `StoreError::ConditionNotMatch` when the object already exists.
     pub async fn create_new(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) => {
-                let options = WriteOptions {
-                    if_not_exists: true,
-                    ..WriteOptions::default()
-                };
-                map_write_result(operator.write_options(key, bytes.to_vec(), options).await)?;
-            }
-            StoreInner::Guarded(GuardedStore { operator, lock }) => {
-                // The in-process lock serializes the condition with every
-                // other guarded write; the condition itself stays with the
-                // backend, which honors it atomically on `ram` and on `fs`
-                // within the one-writer-process contract (module docs).
-                let _guard = lock.lock().await;
-                let options = WriteOptions {
-                    if_not_exists: true,
-                    ..WriteOptions::default()
-                };
-                map_write_result(operator.write_options(key, bytes.to_vec(), options).await)?;
-            }
-        }
+        // On guarded backends the in-process lock serializes the condition with
+        // every other guarded write; the condition itself stays with the
+        // backend, which honors it atomically on `ram` and on `fs` within the
+        // one-writer-process contract (module docs).
+        let _guard = match &*self.inner {
+            StoreInner::Native(_) => None,
+            StoreInner::Guarded(GuardedStore { lock, .. }) => Some(lock.lock().await),
+        };
+        let options = WriteOptions {
+            if_not_exists: true,
+            ..WriteOptions::default()
+        };
+        map_write_result(
+            self.operator()
+                .write_options(key, bytes.to_vec(), options)
+                .await,
+        )?;
         Ok(())
     }
 
