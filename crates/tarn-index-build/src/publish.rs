@@ -397,7 +397,7 @@ async fn read_head(
     versions_prefix: &str,
     tenant: &str,
     index_id: &str,
-) -> Result<Option<(u64, Vec<u8>)>, StageStop> {
+) -> Result<Option<(u64, tarn_storage::Bytes)>, StageStop> {
     let keys = state.list(versions_prefix).await.map_err(|err| {
         StageStop::Failed(format!("the index meta chain could not be listed: {err}"))
     })?;
@@ -517,7 +517,7 @@ mod tests {
         )
         .await
         .unwrap()
-        .map(|(_, bytes)| bytes)
+        .map(|(_, bytes)| bytes.to_vec())
     }
 
     /// Seed one meta version into the chain.

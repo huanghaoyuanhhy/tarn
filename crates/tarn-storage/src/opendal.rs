@@ -24,6 +24,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use bytes::Bytes;
 use opendal::BytesRange;
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
 use opendal::services::{Fs, Memory, S3};
@@ -231,7 +232,7 @@ impl ObjectStore {
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures; a missing object is `Ok(None)`.
-    pub async fn read_plain(&self, key: &str) -> Result<Option<Vec<u8>>, StoreError> {
+    pub async fn read_plain(&self, key: &str) -> Result<Option<Bytes>, StoreError> {
         if let Some(meter) = self.meter() {
             meter.bump_get();
         }
@@ -242,7 +243,7 @@ impl ObjectStore {
         };
         match read {
             Ok(buffer) => {
-                let bytes = buffer.to_vec();
+                let bytes = buffer.to_bytes();
                 if let Some(meter) = self.meter() {
                     meter.add_bytes(bytes.len());
                 }
@@ -265,7 +266,7 @@ impl ObjectStore {
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures.
-    pub async fn read_range(&self, key: &str, start: u64, end: u64) -> Result<Vec<u8>, StoreError> {
+    pub async fn read_range(&self, key: &str, start: u64, end: u64) -> Result<Bytes, StoreError> {
         let options = ReadOptions {
             range: (start..end).into(),
             ..ReadOptions::default()
@@ -274,9 +275,8 @@ impl ObjectStore {
             meter.bump_range_get();
         }
         let bytes = match &*self.inner {
-            StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
-            StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.read_options(key, options).await?.to_vec()
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator.read_options(key, options).await?.to_bytes()
             }
         };
         if let Some(meter) = self.meter() {
@@ -295,7 +295,7 @@ impl ObjectStore {
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures.
-    pub async fn read_suffix(&self, key: &str, len: u64) -> Result<Vec<u8>, StoreError> {
+    pub async fn read_suffix(&self, key: &str, len: u64) -> Result<Bytes, StoreError> {
         let options = ReadOptions {
             range: BytesRange::suffix(len),
             ..ReadOptions::default()
@@ -304,9 +304,8 @@ impl ObjectStore {
             meter.bump_range_get();
         }
         let bytes = match &*self.inner {
-            StoreInner::Native(operator) => operator.read_options(key, options).await?.to_vec(),
-            StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator.read_options(key, options).await?.to_vec()
+            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
+                operator.read_options(key, options).await?.to_bytes()
             }
         };
         if let Some(meter) = self.meter() {
@@ -616,12 +615,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.read_range("data/blob", 0, 4).await.unwrap(),
-            [0, 1, 2, 3]
+            store.read_range("data/blob", 0, 4).await.unwrap().as_ref(),
+            &[0, 1, 2, 3]
         );
         assert_eq!(
-            store.read_range("data/blob", 254, 256).await.unwrap(),
-            [254, 255]
+            store
+                .read_range("data/blob", 254, 256)
+                .await
+                .unwrap()
+                .as_ref(),
+            &[254, 255]
         );
         // An end beyond the object length is rejected, not clamped; callers
         // that want the tail regardless of length use `read_suffix`.
@@ -637,8 +640,8 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            store.read_suffix("data/blob", 4).await.unwrap(),
-            [252, 253, 254, 255]
+            store.read_suffix("data/blob", 4).await.unwrap().as_ref(),
+            &[252, 253, 254, 255]
         );
         // A suffix beyond the object length returns the whole object, the
         // clamping the footer probe relies on for small files.
@@ -675,7 +678,10 @@ mod tests {
             store.read_range("data/blob", 6, 13).await.unwrap(),
             b"parquet".to_vec()
         );
-        assert_eq!(store.read_suffix("data/blob", 5).await.unwrap(), b"world");
+        assert_eq!(
+            store.read_suffix("data/blob", 5).await.unwrap().as_ref(),
+            b"world"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

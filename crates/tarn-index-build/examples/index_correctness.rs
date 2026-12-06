@@ -837,7 +837,7 @@ async fn main() -> Result<(), StageStop> {
     let mut reduce_records: Vec<(u32, u32, ReduceTaskRecord)> = Vec::new();
     // (ordinal, segment id, key, length, vectors, bytes): the bytes stay
     // alive here so the readers below can borrow them.
-    let mut buffers: Vec<(u32, String, String, u64, u64, Vec<u8>)> = Vec::new();
+    let mut buffers: Vec<(u32, String, String, u64, u64, tarn_storage::Bytes)> = Vec::new();
     for ordinal in 0..S {
         let budget = ReduceBudget {
             temp_dir: std::env::temp_dir().join(format!(

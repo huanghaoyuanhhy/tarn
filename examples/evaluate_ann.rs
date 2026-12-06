@@ -327,8 +327,7 @@ impl IndexSource for TimedIndex {
                 .ok_or_else(|| ScanError::Store {
                     key: key.into(),
                     detail: "missing published index object".into(),
-                })
-                .map(Bytes::from),
+                }),
         };
         add_time(&self.timings.index_ns, started);
         result
@@ -351,7 +350,6 @@ impl IndexSource for TimedIndex {
                 .store
                 .read_range(key, start, end)
                 .await
-                .map(Bytes::from)
                 .map_err(|err| ScanError::Store {
                     key: key.into(),
                     detail: err.to_string(),

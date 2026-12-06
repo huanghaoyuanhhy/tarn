@@ -2624,7 +2624,12 @@ mod tests {
         // Corrupt one record byte in the uploaded part: the worker's own
         // §7.1 re-validation refuses it. Corrupting is permanent on this
         // store, so this runs last.
-        let mut bytes = store.read_plain(&spill.key).await.unwrap().unwrap();
+        let mut bytes = store
+            .read_plain(&spill.key)
+            .await
+            .unwrap()
+            .unwrap()
+            .to_vec();
         // The last record's first byte: the trailer's reserved field sits
         // behind the records and would only report a reserved-field error.
         let record_area = bytes.len() - tarn_index::spill::TRAILER_LEN - 1;

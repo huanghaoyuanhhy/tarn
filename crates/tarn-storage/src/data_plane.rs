@@ -89,7 +89,7 @@ mod tests {
             .await
             .unwrap()
             .expect("same store");
-        assert_eq!(read, b"1");
+        assert_eq!(read.as_ref(), b"1");
     }
 
     /// The cache evicts its oldest entry once `MAX_CACHED_OPERATORS` is
@@ -155,6 +155,6 @@ mod tests {
             .await
             .unwrap()
             .expect("ram handle intact");
-        assert_eq!(read, b"1");
+        assert_eq!(read.as_ref(), b"1");
     }
 }

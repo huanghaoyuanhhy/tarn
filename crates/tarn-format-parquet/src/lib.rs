@@ -65,14 +65,13 @@ pub(crate) async fn read_span(
     len: u64,
 ) -> Result<bytes::Bytes, ScanError> {
     let _permit = limiter.acquire(len).await?;
-    let bytes = store
+    store
         .read_range(key, start, start + len)
         .await
         .map_err(|err| ScanError::Store {
             key: key.to_owned(),
             detail: err.to_string(),
-        })?;
-    Ok(bytes::Bytes::from(bytes))
+        })
 }
 
 /// Builds [`ParquetFileScanner`]s for one resolved view: the view's object

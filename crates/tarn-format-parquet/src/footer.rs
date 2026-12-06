@@ -2,6 +2,7 @@
 //! `ParquetMetaData`, plus the row-group statistics the pruning evaluator
 //! consumes (typed min/max mapped onto the JSON `FileStatistics` vocabulary).
 
+use bytes::Bytes;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::statistics::Statistics;
 use tarn_core::data::FileStatistics;
@@ -58,7 +59,7 @@ pub(super) async fn read_footer(
 /// The last `len` bytes of an object, classified for the footer probe: a
 /// missing file is a vanished data file (external snapshot expiration,
 /// search design §4.1), not an outage.
-async fn read_suffix(store: &ObjectStore, key: &str, len: u64) -> Result<Vec<u8>, ScanError> {
+async fn read_suffix(store: &ObjectStore, key: &str, len: u64) -> Result<Bytes, ScanError> {
     match store.read_suffix(key, len).await {
         Ok(bytes) => Ok(bytes),
         Err(err) if err.is_not_found() => Err(ScanError::Store {

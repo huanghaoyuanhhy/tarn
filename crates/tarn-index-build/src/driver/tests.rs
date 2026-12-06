@@ -498,7 +498,7 @@ async fn meta_head_bytes(
     store: &ObjectStore,
     tenant: &str,
     index_id: &str,
-) -> Result<Option<Vec<u8>>, tarn_storage::opendal::StoreError> {
+) -> Result<Option<tarn_storage::Bytes>, tarn_storage::opendal::StoreError> {
     let keys = store
         .list(&index_meta_versions_prefix(tenant, index_id))
         .await?;
@@ -2330,7 +2330,8 @@ async fn a_corrupt_part_refuses_its_record_and_retries() {
         .read_plain(&part_key)
         .await
         .unwrap()
-        .unwrap();
+        .unwrap()
+        .to_vec();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x01;
     overwrite(&fixture.state_store(), &part_key, &corrupted).await;

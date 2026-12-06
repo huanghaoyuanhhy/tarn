@@ -320,7 +320,7 @@ impl IndexObjectCache {
             return Ok(bytes);
         }
         misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = Bytes::from(store.read_range(key, start, end).await?);
+        let bytes = store.read_range(key, start, end).await?;
         self.inner.stats.fetched_bytes.fetch_add(
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
@@ -368,7 +368,7 @@ impl IndexObjectCache {
             u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        Ok(Bytes::from(bytes))
+        Ok(bytes)
     }
 }
 

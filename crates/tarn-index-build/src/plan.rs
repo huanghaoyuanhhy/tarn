@@ -1063,7 +1063,7 @@ mod tests {
             .await
             .unwrap()
             .expect("the recovered store reads the pinned data file");
-        assert_eq!(data, b"pinned-data");
+        assert_eq!(data.as_ref(), b"pinned-data");
     }
 
     /// The version gate is validate's first check: a record written by a

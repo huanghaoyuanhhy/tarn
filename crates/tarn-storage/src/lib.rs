@@ -8,6 +8,8 @@
 //! formats, or queries, and it never exposes credentials beyond what a
 //! caller's config already contains.
 
+pub use bytes::Bytes;
+
 pub mod cache;
 pub mod data_plane;
 pub mod location;

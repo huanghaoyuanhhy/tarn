@@ -546,7 +546,7 @@ impl tarn_query::IndexSource for IndexPlaneStore {
                 .map_err(|err| cache_fault(key, err));
         }
         match self.store.read_plain(key).await {
-            Ok(Some(bytes)) => Ok(Bytes::from(bytes)),
+            Ok(Some(bytes)) => Ok(bytes),
             // A published artifact missing at read time is an index fault,
             // not a store outage: the planner reports it as the fallback
             // reason instead of failing the request.
@@ -577,7 +577,6 @@ impl tarn_query::IndexSource for IndexPlaneStore {
         self.store
             .read_range(key, start, end)
             .await
-            .map(Bytes::from)
             .map_err(|err| tarn_query::ScanError::Store {
                 key: key.to_owned(),
                 detail: err.to_string(),

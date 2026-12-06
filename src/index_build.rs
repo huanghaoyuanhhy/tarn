@@ -390,6 +390,6 @@ mod tests {
             .await
             .unwrap()
             .expect("the recovered store reads the pinned data file");
-        assert_eq!(bytes, b"pinned-data");
+        assert_eq!(bytes.as_ref(), b"pinned-data");
     }
 }
