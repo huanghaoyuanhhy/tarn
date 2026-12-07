@@ -52,8 +52,8 @@ use tarn_query::{
 use tarn_storage::cache::{
     CacheEngine, CacheError, CacheLayout, IndexCacheConfig, IndexObjectCache,
 };
-use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::{ObjectStore, ReadMeter};
+use tarn_storage::store_cache::ObjectStoreCache;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -538,7 +538,8 @@ async fn prepare(
         let mut driver_config = DriverConfig::default();
         driver_config.sample_budget.max_sample_rows = args.sample_rows;
         driver_config.max_stage_concurrency = 4;
-        let service = IndexBuildService::new(catalog.clone(), Resolver(resolved), DataPlane::new());
+        let service =
+            IndexBuildService::new(catalog.clone(), Resolver(resolved), ObjectStoreCache::new());
         let driver = BuildDriver::new(catalog, service, driver_config);
         let outcome = driver
             .run(

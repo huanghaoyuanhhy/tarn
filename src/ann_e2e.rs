@@ -21,24 +21,24 @@ use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture
 use tarn_index_build::{
     BuildDriver, BuildState, DriverConfig, IndexBuildConfig, IndexBuildService,
 };
-use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::ObjectStore;
+use tarn_storage::store_cache::ObjectStoreCache;
 
 use crate::service::{MountService, SearchService, SearchServiceError};
 
-/// The ram catalog + data plane + mount service the whole chain composes
+/// The ram catalog + store cache + mount service the whole chain composes
 /// over. Two ram stores back the fixture: the catalog store (which is the
 /// index plane — the driver publishes the meta chain through the catalog's
-/// store) and the Source data plane, whose `ram` operator is per-operator
+/// store) and the Source store cache, whose `ram` operator is per-operator
 /// isolated memory, so every party that reads Source data must share one
-/// `DataPlane`.
-async fn compose() -> (Catalog, MountService, DataPlane, ObjectStore) {
+/// `ObjectStoreCache`.
+async fn compose() -> (Catalog, MountService, ObjectStoreCache, ObjectStore) {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     let catalog = Catalog::new(store.clone(), tarn_core::vault::Vault::Noop);
     catalog.init("ann-e2e").await.unwrap();
-    let data_plane = DataPlane::new();
-    let mounts = MountService::new(catalog.clone(), data_plane.clone());
-    (catalog, mounts, data_plane, store)
+    let store_cache = ObjectStoreCache::new();
+    let mounts = MountService::new(catalog.clone(), store_cache.clone());
+    (catalog, mounts, store_cache, store)
 }
 
 async fn register_mount_with(
@@ -127,10 +127,10 @@ async fn seed_table(store: &ObjectStore, deletes: DeleteShape) {
 async fn build_index(
     catalog: &Catalog,
     mounts: &MountService,
-    data_plane: &DataPlane,
+    store_cache: &ObjectStoreCache,
     path: &MountPath,
 ) -> String {
-    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), data_plane.clone());
+    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), store_cache.clone());
     let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
     let outcome = driver
         .run(
@@ -196,11 +196,11 @@ fn hit_ids(response: &tarn_query::SearchResponse) -> Vec<String> {
 /// refine-code estimates, not exact distances, so only the ids compare.
 #[tokio::test]
 async fn ann_equals_exact_when_every_cluster_is_probed() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+    let generation = build_index(&catalog, &mounts, &store_cache, &path).await;
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
@@ -255,11 +255,11 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
 /// legitimately return fewer than `top_k` hits — never silently widened.
 #[tokio::test]
 async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    build_index(&catalog, &mounts, &data_plane, &path).await;
+    build_index(&catalog, &mounts, &store_cache, &path).await;
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let mut request = query(&[1.0, 0.0, 0.0], 3, None);
@@ -316,11 +316,11 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
 /// scan — never an ANN success.
 #[tokio::test]
 async fn a_missing_segment_falls_back_to_a_full_scan() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+    let generation = build_index(&catalog, &mounts, &store_cache, &path).await;
 
     // Publish a second head version whose segment object is missing. The
     // meta is otherwise the real published record, so binding checks pass
@@ -385,11 +385,11 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
 /// is published at all.
 #[tokio::test]
 async fn parameter_validation_precedes_the_index_plane() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    build_index(&catalog, &mounts, &data_plane, &path).await;
+    build_index(&catalog, &mounts, &store_cache, &path).await;
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
 
@@ -440,11 +440,11 @@ async fn parameter_validation_precedes_the_index_plane() {
 /// request scans its own snapshot instead of mixing generations.
 #[tokio::test]
 async fn a_recreated_mount_does_not_inherit_the_old_generation() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::None).await;
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    build_index(&catalog, &mounts, &data_plane, &path).await;
+    build_index(&catalog, &mounts, &store_cache, &path).await;
     let first_index_id = mount_entity(&catalog, &path).await.index_id;
 
     // Delete and recreate: same path, same spec, new revision and index id.
@@ -474,8 +474,8 @@ async fn a_recreated_mount_does_not_inherit_the_old_generation() {
 /// declared coverage and the exact oracle's visibility.
 #[tokio::test]
 async fn the_ann_response_matches_the_published_coverage() {
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     seed_table(&source_store, DeleteShape::AlivePositionDeletes).await;
     // The fixture's delete manifest names `deletes-1.parquet`; the delete
     // file's rows decide what is deleted. One alive entry: physical row 1.
@@ -506,7 +506,7 @@ async fn the_ann_response_matches_the_published_coverage() {
         .unwrap();
 
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
-    let generation = build_index(&catalog, &mounts, &data_plane, &path).await;
+    let generation = build_index(&catalog, &mounts, &store_cache, &path).await;
     let indexed_rows = published_indexed_rows(&store, &catalog, &path).await;
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
@@ -564,8 +564,8 @@ async fn recall_against_the_exact_oracle() {
     }
     let ids: Vec<i64> = (0..ROWS).map(|row| 1000 + row as i64).collect();
 
-    let (catalog, mounts, data_plane, store) = compose().await;
-    let source_store = data_plane.store(&SourceSpec::Ram).unwrap();
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
     sample_table_with_counts(tarn_format_iceberg::fixtures::DataFileDeclarations {
         record_count: u64::try_from(ROWS).expect("rows fit u64"),
         file_size_in_bytes: 512 * 1024,
@@ -599,7 +599,7 @@ async fn recall_against_the_exact_oracle() {
         .unwrap();
 
     let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, DIM).await;
-    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), data_plane.clone());
+    let service = IndexBuildService::new(catalog.clone(), mounts.clone(), store_cache.clone());
     let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
     let outcome = driver
         .run(

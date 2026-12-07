@@ -11,6 +11,6 @@
 pub use bytes::Bytes;
 
 pub mod cache;
-pub mod data_plane;
 pub mod location;
 pub mod opendal;
+pub mod store_cache;

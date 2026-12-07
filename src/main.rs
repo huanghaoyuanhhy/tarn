@@ -179,11 +179,11 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let stored_epoch = catalog.init(&epoch).await?;
     info!(epoch = %stored_epoch, "catalog initialized");
 
-    // One data plane per process: every service that reads Source data is
+    // One store cache per process: every service that reads Source data is
     // composed over this handle, because a `ram` Source is process-local
-    // memory and two planes would address two different stores.
-    let data_plane = tarn_storage::data_plane::DataPlane::new();
-    let mount_service = crate::service::MountService::new(catalog.clone(), data_plane);
+    // memory and two caches would address two different stores.
+    let store_cache = tarn_storage::store_cache::ObjectStoreCache::new();
+    let mount_service = crate::service::MountService::new(catalog.clone(), store_cache);
     let index_cache = build_index_cache(&config).await?;
     let app = router(Arc::new(AppState {
         service: mount_service.clone(),

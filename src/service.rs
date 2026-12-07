@@ -23,8 +23,8 @@ use tarn_index_build::ResolvedBuild;
 use tarn_query::scan::{ByteLimiter, SearchLimits};
 use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
 use tarn_storage::cache::{CacheError, IndexObjectCache};
-use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::{ObjectStore, ReadMeter, StoreError};
+use tarn_storage::store_cache::ObjectStoreCache;
 
 /// A resolved mount: the published record plus the on-read observation of
 /// the table it names.
@@ -114,23 +114,23 @@ impl From<ResolveFault> for tarn_index_build::BuildResolveError {
 
 /// Resolves logical mount paths against the catalog and the table-format
 /// readers. Cheaply cloneable; clones and every service composed over the
-/// same [`DataPlane`] read a Source through the same operators.
+/// same [`ObjectStoreCache`] read a Source through the same operators.
 #[derive(Clone)]
 pub struct MountService {
     catalog: Catalog,
-    data_plane: DataPlane,
+    store_cache: ObjectStoreCache,
 }
 
 impl MountService {
-    /// Compose over the process's one data plane. The plane is deliberately
-    /// not created here: a `ram` Source is process-local memory, so a service
-    /// that minted a private plane would resolve the same Source into a
-    /// different, empty store than the rest of the process.
+    /// Compose over the process's shared [`ObjectStoreCache`]. The cache is
+    /// deliberately not created here: a `ram` Source is process-local memory,
+    /// so a service that minted a private cache would resolve the same Source
+    /// into a different, empty store than the rest of the process.
     #[must_use]
-    pub fn new(catalog: Catalog, data_plane: DataPlane) -> Self {
+    pub fn new(catalog: Catalog, store_cache: ObjectStoreCache) -> Self {
         Self {
             catalog,
-            data_plane,
+            store_cache,
         }
     }
 
@@ -201,7 +201,7 @@ impl MountService {
         &self,
         spec: &tarn_core::source::SourceSpec,
     ) -> Result<tarn_storage::opendal::ObjectStore, MountError> {
-        Ok(self.data_plane.store(spec)?)
+        Ok(self.store_cache.get(spec)?)
     }
 
     /// Observe the mount through one request-scoped resolution: the Source
@@ -217,7 +217,7 @@ impl MountService {
         meter: Arc<ReadMeter>,
     ) -> Result<TableSnapshot, MountError> {
         let source = resolve_source_from(catalog, entity)?;
-        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
+        let store = self.store_cache.get(&source.spec)?.with_meter(meter);
         self.observe(entity, &source, store)
             .await
             .map_err(MountError::from)
@@ -298,7 +298,7 @@ impl MountService {
             )));
         }
         let source = resolve_source_from(&catalog, &entity)?;
-        let store = self.data_plane.store(&source.spec)?.with_meter(meter);
+        let store = self.store_cache.get(&source.spec)?.with_meter(meter);
         // `auto` mounts whose subpath holds no Iceberg metadata surface the
         // reader's `TableNotFound` here like plain `iceberg` ones: there is
         // nothing to search under the path either way.
@@ -373,7 +373,7 @@ impl MountService {
             )));
         }
         let source = resolve_source_from(&catalog, &entity)?;
-        let store = self.data_plane.store(&source.spec)?;
+        let store = self.store_cache.get(&source.spec)?;
         let snapshot = self.observe(&entity, &source, store).await?;
         Ok(ResolvedBuild {
             mount: entity,
@@ -431,7 +431,7 @@ fn resolve_source_from(
 /// owns everything execution needs — the cloned spec, the snapshot's schema
 /// and alive data files, and the request's metered data-plane operator of the
 /// resolved Source, which keeps the Source's backend alive even if the record
-/// is re-registered and the `DataPlane` cache evicts mid-flight. Execution
+/// is re-registered and the [`ObjectStoreCache`] evicts mid-flight. Execution
 /// never re-resolves and never sees credentials.
 // The binding identities below are read by the ANN access-path check the
 // planner gains next (search design §14.1); they are captured here, with the
@@ -791,7 +791,7 @@ mod tests {
             Vault::Noop,
         );
         catalog.init("epoch-test").await.unwrap();
-        MountService::new(catalog, DataPlane::new())
+        MountService::new(catalog, ObjectStoreCache::new())
     }
 
     async fn register_iceberg_mount(service: &MountService, column: &str) -> MountPath {

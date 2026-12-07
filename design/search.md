@@ -114,7 +114,7 @@ Two consequences worth stating:
   snapshot semantics. Query planning receives the resolved schema, files,
   position deletes and binding identities through the fixed source view.
 - The executor never sees credentials: the view carries the `ObjectStore`
-  built by `DataPlane` for the resolved Source (§4.1).
+  built by `ObjectStoreCache` for the resolved Source (§4.1).
 
 ## 4. The request-scoped view and the two reader seams
 
@@ -164,7 +164,7 @@ data — a spec, a schema, a resolved file list. The Iceberg snapshot behind it
 is immutable (writers commit new snapshots; they never mutate files a
 resolved snapshot references), and the view's `ObjectStore` handle keeps the
 data-plane operator alive even if the Source is re-registered and the
-`DataPlane` cache evicts the old entry mid-flight. Concurrent unmounts,
+`ObjectStoreCache` evicts the old entry mid-flight. Concurrent unmounts,
 Source updates, and table commits therefore cannot change what an in-flight
 request reads — the same contract the Mount DELETE documents ("a query that
 already resolved the mount may finish with its in-memory mapping"). The one
@@ -173,7 +173,7 @@ snapshots can delete a data file mid-read; Iceberg's min-snapshot-age is the
 lakehouse-side guard.
 
 **Execution never re-resolves.** From the view on, no code path touches the
-catalog, the Source record, or the `DataPlane`: readers open files through
+catalog, the Source record, or the `ObjectStoreCache`: readers open files through
 `view.store`, planning consumes `view.files` and `view.schema`, and the
 Top-K/projection phases see nothing else. This is what makes the executor
 testable without a catalog. ANN reuses this same fixed view (§14); execution

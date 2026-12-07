@@ -502,7 +502,7 @@ Tarn 仍处于**早期开发中**，**不作任何向后兼容性承诺**——H
 │   └── transport/http/         # axum 路由、DTO、处理器与稳定错误映射
 ├── crates/
 │   ├── tarn-core/              # 格式无关领域类型（Source、Mount、Query、Schema、Vault）
-│   ├── tarn-storage/           # 对象路径解析、OpenDAL 条件写存储、DataPlane 与 Foyer 缓存
+│   ├── tarn-storage/           # 对象路径解析、OpenDAL 条件写存储、ObjectStoreCache 与 Foyer 缓存
 │   ├── tarn-catalog/           # 按租户版本链快照、新鲜度 probe、Source/Mount 仓库
 │   ├── tarn-format-iceberg/    # Iceberg v2 元数据、manifest 统计与 position-delete 发现
 │   ├── tarn-format-parquet/    # Parquet 字节范围解码、field-ID 投影与页索引按页读取

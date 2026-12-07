@@ -87,7 +87,7 @@ normalization、rotation 和选簇数值规则应下移为共享实现，避免�
 - `FileStatistics` 与 `DataFileInfo` 是 `tarn-core` 中供规划消费的格式中立词汇。
   `TableSnapshot` 留在 `tarn-format-iceberg` 承载 Iceberg 语义；查询接收已解析的
   schema、文件、position deletes 和绑定身份，不自己解释表元数据。
-- 执行器永远接触不到凭证：view 携带 `DataPlane` 为已解析 Source 构建的
+- 执行器永远接触不到凭证：view 携带 `ObjectStoreCache` 为已解析 Source 构建的
   `ObjectStore`（§4.1）。
 
 ## 4. 请求作用域 view 与两层 reader 接缝
@@ -136,14 +136,14 @@ Revision 描述配置，不能代替快照、schema 或物理文件身份验证�
 **对整个请求不可变。** view 持有的是克隆来的纯数据 —— 一份 spec、一份 schema、
 一份已解析的文件列表。它背后的 Iceberg 快照是不可变的（writer 提交新快照，但从不
 改动已解析快照引用的文件），view 手里的 `ObjectStore` 句柄也保证即便 Source 被重
-注册、`DataPlane` 缓存在请求中途逐出旧条目，operator 依然存活。因此并发的
+注册、`ObjectStoreCache` 在请求中途逐出旧条目，operator 依然存活。因此并发的
 unmount、Source 更新、表提交都改变不了在途请求读到的东西 —— 与 Mount DELETE
 文档化的契约一致（"已解析 mount 的查询可以带着内存中的映射跑完"）。唯一残余的
 暴露面在 Tarn 控制之外：外部引擎做过期清理时可能删掉正被读取的数据文件；
 Iceberg 的 min-snapshot-age 是湖侧的守护。
 
 **执行过程绝不二次解析。** 从 view 开始，任何代码路径都不再触碰 catalog、Source
-记录或 `DataPlane`：reader 经 `view.store` 打开文件，规划消费 `view.files` 与
+记录或 `ObjectStoreCache`：reader 经 `view.store` 打开文件，规划消费 `view.files` 与
 `view.schema`，Top-K/投影阶段看不到别的。这让执行器在没有 catalog 的情况下可测，
 也是索引执行复用的接缝（§14）。索引 reader 只使用已经固定的 generation 及其
 不可变对象引用；发生回退也不重新解析源快照或读取 current meta。

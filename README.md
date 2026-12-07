@@ -502,7 +502,7 @@ Tarn is in **early, active development** and makes **no backward compatibility g
 │   └── transport/http/         # axum router, DTOs, handlers, stable error mapping
 ├── crates/
 │   ├── tarn-core/              # Format-neutral domain types (Source, Mount, Query, Schema, Vault)
-│   ├── tarn-storage/           # Object locations, OpenDAL conditional-write store, DataPlane, Foyer cache
+│   ├── tarn-storage/           # Object locations, OpenDAL conditional-write store, ObjectStoreCache, Foyer cache
 │   ├── tarn-catalog/           # Per-tenant version-chain snapshots, freshness probe, Source/Mount repos
 │   ├── tarn-format-iceberg/    # Iceberg v2 metadata, manifest stats, position-delete discovery
 │   ├── tarn-format-parquet/    # Byte-range Parquet decoder, field-ID projection, page-index reads

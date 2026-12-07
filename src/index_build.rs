@@ -35,17 +35,17 @@ fn cli_build_config() -> IndexBuildConfig {
     }
 }
 
-/// Compose the catalog, shared data plane and build driver over the startup
+/// Compose the catalog, shared store cache and build driver over the startup
 /// configuration — the same seams `serve` uses.
 fn compose(config: &Config) -> Result<BuildDriver<MountService>, Box<dyn std::error::Error>> {
     let store = tarn_storage::opendal::ObjectStore::from_source_spec(&config.storage)?;
     let vault = config.vault.build()?;
     let catalog = tarn_catalog::repository::Catalog::new(store, vault);
-    // One data plane per process: the resolver and the driver must read
-    // Source data through the same plane (a `ram` Source is process-local).
-    let data_plane = tarn_storage::data_plane::DataPlane::new();
-    let mounts = MountService::new(catalog.clone(), data_plane.clone());
-    let service = IndexBuildService::new(catalog.clone(), mounts, data_plane);
+    // One store cache per process: the resolver and the driver must read
+    // Source data through the same cache (a `ram` Source is process-local).
+    let store_cache = tarn_storage::store_cache::ObjectStoreCache::new();
+    let mounts = MountService::new(catalog.clone(), store_cache.clone());
+    let service = IndexBuildService::new(catalog.clone(), mounts, store_cache);
     Ok(BuildDriver::new(catalog, service, DriverConfig::default()))
 }
 
@@ -256,18 +256,18 @@ mod tests {
     use tarn_core::vault::Vault;
     use tarn_format_iceberg::fixtures::sample_table;
     use tarn_index_build::{IndexBuildConfig, IndexBuildService, PublishCondition, Recovery};
-    use tarn_storage::data_plane::DataPlane;
     use tarn_storage::opendal::ObjectStore;
+    use tarn_storage::store_cache::ObjectStoreCache;
 
     use super::*;
 
-    fn ram_catalog() -> (Catalog, DataPlane) {
+    fn ram_catalog() -> (Catalog, ObjectStoreCache) {
         (
             Catalog::new(
                 ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap(),
                 Vault::Noop,
             ),
-            DataPlane::new(),
+            ObjectStoreCache::new(),
         )
     }
 
@@ -323,11 +323,11 @@ mod tests {
 
     #[tokio::test]
     async fn mount_service_drives_plan_capture_through_the_build_library() {
-        let (catalog, data_plane) = ram_catalog();
-        let mounts = MountService::new(catalog.clone(), data_plane.clone());
+        let (catalog, store_cache) = ram_catalog();
+        let mounts = MountService::new(catalog.clone(), store_cache.clone());
         let path = seeded_mount(&catalog, &mounts).await;
 
-        let captured = IndexBuildService::new(catalog, mounts, data_plane)
+        let captured = IndexBuildService::new(catalog, mounts, store_cache)
             .capture_plan(&path, build_config())
             .await
             .unwrap();
@@ -339,14 +339,14 @@ mod tests {
         );
     }
 
-    /// Recovery must re-acquire Source access through the data plane the
-    /// capture resolved against. A service holding its own plane recovers a
+    /// Recovery must re-acquire Source access through the store cache the
+    /// capture resolved against. A service holding its own cache recovers a
     /// `ram` Source into an empty store: it still reports `Ready`, but every
     /// pinned input looks absent.
     #[tokio::test]
-    async fn recovery_reads_the_pinned_inputs_through_the_shared_data_plane() {
-        let (catalog, data_plane) = ram_catalog();
-        let mounts = MountService::new(catalog.clone(), data_plane.clone());
+    async fn recovery_reads_the_pinned_inputs_through_the_shared_store_cache() {
+        let (catalog, store_cache) = ram_catalog();
+        let mounts = MountService::new(catalog.clone(), store_cache.clone());
         let path = seeded_mount(&catalog, &mounts).await;
         // The metadata-only fixture seeds no data bytes; write the object a
         // real table would carry at the pinned data path.
@@ -357,7 +357,7 @@ mod tests {
             .await
             .unwrap();
 
-        let build = IndexBuildService::new(catalog, mounts, data_plane);
+        let build = IndexBuildService::new(catalog, mounts, store_cache);
         let captured = build.capture_plan(&path, build_config()).await.unwrap();
         let pinned = captured.record.input_files[0].path.clone();
         assert_eq!(pinned, "table/data/part-a.parquet");

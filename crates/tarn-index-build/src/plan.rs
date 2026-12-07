@@ -40,8 +40,8 @@ use tarn_index::identity::{IndexGeneration, PlanId};
 use tarn_index::meta::{index_meta_head_from_keys, index_meta_versions_prefix, staging_root};
 use tarn_index::plan::{BITS_PER_DIM, sum_plan_rows};
 use tarn_index::routing::{ClusterRouting, RANGE_UNIFORM, ROUTING_VERSION};
-use tarn_storage::data_plane::DataPlane;
 use tarn_storage::opendal::{ObjectStore, StoreError};
+use tarn_storage::store_cache::ObjectStoreCache;
 
 use crate::resolve::{BuildResolveError, BuildResolver, ResolvedBuild};
 
@@ -374,9 +374,8 @@ enum BindingCheck {
 #[derive(Clone)]
 pub struct RecoveredBuild {
     pub plan: BuildPlanRecord,
-    /// The process data plane's operator for the current Source
-    /// configuration — access re-acquired from the current record, never
-    /// restored from the plan.
+    /// The cached operator for the current Source configuration — access
+    /// re-acquired from the current record, never restored from the plan.
     pub store: ObjectStore,
 }
 
@@ -421,21 +420,21 @@ struct CurrentRecords {
 pub struct IndexBuildService<R> {
     catalog: Catalog,
     resolver: R,
-    data_plane: DataPlane,
+    store_cache: ObjectStoreCache,
 }
 
 impl<R: BuildResolver> IndexBuildService<R> {
-    /// Compose over the process's one data plane. Recovery re-acquires Source
-    /// access through this plane, so it must be the plane the resolver (and
-    /// every other service) reads the Source with: a `ram` Source is
-    /// process-local memory, and a private plane would hand recovery an
-    /// empty store that capture never wrote.
+    /// Compose over the process's shared [`ObjectStoreCache`]. Recovery
+    /// re-acquires Source access through this cache, so it must be the cache
+    /// the resolver (and every other service) reads the Source with: a `ram`
+    /// Source is process-local memory, and a private cache would hand recovery
+    /// an empty store that capture never wrote.
     #[must_use]
-    pub fn new(catalog: Catalog, resolver: R, data_plane: DataPlane) -> Self {
+    pub fn new(catalog: Catalog, resolver: R, store_cache: ObjectStoreCache) -> Self {
         Self {
             catalog,
             resolver,
-            data_plane,
+            store_cache,
         }
     }
 
@@ -629,8 +628,8 @@ impl<R: BuildResolver> IndexBuildService<R> {
         };
         // Re-acquire access from the current record (design §4): the plan
         // carries no storage configuration, so the operator is resolved from
-        // what the catalog reports now, through the shared data plane.
-        let store = self.data_plane.store(&records.source.spec)?;
+        // what the catalog reports now, through the shared store cache.
+        let store = self.store_cache.get(&records.source.spec)?;
         Ok(Recovery::Ready(Box::new(RecoveredBuild { plan, store })))
     }
 
@@ -815,19 +814,19 @@ mod tests {
     #[derive(Clone)]
     struct TestResolver {
         catalog: Catalog,
-        data_plane: DataPlane,
+        store_cache: ObjectStoreCache,
     }
 
     impl TestResolver {
-        fn new(catalog: Catalog, data_plane: DataPlane) -> Self {
+        fn new(catalog: Catalog, store_cache: ObjectStoreCache) -> Self {
             Self {
                 catalog,
-                data_plane,
+                store_cache,
             }
         }
 
         fn store(&self) -> ObjectStore {
-            self.data_plane.store(&SourceSpec::Ram).unwrap()
+            self.store_cache.get(&SourceSpec::Ram).unwrap()
         }
     }
 
@@ -856,7 +855,7 @@ mod tests {
                     }
                     other => BuildResolveError::Repo(other),
                 })?;
-            let store = self.data_plane.store(&source.spec)?;
+            let store = self.store_cache.get(&source.spec)?;
             let resolver =
                 PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
             let snapshot = IcebergReader::new(store, resolver)
@@ -884,13 +883,13 @@ mod tests {
     }
 
     fn catalog_service(catalog: Catalog) -> IndexBuildService<TestResolver> {
-        // One plane for the resolver and the service: recovery reads the
-        // Source through it, so a second plane would recover into an empty
+        // One store cache for the resolver and the service: recovery reads the
+        // Source through it, so a second cache would recover into an empty
         // `ram` store (`capture_persists_the_plan_and_recovery_round_trips`
         // reads the pinned inputs back to catch that).
-        let data_plane = DataPlane::new();
-        let resolver = TestResolver::new(catalog.clone(), data_plane.clone());
-        IndexBuildService::new(catalog, resolver, data_plane)
+        let store_cache = ObjectStoreCache::new();
+        let resolver = TestResolver::new(catalog.clone(), store_cache.clone());
+        IndexBuildService::new(catalog, resolver, store_cache)
     }
 
     async fn ram_service() -> IndexBuildService<TestResolver> {
@@ -1040,7 +1039,7 @@ mod tests {
         assert_eq!(recovered.plan, *plan);
         // The re-acquired handle addresses the store the capture resolved
         // against: the pinned metadata document reads back identically and the
-        // pinned data object reads back at all. A private data plane would
+        // pinned data object reads back at all. A private store cache would
         // leave this `ram` store empty and both reads would return `None`.
         let seeded_metadata = service
             .resolver

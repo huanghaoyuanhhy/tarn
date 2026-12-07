@@ -115,7 +115,7 @@ The `OpenDAL` SDK is introduced here first, behind a real and tested conditional
 
 Owns process-specific concerns: CLI arguments, TOML loading, tracing, HTTP transport and dependency assembly. `config.rs` may reuse `SourceSpec` for the catalog's startup configuration. It must not become the owner of Source domain types again.
 
-It also hosts the mount service (`src/service.rs`): the composition the Mount API and future search share — catalog records, the Source a mount names, and the table-format reader behind it. The Mount GET's observed table state (snapshot, schema, stats) is computed there on read, never persisted; data-plane operators are reused per Source configuration (`tarn-storage/data_plane.rs`). The module moves into `tarn-namespace` when routing lands.
+It also hosts the mount service (`src/service.rs`): the composition the Mount API and future search share — catalog records, the Source a mount names, and the table-format reader behind it. The Mount GET's observed table state (snapshot, schema, stats) is computed there on read, never persisted; data-plane operators are reused per Source configuration (`tarn-storage/store_cache.rs`). The module moves into `tarn-namespace` when routing lands.
 
 HTTP request and response types live under `src/transport/http/` and are converted into domain types at the boundary. Startup errors, HTTP status mapping and storage errors are not conflated: handlers map `RepoError` to the stable categories (`NotFound`, `Conflict`, `InvalidInput`, `Unavailable`, `Internal`).
 

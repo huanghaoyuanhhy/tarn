@@ -28,12 +28,12 @@ pub(crate) async fn state() -> Arc<AppState> {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     let catalog = Catalog::new(store.clone(), Vault::Noop);
     catalog.init("epoch-test").await.unwrap();
-    // GET and search share one MountService — and therefore one data plane —
+    // GET and search share one MountService — and therefore one store cache —
     // so both resolve through the same operators (a `ram` store is
     // per-instance memory).
     let service = crate::service::MountService::new(
         catalog.clone(),
-        tarn_storage::data_plane::DataPlane::new(),
+        tarn_storage::store_cache::ObjectStoreCache::new(),
     );
     Arc::new(AppState {
         service: service.clone(),

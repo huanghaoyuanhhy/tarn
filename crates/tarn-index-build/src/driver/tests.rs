@@ -41,7 +41,7 @@ use tarn_index::plan::BITS_PER_DIM;
 use tarn_index::routing::{RANGE_UNIFORM, ROUTING_VERSION};
 use tarn_index::spill::{SpillBinding, SpillLimits, SpillReader, record_len};
 use tarn_index::training::{Training, TrainingLimits};
-use tarn_storage::data_plane::DataPlane;
+use tarn_storage::store_cache::ObjectStoreCache;
 
 /// A fixed minted-identity spelling for the persisted plan fixtures; the
 /// key composition and `validate`'s UUID checks both consume it as-is.
@@ -50,7 +50,7 @@ const DIMENSION: u32 = 3;
 #[derive(Clone)]
 struct TestResolver {
     catalog: Catalog,
-    data_plane: DataPlane,
+    store_cache: ObjectStoreCache,
 }
 
 impl BuildResolver for TestResolver {
@@ -78,7 +78,7 @@ impl BuildResolver for TestResolver {
                 }
                 other => crate::resolve::BuildResolveError::Repo(other),
             })?;
-        let store = self.data_plane.store(&source.spec)?;
+        let store = self.store_cache.get(&source.spec)?;
         let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let snapshot = IcebergReader::new(store, resolver)
             .current_snapshot(&mount.spec.subpath)
@@ -105,12 +105,12 @@ fn map_reader_error(err: ReaderError) -> crate::resolve::BuildResolveError {
     }
 }
 
-/// One build environment over one `ram` Source: the catalog, the data
-/// plane, the resolver and the driver share one plane, because recovery
-/// reads the pinned inputs through it.
+/// One build environment over one `ram` Source: the catalog, the store cache,
+/// the resolver and the driver share one cache, because recovery reads the
+/// pinned inputs through it.
 struct Fixture {
     catalog: Catalog,
-    data_plane: DataPlane,
+    store_cache: ObjectStoreCache,
     driver: BuildDriver<TestResolver>,
 }
 
@@ -125,16 +125,16 @@ impl Fixture {
             Vault::Noop,
         );
         catalog.init("epoch-test").await.unwrap();
-        let data_plane = DataPlane::new();
+        let store_cache = ObjectStoreCache::new();
         let resolver = TestResolver {
             catalog: catalog.clone(),
-            data_plane: data_plane.clone(),
+            store_cache: store_cache.clone(),
         };
-        let service = IndexBuildService::new(catalog.clone(), resolver, data_plane.clone());
+        let service = IndexBuildService::new(catalog.clone(), resolver, store_cache.clone());
         let driver = BuildDriver::new(catalog.clone(), service, config);
         Self {
             catalog,
-            data_plane,
+            store_cache,
             driver,
         }
     }
@@ -152,22 +152,22 @@ impl Fixture {
             Vault::Noop,
         );
         catalog.init("epoch-test").await.unwrap();
-        let data_plane = DataPlane::new();
+        let store_cache = ObjectStoreCache::new();
         let resolver = TestResolver {
             catalog: catalog.clone(),
-            data_plane: data_plane.clone(),
+            store_cache: store_cache.clone(),
         };
-        let service = IndexBuildService::new(catalog.clone(), resolver, data_plane.clone());
+        let service = IndexBuildService::new(catalog.clone(), resolver, store_cache.clone());
         let driver = BuildDriver::new(catalog.clone(), service, DriverConfig::default());
         Self {
             catalog,
-            data_plane,
+            store_cache,
             driver,
         }
     }
 
     fn source_store(&self) -> ObjectStore {
-        self.data_plane.store(&SourceSpec::Ram).unwrap()
+        self.store_cache.get(&SourceSpec::Ram).unwrap()
     }
 
     fn state_store(&self) -> ObjectStore {
@@ -1537,12 +1537,12 @@ async fn a_budget_that_fits_nothing_fails_explicitly() {
     };
     let resolver = TestResolver {
         catalog: fixture.catalog.clone(),
-        data_plane: fixture.data_plane.clone(),
+        store_cache: fixture.store_cache.clone(),
     };
     let service = IndexBuildService::new(
         fixture.catalog.clone(),
         resolver,
-        fixture.data_plane.clone(),
+        fixture.store_cache.clone(),
     );
     let driver = BuildDriver::new(fixture.catalog.clone(), service, config);
     let outcome = driver
