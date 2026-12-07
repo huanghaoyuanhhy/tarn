@@ -47,11 +47,12 @@ async fn main() {
     }
 
     let parquet = searchable_data_file();
+    let parquet_len = parquet.len();
     store
-        .create_new("table/data/part-a.parquet", &parquet)
+        .create_new("table/data/part-a.parquet", parquet)
         .await
         .expect("data file seeds");
-    println!("  table/data/part-a.parquet ({} bytes)", parquet.len());
+    println!("  table/data/part-a.parquet ({parquet_len} bytes)");
 }
 
 /// The parquet data file the fixture manifest promises: 3 rows with

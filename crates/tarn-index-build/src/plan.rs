@@ -534,7 +534,7 @@ impl<R: BuildResolver> IndexBuildService<R> {
         let key = plan_key(&tenant, &index_id, &plan_id);
         let bytes =
             serde_json::to_vec(&record).map_err(|err| PlanError::Encode(err.to_string()))?;
-        match self.catalog.store().create_new(&key, &bytes).await {
+        match self.catalog.store().create_new(&key, bytes).await {
             Ok(()) => {}
             // The plan id is fresh, so a conflict means the key exists
             // through some other means; refuse instead of overwriting.
@@ -1025,7 +1025,7 @@ mod tests {
         service
             .resolver
             .store()
-            .create_new(&pinned, b"pinned-data")
+            .create_new(&pinned, b"pinned-data".as_slice())
             .await
             .unwrap();
 
@@ -1245,7 +1245,7 @@ mod tests {
         store
             .create_new(
                 "table/metadata/v2.metadata.json",
-                &serde_json::to_vec(&v2).unwrap(),
+                serde_json::to_vec(&v2).unwrap(),
             )
             .await
             .unwrap();
@@ -1346,7 +1346,7 @@ mod tests {
             service: &IndexBuildService<TestResolver>,
             index_id: &str,
             id: &str,
-            bytes: &[u8],
+            bytes: Vec<u8>,
         ) {
             let key = plan_key("default", index_id, id);
             service
@@ -1373,7 +1373,10 @@ mod tests {
 
         // Undecodable bytes under a plan key.
         let garbage = plan_key("default", INDEX, &plan_id(1));
-        store.create_new(&garbage, b"not json").await.unwrap();
+        store
+            .create_new(&garbage, b"not json".as_slice())
+            .await
+            .unwrap();
         let corrupt = service
             .load_plan("default", INDEX, &plan_id(1))
             .await
@@ -1397,7 +1400,7 @@ mod tests {
         let bytes = mutate_for(&id, &|value| {
             value["input_files"][0]["input_file_id"] = json!(7);
         });
-        persist(&service, index_id, &id, &bytes).await;
+        persist(&service, index_id, &id, bytes).await;
         let err = service
             .load_plan("default", index_id, &id)
             .await
@@ -1409,7 +1412,7 @@ mod tests {
         // Vector identity contradicting the pinned schema.
         let id = plan_id(3);
         let bytes = mutate_for(&id, &|value| value["vector_field_id"] = json!(99));
-        persist(&service, index_id, &id, &bytes).await;
+        persist(&service, index_id, &id, bytes).await;
         let err = service
             .load_plan("default", index_id, &id)
             .await
@@ -1422,7 +1425,7 @@ mod tests {
         // the key/record match holds and `validate` owns the rejection.
         let id = "deadbeef";
         let bytes = mutate_for(id, &|_value| {});
-        persist(&service, index_id, id, &bytes).await;
+        persist(&service, index_id, id, bytes).await;
         let err = service
             .load_plan("default", index_id, id)
             .await
@@ -1434,7 +1437,7 @@ mod tests {
         // n_plan inconsistent with the pinned files.
         let id = plan_id(5);
         let bytes = mutate_for(&id, &|value| value["n_plan"] = json!(999));
-        persist(&service, index_id, &id, &bytes).await;
+        persist(&service, index_id, &id, bytes).await;
         let err = service
             .load_plan("default", index_id, &id)
             .await
@@ -1446,7 +1449,7 @@ mod tests {
         // A record stored under a different index identity.
         let key = plan_key("default", "other-index", &captured.record.plan_id);
         let bytes = serde_json::to_vec(&captured.record).unwrap();
-        store.create_new(&key, &bytes).await.unwrap();
+        store.create_new(&key, bytes).await.unwrap();
         let err = service
             .load_plan("default", "other-index", &captured.record.plan_id)
             .await
@@ -1459,7 +1462,7 @@ mod tests {
         let other_plan_id = plan_id(9);
         let key = plan_key("default", &captured.record.index_id, &other_plan_id);
         let bytes = serde_json::to_vec(&captured.record).unwrap();
-        store.create_new(&key, &bytes).await.unwrap();
+        store.create_new(&key, bytes).await.unwrap();
         let err = service
             .load_plan("default", &captured.record.index_id, &other_plan_id)
             .await

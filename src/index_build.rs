@@ -353,7 +353,7 @@ mod tests {
         mounts
             .test_store(&SourceSpec::Ram)
             .unwrap()
-            .create_new("table/data/part-a.parquet", b"pinned-data")
+            .create_new("table/data/part-a.parquet", b"pinned-data".as_slice())
             .await
             .unwrap();
 

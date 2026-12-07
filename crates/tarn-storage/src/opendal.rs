@@ -349,8 +349,8 @@ impl ObjectStore {
     ///
     /// # Errors
     /// Returns `StoreError` on backend failures.
-    pub async fn put(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
-        self.operator().write(key, bytes.to_vec()).await?;
+    pub async fn put(&self, key: &str, bytes: impl Into<Bytes>) -> Result<(), StoreError> {
+        self.operator().write(key, bytes.into()).await?;
         Ok(())
     }
 
@@ -359,7 +359,7 @@ impl ObjectStore {
     ///
     /// # Errors
     /// Returns `StoreError::ConditionNotMatch` when the object already exists.
-    pub async fn create_new(&self, key: &str, bytes: &[u8]) -> Result<(), StoreError> {
+    pub async fn create_new(&self, key: &str, bytes: impl Into<Bytes>) -> Result<(), StoreError> {
         // On guarded backends the in-process lock serializes the condition with
         // every other guarded write; the condition itself stays with the
         // backend, which honors it atomically on `ram` and on `fs` within the
@@ -374,7 +374,7 @@ impl ObjectStore {
         };
         map_write_result(
             self.operator()
-                .write_options(key, bytes.to_vec(), options)
+                .write_options(key, bytes.into(), options)
                 .await,
         )?;
         Ok(())
@@ -504,8 +504,8 @@ impl ObjectStreamWriter<'_> {
     /// Backend failures, including the create condition losing its race on
     /// non-multipart native puts. After a failed write the stream is
     /// unusable; call [`abort`](Self::abort) to discard it.
-    pub async fn write(&mut self, chunk: Vec<u8>) -> Result<(), StoreError> {
-        map_write_result(self.writer.write(chunk).await)
+    pub async fn write(&mut self, chunk: impl Into<Bytes>) -> Result<(), StoreError> {
+        map_write_result(self.writer.write(chunk.into()).await)
     }
 
     /// Finish and commit: the object becomes visible atomically.
@@ -589,7 +589,7 @@ mod tests {
     async fn read_range_returns_exact_slices() {
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
         store
-            .create_new("data/blob", &(0u8..=255).collect::<Vec<u8>>())
+            .create_new("data/blob", (0u8..=255).collect::<Vec<u8>>())
             .await
             .unwrap();
 
@@ -614,7 +614,7 @@ mod tests {
     async fn read_suffix_returns_the_tail_clamped_to_the_length() {
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
         store
-            .create_new("data/blob", &(0u8..=255).collect::<Vec<u8>>())
+            .create_new("data/blob", (0u8..=255).collect::<Vec<u8>>())
             .await
             .unwrap();
 
@@ -650,7 +650,7 @@ mod tests {
         }))
         .unwrap();
         store
-            .create_new("data/blob", b"hello parquet world")
+            .create_new("data/blob", Bytes::from_static(b"hello parquet world"))
             .await
             .unwrap();
         assert_eq!(
@@ -697,7 +697,7 @@ mod tests {
                 .create_new_streaming("data/aborted.tidx", 1024, 2)
                 .await
                 .unwrap();
-            writer.write(b"partial".to_vec()).await.unwrap();
+            writer.write(Bytes::from_static(b"partial")).await.unwrap();
             writer.abort().await.unwrap();
             assert!(
                 store
@@ -737,7 +737,9 @@ mod tests {
             let mut tasks = tokio::task::JoinSet::new();
             for writer in 0..8u8 {
                 let store = store.clone();
-                tasks.spawn(async move { store.create_new("data/contested", &[writer; 32]).await });
+                tasks.spawn(
+                    async move { store.create_new("data/contested", vec![writer; 32]).await },
+                );
             }
             let mut winners = 0;
             let mut conflicts = 0;
@@ -772,7 +774,10 @@ mod tests {
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
         let meter = Arc::new(ReadMeter::default());
         let metered = store.with_meter(Arc::clone(&meter));
-        metered.create_new("data/blob", &[0u8; 128]).await.unwrap();
+        metered
+            .create_new("data/blob", vec![0u8; 128])
+            .await
+            .unwrap();
 
         metered.read_plain("data/blob").await.unwrap().unwrap();
         metered.read_plain("data/blob").await.unwrap().unwrap();
@@ -846,7 +851,7 @@ mod tests {
         }))
         .unwrap();
         store
-            .create_new("data/blob", b"atomic payload")
+            .create_new("data/blob", Bytes::from_static(b"atomic payload"))
             .await
             .unwrap();
 

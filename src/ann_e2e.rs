@@ -117,7 +117,7 @@ async fn seed_table(store: &ObjectStore, deletes: DeleteShape) {
         ..ParquetFixture::default()
     };
     store
-        .create_new("table/data/part-a.parquet", &fixture.write())
+        .create_new("table/data/part-a.parquet", fixture.write())
         .await
         .unwrap();
 }
@@ -339,7 +339,7 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
     );
     let next_key = tarn_index::meta::index_meta_version_key(&tenant, &index_id, head + 1).unwrap();
     store
-        .create_new(&next_key, &serde_json::to_vec(&meta).unwrap())
+        .create_new(&next_key, serde_json::to_vec(&meta).unwrap())
         .await
         .unwrap();
 
@@ -501,7 +501,7 @@ async fn the_ann_response_matches_the_published_coverage() {
         ..ParquetFixture::default()
     };
     source_store
-        .create_new("table/data/deletes-1.parquet", &fixture.write())
+        .create_new("table/data/deletes-1.parquet", fixture.write())
         .await
         .unwrap();
 
@@ -594,7 +594,7 @@ async fn recall_against_the_exact_oracle() {
         ..ParquetFixture::default()
     };
     source_store
-        .create_new("table/data/part-a.parquet", &fixture.write())
+        .create_new("table/data/part-a.parquet", fixture.write())
         .await
         .unwrap();
 

@@ -31,6 +31,7 @@ use tarn_index::crc32c::crc32c;
 use tarn_index::meta::{
     index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
 };
+use tarn_storage::Bytes;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
 use crate::meta::{PublishIntent, PublishResult};
@@ -73,10 +74,11 @@ pub enum PublicationOutcome {
 pub async fn attempt_publication(
     state: &ObjectStore,
     plan: &BuildPlanRecord,
-    candidate: &[u8],
+    candidate: impl Into<Bytes>,
 ) -> Result<(PublicationOutcome, PublishIntent), StageStop> {
+    let candidate = candidate.into();
     let candidate_len = candidate.len() as u64;
-    let candidate_crc32c = crc32c(candidate);
+    let candidate_crc32c = crc32c(&candidate);
     let versions_prefix = index_meta_versions_prefix(&plan.tenant, &plan.index_id);
 
     // Milestone 2: the intent. An existing one is verified against this
@@ -117,7 +119,7 @@ pub async fn attempt_publication(
                 .map_err(|err| StageStop::Failed(format!("intent encoding failed: {err}")))?;
             let intent_key =
                 crate::meta::publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id);
-            match state.create_new(&intent_key, &bytes).await {
+            match state.create_new(&intent_key, bytes).await {
                 Ok(()) => {
                     intent_was_fresh = true;
                     intent
@@ -205,7 +207,7 @@ pub async fn attempt_publication(
     // for a create condition, retried once — create-on-absent can never
     // overwrite).
     let created = matches!(intent.condition, PublishCondition::CreateNew);
-    match state.create_new(&key, candidate).await {
+    match state.create_new(&key, candidate.clone()).await {
         Ok(()) => {
             // Head assertion: our slot must be the chain's maximum. A
             // crashed writer's abandoned landing can leave debris inside the
@@ -272,7 +274,7 @@ pub async fn attempt_publication(
             // a conflict on the retry is a real verdict (someone created
             // the meta between the fault and the retry).
             if created {
-                match state.create_new(&key, candidate).await {
+                match state.create_new(&key, candidate.clone()).await {
                     Ok(()) => {
                         persist_result(state, plan, &intent, candidate_len, candidate_crc32c).await;
                         Ok((PublicationOutcome::Published { created }, intent))
@@ -285,7 +287,7 @@ pub async fn attempt_publication(
                             state,
                             plan,
                             &intent,
-                            candidate,
+                            &candidate,
                             candidate_len,
                             candidate_crc32c,
                             &retry_err,
@@ -300,7 +302,7 @@ pub async fn attempt_publication(
                         state,
                         plan,
                         &intent,
-                        candidate,
+                        &candidate,
                         candidate_len,
                         candidate_crc32c,
                         &err,
@@ -490,7 +492,7 @@ async fn persist_result(
         return;
     };
     let key = crate::meta::publish_result_key(&plan.tenant, &plan.index_id, &plan.plan_id);
-    if let Err(err) = state.create_new(&key, &bytes).await {
+    if let Err(err) = state.create_new(&key, bytes).await {
         tracing::warn!(
             key = %key,
             error = %err,
@@ -526,7 +528,7 @@ mod tests {
         tenant: &str,
         index_id: &str,
         version: u64,
-        bytes: &[u8],
+        bytes: impl Into<Bytes>,
     ) {
         store
             .create_new(
@@ -624,7 +626,7 @@ mod tests {
         .unwrap()
     }
 
-    async fn seed(store: &ObjectStore, key: &str, bytes: &[u8]) {
+    async fn seed(store: &ObjectStore, key: &str, bytes: impl Into<Bytes>) {
         store.create_new(key, bytes).await.unwrap();
     }
 
@@ -632,13 +634,13 @@ mod tests {
     async fn a_first_publication_creates_and_records_the_result() {
         let store = ram_store();
         let plan = plan_fixture(PublishCondition::CreateNew);
-        let candidate = b"{\"meta\":1}".to_vec();
+        let candidate = Bytes::from_static(b"{\"meta\":1}");
 
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
+        let (verdict, _intent) = attempt_publication(&store, &plan, candidate.clone())
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: true });
-        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate.to_vec()));
         let intent: PublishIntent = serde_json::from_slice(
             &store
                 .read_plain(&publish_intent_key(
@@ -670,56 +672,52 @@ mod tests {
     #[tokio::test]
     async fn a_replacement_publishes_through_the_captured_head() {
         let store = ram_store();
-        let seeded = b"{\"old\":1}".to_vec();
         seed_meta(
             &store,
             "default",
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
-            &seeded,
+            Bytes::from_static(b"{\"old\":1}"),
         )
         .await;
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
-        let candidate = b"{\"meta\":2}".to_vec();
+        let candidate = Bytes::from_static(b"{\"meta\":2}");
 
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
+        let (verdict, _intent) = attempt_publication(&store, &plan, candidate.clone())
             .await
             .unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: false });
-        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(candidate.to_vec()));
     }
 
     #[tokio::test]
     async fn a_stale_head_conflicts_and_preserves_the_winner() {
         let store = ram_store();
-        let seeded = b"{\"old\":1}".to_vec();
         seed_meta(
             &store,
             "default",
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
-            &seeded,
+            Bytes::from_static(b"{\"old\":1}"),
         )
         .await;
         // Another writer wins between the capture and this build's commit.
-        let winner = b"{\"winner\":1}".to_vec();
+        let winner = Bytes::from_static(b"{\"winner\":1}");
         seed_meta(
             &store,
             "default",
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             2,
-            &winner,
+            winner.clone(),
         )
         .await;
 
         let plan = plan_fixture(PublishCondition::Replace { base_version: 1 });
-        let candidate = b"{\"meta\":3}".to_vec();
-        let (verdict, intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
+        let candidate = Bytes::from_static(b"{\"meta\":3}");
+        let (verdict, intent) = attempt_publication(&store, &plan, candidate).await.unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
         // The winner is preserved and the condition never refreshed.
-        assert_eq!(meta_bytes(&store, &plan).await, Some(winner));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(winner.to_vec()));
         assert_eq!(
             intent.condition,
             PublishCondition::Replace { base_version: 1 }
@@ -729,22 +727,20 @@ mod tests {
     #[tokio::test]
     async fn a_create_condition_conflicts_with_an_existing_meta() {
         let store = ram_store();
-        let existing = b"{\"existing\":1}".to_vec();
+        let existing = Bytes::from_static(b"{\"existing\":1}");
         seed_meta(
             &store,
             "default",
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
-            &existing,
+            existing.clone(),
         )
         .await;
         let plan = plan_fixture(PublishCondition::CreateNew);
-        let candidate = b"{\"meta\":4}".to_vec();
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
+        let candidate = Bytes::from_static(b"{\"meta\":4}");
+        let (verdict, _intent) = attempt_publication(&store, &plan, candidate).await.unwrap();
         assert_eq!(verdict, PublicationOutcome::Conflict);
-        assert_eq!(meta_bytes(&store, &plan).await, Some(existing));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(existing.to_vec()));
     }
 
     /// A resume whose intent predates the call cannot turn a lost
@@ -754,47 +750,43 @@ mod tests {
     async fn a_resume_conflict_over_a_foreign_generation_is_unknown() {
         let store = ram_store();
         let plan = plan_fixture(PublishCondition::CreateNew);
-        let candidate = b"{\"meta\":5}".to_vec();
+        let candidate = Bytes::from_static(b"{\"meta\":5}");
         // The crash window: intent persisted, no result, and another
         // generation holds the meta.
         seed(
             &store,
             &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
-            &serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
+            serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
         )
         .await;
-        let foreign = b"{\"foreign\":1}".to_vec();
-        seed_meta(&store, &plan.tenant, &plan.index_id, 1, &foreign).await;
+        let foreign = Bytes::from_static(b"{\"foreign\":1}");
+        seed_meta(&store, &plan.tenant, &plan.index_id, 1, foreign.clone()).await;
 
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
+        let (verdict, _intent) = attempt_publication(&store, &plan, candidate).await.unwrap();
         assert!(
             matches!(verdict, PublicationOutcome::Unknown { .. }),
             "the history is unprovable: {verdict:?}"
         );
         // The foreign generation is preserved.
-        assert_eq!(meta_bytes(&store, &plan).await, Some(foreign));
+        assert_eq!(meta_bytes(&store, &plan).await, Some(foreign.to_vec()));
     }
 
     #[tokio::test]
     async fn a_current_meta_matching_the_candidate_confirms_the_publication() {
         let store = ram_store();
         let plan = plan_fixture(PublishCondition::CreateNew);
-        let candidate = b"{\"meta\":6}".to_vec();
+        let candidate = Bytes::from_static(b"{\"meta\":6}");
         // The crash window with the write applied: intent persisted, no
         // result, and the current meta already holds the candidate bytes.
         seed(
             &store,
             &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
-            &serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
+            serde_json::to_vec(&intent_for(&plan, &candidate)).unwrap(),
         )
         .await;
-        seed_meta(&store, &plan.tenant, &plan.index_id, 1, &candidate).await;
+        seed_meta(&store, &plan.tenant, &plan.index_id, 1, candidate.clone()).await;
 
-        let (verdict, _intent) = attempt_publication(&store, &plan, &candidate)
-            .await
-            .unwrap();
+        let (verdict, _intent) = attempt_publication(&store, &plan, candidate).await.unwrap();
         assert_eq!(verdict, PublicationOutcome::Published { created: true });
         // The result record is (re-)persisted by the confirmation.
         assert!(
@@ -886,10 +878,10 @@ mod tests {
         seed(
             &store,
             &publish_intent_key(&plan.tenant, &plan.index_id, &plan.plan_id),
-            &serde_json::to_vec(&intent).unwrap(),
+            serde_json::to_vec(&intent).unwrap(),
         )
         .await;
-        let err = attempt_publication(&store, &plan, &candidate)
+        let err = attempt_publication(&store, &plan, candidate)
             .await
             .unwrap_err();
         // The refusal surfaces as a stage failure naming the binding.

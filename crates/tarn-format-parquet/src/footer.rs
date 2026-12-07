@@ -238,7 +238,7 @@ mod tests {
         );
 
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-        store.create_new("big.parquet", &bytes).await.unwrap();
+        store.create_new("big.parquet", bytes).await.unwrap();
         let metadata = read_footer(&store, "big.parquet")
             .await
             .expect("the exact re-read reconstructs the footer");
@@ -255,7 +255,7 @@ mod tests {
         bytes[len - 8..len - 4].copy_from_slice(&u32::MAX.to_le_bytes());
 
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-        store.create_new("liar.parquet", &bytes).await.unwrap();
+        store.create_new("liar.parquet", bytes).await.unwrap();
         let err = read_footer(&store, "liar.parquet")
             .await
             .expect_err("the length field is corruption");

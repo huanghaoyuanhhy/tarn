@@ -116,7 +116,7 @@ mod tests {
         let bytes = CatalogSnapshot::genesis(version, epoch)
             .encode(&Vault::Noop, tenant, version)
             .unwrap();
-        store.create_new(&key, &bytes).await.unwrap();
+        store.create_new(&key, bytes).await.unwrap();
     }
 
     #[test]

@@ -440,7 +440,7 @@ mod tests {
         }
     }
 
-    async fn metered_store(key: &str, bytes: &[u8]) -> (ObjectStore, Arc<ReadMeter>) {
+    async fn metered_store(key: &str, bytes: impl Into<Bytes>) -> (ObjectStore, Arc<ReadMeter>) {
         let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
         store.put(key, bytes).await.unwrap();
         let meter = Arc::new(ReadMeter::default());
@@ -449,7 +449,7 @@ mod tests {
 
     #[tokio::test]
     async fn whole_object_reads_cache_in_the_metadata_tier() {
-        let (store, meter) = metered_store("t", &vec![7_u8; 4096]).await;
+        let (store, meter) = metered_store("t", vec![7_u8; 4096]).await;
         let cache = IndexObjectCache::build(config(CacheLayout::Mem, None))
             .await
             .unwrap();
@@ -468,7 +468,7 @@ mod tests {
 
     #[tokio::test]
     async fn range_reads_split_between_the_tiers_by_size() {
-        let (store, meter) = metered_store("o", &vec![1_u8; 128 * 1024]).await;
+        let (store, meter) = metered_store("o", vec![1_u8; 128 * 1024]).await;
         let cache = IndexObjectCache::build(config(CacheLayout::Mem, None))
             .await
             .unwrap();
@@ -497,7 +497,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_missing_object_never_caches_and_always_refetches() {
-        let (store, meter) = metered_store("o", &[1_u8; 8]).await;
+        let (store, meter) = metered_store("o", vec![1_u8; 8]).await;
         let cache = IndexObjectCache::build(config(CacheLayout::Mem, None))
             .await
             .unwrap();
@@ -518,7 +518,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tarn-cache-recover-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let payload = vec![3_u8; 2 * 1024 * 1024];
-        let (store, meter) = metered_store("o", &payload).await;
+        let (store, meter) = metered_store("o", payload).await;
         let cache = IndexObjectCache::build(config(CacheLayout::Hybrid, Some(&dir)))
             .await
             .unwrap();

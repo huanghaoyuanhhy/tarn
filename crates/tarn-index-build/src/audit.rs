@@ -1500,9 +1500,10 @@ mod tests {
                 .unwrap();
         }
         let (bytes, summary) = writer.finish().unwrap();
+        let length = u64::try_from(bytes.len()).unwrap();
         let key =
             crate::map::spill_part_key(&plan.tenant, &plan.index_id, &plan.plan_id, 0, 1, 0, 0);
-        store.create_new(&key, &bytes).await.unwrap();
+        store.create_new(&key, bytes).await.unwrap();
 
         let record = MapTaskRecord {
             schema_version: MAP_RECORD_SCHEMA_VERSION,
@@ -1525,7 +1526,7 @@ mod tests {
                 part_id: 0,
                 record_count: summary.record_count,
                 crc32c: summary.crc32c,
-                length: u64::try_from(bytes.len()).unwrap(),
+                length,
             }],
             empty_ordinals: vec![1],
             rows_deleted: 0,

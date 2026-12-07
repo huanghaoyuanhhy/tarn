@@ -480,7 +480,7 @@ fn schema() -> tarn_core::schema::Schema {
 async fn seeded_store(world: &World) -> ObjectStore {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     for (path, bytes, _) in &world.files {
-        store.create_new(path, bytes).await.unwrap();
+        store.create_new(path, bytes.clone()).await.unwrap();
     }
     store
 }
@@ -620,8 +620,9 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
         ..ParquetFixture::default()
     };
     let bytes = fixture.write();
+    let file_size_in_bytes = bytes.len() as u64;
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    store.create_new("part.parquet", &bytes).await.unwrap();
+    store.create_new("part.parquet", bytes).await.unwrap();
 
     let factory = ParquetScannerFactory::new(
         store,
@@ -639,7 +640,7 @@ async fn footer_statistics_map_onto_the_pruning_vocabulary() {
         .open(&DataFileInfo {
             path: "part.parquet".into(),
             uri: "part.parquet".into(),
-            file_size_in_bytes: bytes.len() as u64,
+            file_size_in_bytes,
             record_count: 8,
             sequence_number: 0,
             statistics: tarn_core::data::FileStatistics::default(),

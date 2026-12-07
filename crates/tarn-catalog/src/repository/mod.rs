@@ -331,7 +331,7 @@ impl CatalogState {
                 });
             };
             let bytes = applied.snapshot.encode(&self.vault, tenant, next_version)?;
-            match self.store.create_new(&key, &bytes).await {
+            match self.store.create_new(&key, bytes).await {
                 Ok(()) => {
                     // Head assertion and compaction scan in one listing.
                     let keys = self.store.list(&versions_prefix(tenant)).await?;
@@ -714,7 +714,7 @@ impl Catalog {
         let snapshot = CatalogSnapshot::genesis(1, epoch);
         let bytes = snapshot.encode(&self.state.vault, &tenant, 1)?;
         let key = version_key(&tenant, 1).expect("the genesis version is 1");
-        match self.state.store.create_new(&key, &bytes).await {
+        match self.state.store.create_new(&key, bytes).await {
             Ok(()) => {
                 self.state.cache_admit(1, Arc::new(snapshot)).await;
                 Ok(epoch.to_owned())

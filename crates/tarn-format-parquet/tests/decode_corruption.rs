@@ -212,8 +212,9 @@ async fn scan_raw(
 ) -> Result<tarn_query::batch::RowBatch, ScanError> {
     let vector = column.field.name() == "embedding";
     let bytes = write_raw_file(vec![column], rows);
+    let file_size_in_bytes = u64::try_from(bytes.len()).unwrap();
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    store.create_new("raw.parquet", &bytes).await.unwrap();
+    store.create_new("raw.parquet", bytes).await.unwrap();
     let factory = ParquetScannerFactory::new(
         store,
         ByteLimiter::new(1024 * 1024),
@@ -230,7 +231,7 @@ async fn scan_raw(
         .open(&tarn_core::data::DataFileInfo {
             path: "raw.parquet".into(),
             uri: "raw.parquet".into(),
-            file_size_in_bytes: u64::try_from(bytes.len()).unwrap(),
+            file_size_in_bytes,
             record_count: u64::try_from(rows).unwrap(),
             sequence_number: 0,
             statistics: tarn_core::data::FileStatistics::default(),

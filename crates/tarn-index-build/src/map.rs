@@ -724,7 +724,7 @@ impl<C: StageCheckpoint> MapWorker<C> {
             attempt,
         );
         state
-            .create_new(&key, &bytes)
+            .create_new(&key, bytes)
             .await
             .map_err(|err| StageStop::Failed(format!("record persistence failed: {err}")))?;
         Ok(MapAttemptSuccess {
@@ -1270,7 +1270,7 @@ impl<'a> PartPersister<'a> {
             .map_err(|_| StageStop::Failed("upload semaphore closed".to_owned()))?;
         let state = self.state.clone();
         self.uploads.spawn(async move {
-            let result = state.create_new(&key, &bytes).await.map_err(|err| {
+            let result = state.create_new(&key, bytes).await.map_err(|err| {
                 StageStop::Failed(format!(
                     "spill part `{}` upload failed: {err}",
                     descriptor.key

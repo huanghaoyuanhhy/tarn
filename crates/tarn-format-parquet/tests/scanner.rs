@@ -57,8 +57,9 @@ fn embedding_field() -> Field {
 
 async fn seed_fixture(store: &ObjectStore, key: &str, fixture: &ParquetFixture) -> u64 {
     let bytes = fixture.write();
-    store.create_new(key, &bytes).await.unwrap();
-    u64::try_from(bytes.len()).expect("fixture size")
+    let size = u64::try_from(bytes.len()).expect("fixture size");
+    store.create_new(key, bytes).await.unwrap();
+    size
 }
 
 fn file_info(key: &str, size: u64, records: u64) -> tarn_core::data::DataFileInfo {
@@ -691,7 +692,7 @@ async fn absent_fields_follow_the_null_fill_rules() {
 
     // A file whose trailing bytes are not a Parquet footer is corrupt.
     store
-        .create_new("junk.parquet", b"not a parquet file at all")
+        .create_new("junk.parquet", b"not a parquet file at all".as_slice())
         .await
         .unwrap();
     let mut junk = factory.open(&file_info("junk.parquet", 26, 1)).unwrap();
@@ -930,7 +931,7 @@ async fn page_fetch_limits_the_read_to_the_covered_pages() {
     let bytes = fixture.write();
     let size = u64::try_from(bytes.len()).expect("fixture size");
     let store = ram_store();
-    store.create_new("big.parquet", &bytes).await.unwrap();
+    store.create_new("big.parquet", bytes).await.unwrap();
 
     let meter = Arc::new(ReadMeter::default());
     let factory = ParquetScannerFactory::new(

@@ -471,11 +471,12 @@ async fn main() -> Result<(), StageStop> {
         }
         .write();
         let key = format!("{FILE_KEY_PREFIX}/part-{file}.parquet");
+        let parquet_len = fit_u64(parquet.len());
         source_store
-            .create_new(&key, &parquet)
+            .create_new(&key, parquet)
             .await
             .expect("parquet fixture seeds");
-        file_sizes.push(fit_u64(parquet.len()));
+        file_sizes.push(parquet_len);
     }
     println!("{FILES} parquet files seeded in {:.1?}", started.elapsed());
 
@@ -1301,7 +1302,7 @@ async fn main() -> Result<(), StageStop> {
             &training_id,
         );
         state_store
-            .create_new(&artifact_key, &trained.artifact)
+            .create_new(&artifact_key, trained.artifact.clone())
             .await
             .expect("the training artifact persists");
         let bytes = state_store
@@ -1390,9 +1391,10 @@ async fn main() -> Result<(), StageStop> {
     )
     .expect("the candidate validates");
     assert_eq!(meta.meta_version, META_SCHEMA_VERSION);
-    let meta_bytes = serde_json::to_vec_pretty(&meta).expect("the candidate encodes");
+    let meta_bytes =
+        tarn_storage::Bytes::from(serde_json::to_vec_pretty(&meta).expect("the candidate encodes"));
 
-    let (verdict, intent) = attempt_publication(&state_store, &plan, &meta_bytes)
+    let (verdict, intent) = attempt_publication(&state_store, &plan, meta_bytes.clone())
         .await
         .expect("the publication lands");
     assert_eq!(
@@ -1417,7 +1419,7 @@ async fn main() -> Result<(), StageStop> {
 
     // Idempotence: a resume re-derives the same candidate and confirms
     // through the current meta without a second write.
-    let (verdict, _intent) = attempt_publication(&state_store, &plan, &meta_bytes)
+    let (verdict, _intent) = attempt_publication(&state_store, &plan, meta_bytes)
         .await
         .expect("the re-publication reconciles");
     assert_eq!(verdict, PublicationOutcome::Published { created: true });

@@ -54,7 +54,7 @@ impl SampleTable {
     pub async fn seed(&self, store: &tarn_storage::opendal::ObjectStore) {
         for (key, bytes) in self.objects_with_metadata() {
             store
-                .create_new(&key, &bytes)
+                .create_new(&key, bytes)
                 .await
                 .expect("fixture object seeds");
         }

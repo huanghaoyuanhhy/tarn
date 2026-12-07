@@ -262,7 +262,7 @@ async fn write_parquet(fixture: &Fixture, key: &str, file: &TestFile) {
     .write();
     fixture
         .source_store()
-        .create_new(key, &parquet)
+        .create_new(key, parquet)
         .await
         .unwrap();
 }
@@ -320,14 +320,15 @@ async fn write_delete_file(
     }
     .write();
     let key = format!("table/data/deletes-{index}.parquet");
+    let file_size_in_bytes = u64::try_from(parquet.len()).unwrap();
     fixture
         .source_store()
-        .create_new(&key, &parquet)
+        .create_new(&key, parquet)
         .await
         .unwrap();
     PlanDeleteFile {
         path: key,
-        file_size_in_bytes: u64::try_from(parquet.len()).unwrap(),
+        file_size_in_bytes,
         record_count: positions.len() as u64,
         // One past the data files' sequence 0: the deletes apply.
         sequence_number: 1,
@@ -428,7 +429,7 @@ async fn persist_plan_at(
     let bytes = serde_json::to_vec(&plan).unwrap();
     fixture
         .state_store()
-        .create_new(&plan_key("default", &plan.index_id, &plan.plan_id), &bytes)
+        .create_new(&plan_key("default", &plan.index_id, &plan.plan_id), bytes)
         .await
         .unwrap();
     plan
@@ -472,7 +473,7 @@ async fn seed_searchable_table(
     .write();
     fixture
         .source_store()
-        .create_new("table/data/part-a.parquet", &parquet)
+        .create_new("table/data/part-a.parquet", parquet)
         .await
         .unwrap();
     register_lake(fixture).await;
@@ -487,7 +488,7 @@ async fn capture(fixture: &Fixture) -> crate::plan::CapturedPlan {
         .unwrap()
 }
 
-async fn overwrite(store: &ObjectStore, key: &str, bytes: &[u8]) {
+async fn overwrite(store: &ObjectStore, key: &str, bytes: impl Into<tarn_storage::Bytes>) {
     store.put(key, bytes).await.unwrap();
 }
 
@@ -511,7 +512,13 @@ async fn meta_head_bytes(
 }
 
 /// Seed one meta version into an index's chain.
-async fn seed_meta(store: &ObjectStore, tenant: &str, index_id: &str, version: u64, bytes: &[u8]) {
+async fn seed_meta(
+    store: &ObjectStore,
+    tenant: &str,
+    index_id: &str,
+    version: u64,
+    bytes: impl Into<tarn_storage::Bytes>,
+) {
     store
         .create_new(
             &index_meta_version_key(tenant, index_id, version).unwrap(),
@@ -1303,7 +1310,7 @@ async fn a_frozen_output_list_is_reused_and_protected() {
     overwrite(
         &fixture.state_store(),
         &key,
-        &serde_json::to_vec_pretty(&outputs).unwrap(),
+        serde_json::to_vec_pretty(&outputs).unwrap(),
     )
     .await;
 
@@ -1344,7 +1351,7 @@ async fn resume_completes_reduce_without_reading_the_source() {
     for file in &plan.input_files {
         fixture
             .source_store()
-            .put(&file.path, b"garbage")
+            .put(&file.path, b"garbage".as_slice())
             .await
             .unwrap();
     }
@@ -1571,12 +1578,12 @@ async fn an_empty_input_declares_scan_only() {
     metadata["snapshots"] = serde_json::Value::Array(Vec::new());
     let store = fixture.source_store();
     for (key, bytes) in table.objects {
-        store.create_new(&key, &bytes).await.unwrap();
+        store.create_new(&key, bytes).await.unwrap();
     }
     store
         .create_new(
             "table/metadata/v1.metadata.json",
-            &serde_json::to_vec(&metadata).unwrap(),
+            serde_json::to_vec(&metadata).unwrap(),
         )
         .await
         .unwrap();
@@ -2280,7 +2287,7 @@ async fn missing_spills_are_refused_and_retried() {
         .state_store()
         .create_new(
             &map_record_key("default", &plan.index_id, &plan.plan_id, 0, 1),
-            &bytes,
+            bytes,
         )
         .await
         .unwrap();
@@ -2334,7 +2341,7 @@ async fn a_corrupt_part_refuses_its_record_and_retries() {
         .to_vec();
     let last = corrupted.len() - 1;
     corrupted[last] ^= 0x01;
-    overwrite(&fixture.state_store(), &part_key, &corrupted).await;
+    overwrite(&fixture.state_store(), &part_key, corrupted).await;
 
     let outcome = fixture
         .driver
@@ -2476,7 +2483,7 @@ async fn a_frozen_manifest_is_reused_and_protected() {
     overwrite(
         &fixture.state_store(),
         &key,
-        &serde_json::to_vec_pretty(&record).unwrap(),
+        serde_json::to_vec_pretty(&record).unwrap(),
     )
     .await;
 
@@ -2541,7 +2548,7 @@ async fn the_assignment_is_frozen_and_never_repartitioned() {
         .state_store()
         .create_new(
             &map_assignment_key("default", &plan.index_id, &plan.plan_id),
-            &bytes,
+            bytes,
         )
         .await
         .unwrap();
@@ -2581,7 +2588,7 @@ async fn the_assignment_is_frozen_and_never_repartitioned() {
         .state_store()
         .create_new(
             &map_assignment_key("default", &plan.index_id, &plan.plan_id),
-            &bytes,
+            bytes,
         )
         .await
         .unwrap();
@@ -2865,13 +2872,13 @@ async fn a_conflicting_build_preserves_the_winner() {
         persist_plan_at(&fixture, "table/data-b", &[TestFile::uniform(6, &[6])], &[]).await;
     // A pre-existing meta both plans capture as their replace condition —
     // seeded under the identity both fixture plans carry.
-    let seeded = b"{\"seeded\":true}".to_vec();
+    let seeded = b"{\"seeded\":true}".as_slice();
     seed_meta(
         &fixture.state_store(),
         "default",
         &first.index_id,
         1,
-        &seeded,
+        seeded,
     )
     .await;
     for plan in [&mut first, &mut second] {
@@ -2880,7 +2887,7 @@ async fn a_conflicting_build_preserves_the_winner() {
         overwrite(
             &fixture.state_store(),
             &plan_key("default", &plan.index_id, &plan.plan_id),
-            &bytes,
+            bytes,
         )
         .await;
     }
@@ -3026,7 +3033,7 @@ async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
         writer.push(record).unwrap();
     }
     let (doctored, summary) = writer.finish().unwrap();
-    overwrite(&fixture.state_store(), &target.key, &doctored).await;
+    overwrite(&fixture.state_store(), &target.key, doctored).await;
     // The rewritten part's CRC differs from the pinned descriptor.
     assert_ne!(summary.crc32c, target.crc32c);
 
@@ -3059,7 +3066,7 @@ async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
     overwrite(
         &fixture.state_store(),
         &map_record_key("default", &plan.index_id, &plan.plan_id, task_id, attempt),
-        &serde_json::to_vec(&record).unwrap(),
+        serde_json::to_vec(&record).unwrap(),
     )
     .await;
     for spill in &mut manifest.spills {
@@ -3070,7 +3077,7 @@ async fn the_audit_detects_a_duplicate_paired_with_an_omission() {
     overwrite(
         &fixture.state_store(),
         &accepted_manifest_key("default", &plan.index_id, &plan.plan_id, &manifest_id),
-        &serde_json::to_vec(&manifest).unwrap(),
+        serde_json::to_vec(&manifest).unwrap(),
     )
     .await;
 
@@ -3124,7 +3131,7 @@ async fn a_corrupt_segment_fails_validation_and_preserves_the_meta() {
     let garbage = vec![0u8; usize::try_from(victim.length).expect("length fits usize")];
     fixture
         .state_store()
-        .put(&victim.key, &garbage)
+        .put(&victim.key, garbage)
         .await
         .unwrap();
 
@@ -3184,12 +3191,12 @@ async fn swapped_segment_bytes_fail_the_record_binding() {
         .expect("segment 1");
     fixture
         .state_store()
-        .put(&segments[0].key, &second)
+        .put(&segments[0].key, second)
         .await
         .unwrap();
     fixture
         .state_store()
-        .put(&segments[1].key, &first)
+        .put(&segments[1].key, first)
         .await
         .unwrap();
 

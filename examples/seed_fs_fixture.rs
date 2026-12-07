@@ -39,19 +39,21 @@ async fn main() {
     let table = sample_table_with_deletes_at(&format!("file://{root}"), DeleteShape::None).await;
     println!("seeded sample Iceberg table under {root}:");
     for (key, bytes) in table.objects_with_metadata() {
+        let len = bytes.len();
         store
-            .put(&key, &bytes)
+            .put(&key, bytes)
             .await
             .expect("fixture metadata object writes");
-        println!("  {key} ({} bytes)", bytes.len());
+        println!("  {key} ({len} bytes)");
     }
 
     let parquet = searchable_data_file();
+    let parquet_len = parquet.len();
     store
-        .put("table/data/part-a.parquet", &parquet)
+        .put("table/data/part-a.parquet", parquet)
         .await
         .expect("data file writes");
-    println!("  table/data/part-a.parquet ({} bytes)", parquet.len());
+    println!("  table/data/part-a.parquet ({parquet_len} bytes)");
 }
 
 /// The Parquet data file the fixture manifest declares: 3 rows with schema

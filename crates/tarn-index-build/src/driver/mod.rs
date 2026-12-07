@@ -402,7 +402,7 @@ impl<C: StageCheckpoint> TrainingWorker<C> {
         // invalidated build from minting artifacts at all.
         self.checkpoint.checkpoint().await?;
         self.state
-            .create_new(&artifact_key, &trained.artifact)
+            .create_new(&artifact_key, trained.artifact.clone())
             .await
             .map_err(|err| StageStop::Failed(format!("artifact persistence failed: {err}")))?;
         tracing::info!(
@@ -482,15 +482,16 @@ impl<C: StageCheckpoint> TrainingWorker<C> {
             &self.plan.plan_id,
             self.attempt,
         );
+        let bytes_len = bytes.len();
         self.state
-            .create_new(&key, &bytes)
+            .create_new(&key, bytes)
             .await
             .map_err(|err| StageStop::Failed(format!("record persistence failed: {err}")))?;
         tracing::info!(
             plan = %self.plan.plan_id,
             attempt = self.attempt,
             key = %key,
-            bytes = bytes.len(),
+            bytes = bytes_len,
             "training completion record persisted"
         );
         Ok(())
@@ -1036,7 +1037,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             &plan.plan_id,
             &manifest.manifest_id,
         );
-        if let Err(err) = state.create_new(&key, &bytes).await {
+        if let Err(err) = state.create_new(&key, bytes).await {
             let reason = format!("accepted manifest persistence failed: {err}");
             self.write_status(plan, "map", "failed", attempts_used, Some(reason.clone()))
                 .await;
@@ -1252,7 +1253,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
         let bytes = serde_json::to_vec_pretty(&outputs)
             .map_err(|err| DriverError::Config(format!("output list encoding failed: {err}")))?;
         let key = completed_outputs_key(&plan.tenant, &plan.index_id, &plan.plan_id);
-        if let Err(err) = state.create_new(&key, &bytes).await {
+        if let Err(err) = state.create_new(&key, bytes).await {
             let reason = format!("output list persistence failed: {err}");
             self.write_status(
                 plan,
@@ -1646,7 +1647,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
                 self.gate_outcome(plan, "publishing", stop, 0).await,
             ));
         }
-        let verdict = match attempt_publication(state, plan, &bytes).await {
+        let verdict = match attempt_publication(state, plan, bytes).await {
             Ok((verdict, _intent)) => verdict,
             Err(stop) => {
                 return Ok(build_outcome(
@@ -2524,7 +2525,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
             assignment.validate(plan).map_err(StageStop::Failed)?;
             let bytes = serde_json::to_vec_pretty(&assignment)
                 .map_err(|err| StageStop::Failed(format!("assignment encoding failed: {err}")))?;
-            state.create_new(&key, &bytes).await.map_err(|err| {
+            state.create_new(&key, bytes).await.map_err(|err| {
                 StageStop::Failed(format!("assignment persistence failed: {err}"))
             })?;
             assignment
@@ -2977,7 +2978,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
         let key = status_key(&plan.tenant, &plan.index_id, &plan.plan_id);
         // Unconditional last-writer-wins put: status is advisory, and a
         // lost race only means a newer status arrived first.
-        if let Err(err) = self.catalog.store().put(&key, &bytes).await {
+        if let Err(err) = self.catalog.store().put(&key, bytes).await {
             tracing::warn!(
                 key = %key,
                 error = %err,

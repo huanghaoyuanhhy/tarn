@@ -83,7 +83,7 @@ mod tests {
         // Both handles address the same operator: an object written through
         // one is visible to the other. `ram` operators are per-instance, so
         // visibility proves reuse rather than two empty stores.
-        first.create_new("probe", b"1").await.unwrap();
+        first.create_new("probe", b"1".as_slice()).await.unwrap();
         let read = second
             .read_plain("probe")
             .await
@@ -100,7 +100,7 @@ mod tests {
     async fn the_oldest_operator_is_evicted_at_capacity() {
         let data_plane = DataPlane::new();
         let ram = data_plane.store(&SourceSpec::Ram).unwrap();
-        ram.create_new("probe", b"1").await.unwrap();
+        ram.create_new("probe", b"1".as_slice()).await.unwrap();
 
         // 64 distinct fs specs fill the cache past the ram entry; fs
         // operators are cheap to construct and never touch the network.
@@ -135,7 +135,7 @@ mod tests {
     async fn changed_specs_rebuild_the_operator() {
         let data_plane = DataPlane::new();
         let ram = data_plane.store(&SourceSpec::Ram).unwrap();
-        ram.create_new("probe", b"1").await.unwrap();
+        ram.create_new("probe", b"1".as_slice()).await.unwrap();
 
         let fs = data_plane
             .store(&SourceSpec::Fs(tarn_core::source::FsProviderConfig {

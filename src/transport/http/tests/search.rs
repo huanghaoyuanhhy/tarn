@@ -50,7 +50,7 @@ async fn seed_searchable_data(store: &ObjectStore) {
         ..ParquetFixture::default()
     };
     store
-        .create_new("table/data/part-a.parquet", &fixture.write())
+        .create_new("table/data/part-a.parquet", fixture.write())
         .await
         .unwrap();
 }

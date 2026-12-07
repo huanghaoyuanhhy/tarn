@@ -123,7 +123,7 @@ async fn reports_missing_references_and_tables() {
         .objects_with_metadata()
         .pop()
         .expect("metadata is the last object");
-    store.create_new(&key, &metadata).await.unwrap();
+    store.create_new(&key, metadata).await.unwrap();
     let error = ram_reader(store.clone())
         .current_snapshot(TABLE_ROOT)
         .await
@@ -152,7 +152,7 @@ async fn discovers_metadata_versions_and_hint_files() {
     // Seed the fixture's manifest list and manifest objects; the metadata
     // document is replaced below by two custom versions.
     for (key, bytes) in &sample.objects {
-        store.create_new(key, bytes).await.unwrap();
+        store.create_new(key, bytes.clone()).await.unwrap();
     }
     let v1 = sample.metadata.clone();
     let mut v2 = sample.metadata.clone();
@@ -161,14 +161,14 @@ async fn discovers_metadata_versions_and_hint_files() {
     store
         .create_new(
             "table/metadata/v1.metadata.json",
-            &serde_json::to_vec(&v1).unwrap(),
+            serde_json::to_vec(&v1).unwrap(),
         )
         .await
         .unwrap();
     store
         .create_new(
             "table/metadata/v2.metadata.json",
-            &serde_json::to_vec(&v2).unwrap(),
+            serde_json::to_vec(&v2).unwrap(),
         )
         .await
         .unwrap();
@@ -190,20 +190,21 @@ async fn discovers_metadata_versions_and_hint_files() {
 #[tokio::test]
 async fn an_equal_version_tie_is_refused() {
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
-    let metadata = serde_json::to_vec(&sample_table().await.metadata).unwrap();
+    let metadata =
+        tarn_storage::Bytes::from(serde_json::to_vec(&sample_table().await.metadata).unwrap());
     // Catalog-backed commits write `v{N}-{uuid}.metadata.json`; two with
     // the same N have no defined winner.
     store
         .create_new(
             "table/metadata/v1-0e41fd35-14ca-45be-9d3f-4ff237c3191e.metadata.json",
-            &metadata,
+            metadata.clone(),
         )
         .await
         .unwrap();
     store
         .create_new(
             "table/metadata/v1-5bd6b9b2-1a14-4a5e-8c6b-58ba54ba1d33.metadata.json",
-            &metadata,
+            metadata,
         )
         .await
         .unwrap();
@@ -226,7 +227,7 @@ async fn the_hint_file_is_only_a_fallback() {
     // Hint names v2; nothing else is in the store, so the fallback branch
     // runs and the missing v2 document is what the error names.
     store
-        .create_new("table/metadata/version-hint.text", b"2")
+        .create_new("table/metadata/version-hint.text", b"2".as_slice())
         .await
         .unwrap();
     let error = ram_reader(store)
@@ -242,7 +243,7 @@ async fn the_hint_file_is_only_a_fallback() {
     // A hint the reader cannot parse is corruption, not a missing table.
     let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
     store
-        .create_new("table/metadata/version-hint.text", b"latest")
+        .create_new("table/metadata/version-hint.text", b"latest".as_slice())
         .await
         .unwrap();
     let error = ram_reader(store)

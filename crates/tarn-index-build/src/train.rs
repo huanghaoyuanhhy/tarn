@@ -56,6 +56,7 @@ use tarn_index::identity::{IndexGeneration, TrainingId};
 pub use tarn_index::preprocess::rotate;
 use tarn_index::preprocess::{Unencodable, dot, preprocess};
 use tarn_index::training::{Training, TrainingSpec};
+use tarn_storage::Bytes;
 
 use crate::rng::SplitMix64;
 use crate::sampling::SampleOutcome;
@@ -77,7 +78,7 @@ pub const TRAINER_ITERATIONS: u32 = 10;
 pub struct TrainedParameters {
     pub training_id: TrainingId,
     /// The artifact's canonical bytes (`Training::write`).
-    pub artifact: Vec<u8>,
+    pub artifact: Bytes,
     /// CRC32C over the artifact bytes — the same value the artifact's
     /// trailer carries, recorded in the completion record.
     pub artifact_crc32c: u32,
@@ -245,7 +246,7 @@ pub fn train(
     );
     Ok(TrainedParameters {
         training_id: artifact.training_id(),
-        artifact: bytes,
+        artifact: Bytes::from(bytes),
         artifact_crc32c: crc32c,
         actual_clusters,
         actual_segments,

@@ -790,7 +790,7 @@ impl<C: StageCheckpoint> ReduceWorker<C> {
             self.attempt,
         );
         self.state
-            .create_new(&key, &bytes)
+            .create_new(&key, bytes)
             .await
             .map_err(|err| StageStop::Failed(format!("record persistence failed: {err}")))
     }
@@ -2158,14 +2158,15 @@ mod tests {
             ordinal,
             part,
         );
-        store.create_new(&key, &bytes).await.unwrap();
+        let length = u64::try_from(bytes.len()).unwrap();
+        store.create_new(&key, bytes).await.unwrap();
         SpillDescriptor {
             key,
             target_ordinal: ordinal,
             part_id: part,
             record_count: summary.record_count,
             crc32c: summary.crc32c,
-            length: u64::try_from(bytes.len()).unwrap(),
+            length,
         }
     }
 
@@ -2634,7 +2635,7 @@ mod tests {
         // behind the records and would only report a reserved-field error.
         let record_area = bytes.len() - tarn_index::spill::TRAILER_LEN - 1;
         bytes[record_area] ^= 0x01;
-        store.put(&spill.key, &bytes).await.unwrap();
+        store.put(&spill.key, bytes).await.unwrap();
         let manifest = freeze_manifest(&plan, &training_id, routing, &record(vec![spill], 1));
         let err = run_worker(
             &plan,
