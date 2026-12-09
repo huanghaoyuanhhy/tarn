@@ -312,7 +312,7 @@ fn evaluate_bool(
         ),
         CompareOp::Neq => cannot_match(
             has_no_nulls
-                && matches!((lower, upper), (Some(lower), Some(upper)) if lower == upper && lower != literal),
+                && matches!((lower, upper), (Some(lower), Some(upper)) if lower == upper && lower == literal),
         ),
         _ => Possibility::UNKNOWN,
     }
@@ -507,7 +507,7 @@ mod tests {
                 &all_true,
                 10
             ),
-            PruneDecision::Prune
+            PruneDecision::Scan
         );
         assert_eq!(
             evaluate_bounds(
@@ -515,10 +515,11 @@ mod tests {
                 &all_true,
                 10
             ),
-            PruneDecision::Scan
+            PruneDecision::Prune
         );
 
-        // All-false domain [false, false]: true can never match an Eq.
+        // All-false domain [false, false]: true can never match an Eq, and
+        // false can never match a Neq.
         let all_false = numeric_stats(json!(false), json!(false), 10);
         assert_eq!(
             evaluate_bounds(
@@ -527,6 +528,22 @@ mod tests {
                 10
             ),
             PruneDecision::Prune
+        );
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Bool(false)),
+                &all_false,
+                10
+            ),
+            PruneDecision::Prune
+        );
+        assert_eq!(
+            evaluate_bounds(
+                &cmp(CompareOp::Neq, LiteralValue::Bool(true)),
+                &all_false,
+                10
+            ),
+            PruneDecision::Scan
         );
 
         // Numeric bounds are not bool bounds: a bool literal against them
@@ -541,7 +558,7 @@ mod tests {
         let mut nulled = numeric_stats(json!(true), json!(true), 10);
         nulled.stats.null_counts.insert(FieldId(1), 1);
         assert_eq!(
-            evaluate_bounds(&cmp(CompareOp::Neq, LiteralValue::Bool(false)), &nulled, 10),
+            evaluate_bounds(&cmp(CompareOp::Neq, LiteralValue::Bool(true)), &nulled, 10),
             PruneDecision::Scan
         );
     }
