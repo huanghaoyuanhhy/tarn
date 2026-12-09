@@ -42,7 +42,7 @@ impl Default for ObjectStoreCache {
 }
 
 impl ObjectStoreCache {
-    /// An empty cache bounded to [`MAX_CACHED_OPERATORS`] entries with LRU
+    /// An empty cache bounded to `MAX_CACHED_OPERATORS` entries with LRU
     /// eviction.
     #[must_use]
     pub fn new() -> Self {
