@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use serde_json::Value;
 use tarn_core::data::DataFileInfo;
-use tarn_core::io::ObjectReads;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::query::{SearchHit, SearchQuery};
 use tarn_core::schema::Field;
@@ -23,7 +22,7 @@ use crate::ann::{
     ValidatedIndex,
 };
 use crate::error::SearchError;
-use crate::plan::{self, AccessPlan, BoundQuery, FileRef, PlanReason};
+use crate::plan::{self, AccessPlan, BoundQuery, FileRef, PlanReason, SearchPlan};
 use crate::prune::{self, PruneDecision};
 use crate::scan::{
     self, Counters, FileLayout, FileScanner, FileScannerFactory, FileTask, QueryCore, SearchLimits,
@@ -44,10 +43,10 @@ pub enum Execution {
 /// A search response: native-metric scores (L2 distances are reported as
 /// positive, lower-is-better values), hits ordered best first. `returned_hits`
 /// is the number of hits in this response (at most `top_k`), not the number of
-/// rows that matched the filter. `counters`, `ann` and `io` are the request's
-/// loss vector (search design §11): pruning and scan work, the ANN
-/// pipeline's work, and the object-store reads both planes cost — what a
-/// future cost-based optimizer reads back.
+/// rows that matched the filter. `counters` and `ann` carry the execution
+/// engine's pruning, scan and ANN work; object-store I/O meters live at the
+/// service composition layer, which owns the storage handles (search design
+/// §11).
 #[derive(Debug)]
 pub struct SearchResponse {
     pub took_ms: u64,
@@ -64,29 +63,21 @@ pub struct SearchResponse {
     /// zero-row generation proved coverage with. `None` for scans with no
     /// usable index involvement.
     pub index_generation: Option<String>,
-    /// Source-plane object-store read traffic (resolution metadata, scans,
-    /// rerank, projection). Execution never sees storage: the composition
-    /// site that owns the meters fills this in.
-    pub io: ObjectReads,
-    /// Index-plane object-store read traffic (published chain, training
-    /// artifact, segments). Separate from  per search design 11; the
-    /// request's total is the sum.
-    pub index_io: ObjectReads,
 }
 
 /// The brute-force scan plus ANN executor, generic over the scanner
 /// factory and the index-plane read seam so the Parquet adapter and the
 /// index-plane adapter plug in without `dyn` dispatch.
-pub struct SearchExecutor<F: FileScannerFactory, I: IndexSource> {
+pub struct SearchExecutor<F, I> {
     factory: F,
     index_source: I,
     limits: SearchLimits,
 }
 
-impl<F: FileScannerFactory, I: IndexSource> SearchExecutor<F, I>
+impl<F, I> SearchExecutor<F, I>
 where
-    F: Sync + 'static,
-    I: Sync + 'static,
+    F: FileScannerFactory,
+    I: IndexSource + Sync,
 {
     #[must_use]
     pub fn new(factory: F, index_source: I) -> Self {
@@ -114,7 +105,6 @@ where
     /// # Errors
     /// [`SearchError::InvalidInput`] for plan and dimension failures, the
     /// scan categories for storage and corrupt-metadata failures.
-    #[allow(clippy::too_many_lines)] // one request pipeline, phases spelled out
     pub async fn search(
         &self,
         source: &ScanSource,
@@ -122,18 +112,7 @@ where
         published: &PublishedIndex<'_>,
     ) -> Result<SearchResponse, SearchError> {
         let started = Instant::now();
-        let span = info_span!(
-            "search",
-            snapshot_id = source.snapshot_id,
-            took_ms = tracing::field::Empty,
-            execution = tracing::field::Empty,
-            files_total = tracing::field::Empty,
-            files_scanned = tracing::field::Empty,
-            row_groups_scanned = tracing::field::Empty,
-            rows_scanned = tracing::field::Empty,
-            rows_selected = tracing::field::Empty,
-            hits = tracing::field::Empty,
-        );
+        let span = search_span(source.snapshot_id);
 
         let started_plan = Instant::now();
         let plan = plan::plan(source, query, published, &self.limits)?;
@@ -149,113 +128,117 @@ where
         // Position deletes are read once per request: the supplement scan,
         // the rerank pass and a possible fallback scan all subtract the
         // same rows without re-reading the delete files.
-        let deleted_by_uri = self.read_deletes(source).await?;
-        let deleted = Arc::new(deleted_rows_by_file(source, &deleted_by_uri));
+        let deleted = self.load_deleted_rows(source).await?;
+        let ctx = RequestContext {
+            source,
+            bound: &plan.bound,
+            core,
+            deleted: &deleted,
+        };
 
         let mut counters = Counters {
             files_total: source.files.len(),
             ..Counters::default()
         };
-        let mut ann = AnnCounters::default();
-        if let AccessPlan::Ann { index, .. } = &plan.access {
-            ann.attempted_generation = Some(index.generation.clone());
-        }
+        let outcome = self.execute_plan(&ctx, &plan, &mut counters).await?;
 
-        let (top, scanners, execution, reason, generation) = match &plan.access {
+        let started_projection = Instant::now();
+        let hits = self
+            .project(source, &plan.bound, outcome.top, outcome.scanners)
+            .await?;
+        profile_phase("projection", started_projection);
+
+        let took_ms = elapsed_ms(started);
+        summarize(&span, &counters, took_ms, hits.len(), outcome.execution);
+        Ok(SearchResponse {
+            took_ms,
+            returned_hits: hits.len(),
+            hits,
+            counters,
+            ann: outcome.ann,
+            execution: outcome.execution,
+            plan_reason: outcome.reason,
+            index_generation: outcome.generation,
+        })
+    }
+
+    /// Execute the chosen access path, handling the one request-level ANN
+    /// fallback on index faults (search design §14.6).
+    async fn execute_plan(
+        &self,
+        ctx: &RequestContext<'_>,
+        plan: &SearchPlan,
+        counters: &mut Counters,
+    ) -> Result<ExecutionOutcome<F::Scanner>, SearchError> {
+        match &plan.access {
             AccessPlan::Scan { files } => {
-                let (top, scanners) = self
-                    .run_scan(
-                        source,
-                        &plan.bound,
-                        Arc::clone(&core),
-                        files,
-                        &deleted,
-                        &mut counters,
-                    )
-                    .await?;
-                (top, scanners, Execution::Scan, plan.reason.clone(), None)
+                let (top, scanners) = self.run_scan(ctx, files, counters).await?;
+                Ok(ExecutionOutcome {
+                    top,
+                    scanners,
+                    execution: Execution::Scan,
+                    reason: plan.reason.clone(),
+                    generation: None,
+                    ann: None,
+                })
             }
             AccessPlan::Ann {
                 index,
                 nprobe,
                 candidate_limit,
                 scan_files,
-            } => match self
-                .run_ann(
-                    source,
-                    &plan.bound,
-                    Arc::clone(&core),
+            } => {
+                let mut ann = AnnCounters {
+                    attempted_generation: Some(index.generation.clone()),
+                    ..AnnCounters::default()
+                };
+                let request = AnnRequest {
                     index,
-                    *nprobe,
-                    *candidate_limit,
+                    nprobe: *nprobe,
+                    candidate_limit: *candidate_limit,
                     scan_files,
-                    &deleted,
-                    &mut counters,
-                    &mut ann,
-                )
-                .await
-            {
-                Ok(outcome) => (
-                    outcome.top,
-                    outcome.scanners,
-                    Execution::Ann,
-                    plan.reason.clone(),
-                    Some(index.generation.clone()),
-                ),
-                // The fallback reuses the bound query, the fixed view and
-                // every already-accumulated counter; only the ANN attempt's
-                // own work is discarded (search design §14.6).
-                Err(AnnAbort::Fatal(err)) => return Err(err),
-                Err(AnnAbort::Fallback(detail)) => {
-                    let reason = PlanReason::AnnFallback(detail);
-                    let (top, scanners) = self
-                        .run_scan(
-                            source,
-                            &plan.bound,
-                            Arc::clone(&core),
-                            &plan::all_file_refs(source),
-                            &deleted,
-                            &mut counters,
-                        )
-                        .await?;
-                    (top, scanners, Execution::Scan, reason, None)
+                };
+                match self.run_ann(ctx, &request, counters, &mut ann).await {
+                    Ok(outcome) => Ok(ExecutionOutcome {
+                        top: outcome.top,
+                        scanners: outcome.scanners,
+                        execution: Execution::Ann,
+                        reason: plan.reason.clone(),
+                        generation: Some(index.generation.clone()),
+                        ann: Some(ann),
+                    }),
+                    // The fallback reuses the bound query, the fixed view and
+                    // every already-accumulated counter; only the ANN attempt's
+                    // own work is discarded (search design §14.6).
+                    Err(AnnAbort::Fatal(err)) => Err(err),
+                    Err(AnnAbort::Fallback(detail)) => {
+                        let (top, scanners) = self
+                            .run_scan(ctx, &plan::all_file_refs(ctx.source), counters)
+                            .await?;
+                        Ok(ExecutionOutcome {
+                            top,
+                            scanners,
+                            execution: Execution::Scan,
+                            reason: PlanReason::AnnFallback(detail),
+                            generation: None,
+                            ann: Some(ann),
+                        })
+                    }
                 }
-            },
-        };
-
-        let started_projection = Instant::now();
-        let hits = self.project(source, &plan.bound, top, scanners).await?;
-        profile_phase("projection", started_projection);
-        let took_ms = elapsed_ms(started);
-        let ann_report =
-            (execution == Execution::Ann || ann.attempted_generation.is_some()).then_some(ann);
-        summarize(&span, &counters, took_ms, hits.len(), execution);
-        Ok(SearchResponse {
-            took_ms,
-            returned_hits: hits.len(),
-            hits,
-            counters,
-            ann: ann_report,
-            execution,
-            plan_reason: reason,
-            index_generation: generation,
-            io: ObjectReads::default(),
-            index_io: ObjectReads::default(),
-        })
+            }
+        }
     }
 
-    /// Read every position-delete file once and group its rows by the target
-    /// data file's metadata URI (delete files reference data files by that
-    /// exact string, so no URI re-resolution happens). The sequence numbers
-    /// ride along: a delete file applies only to data files written at a
-    /// lower one (Iceberg v2 spec).
+    /// Read every position-delete file once and index its rows by data-file
+    /// index, keeping only delete files written at a higher sequence number
+    /// than the target data file (Iceberg v2 spec).
     ///
     /// # Errors
     /// Scan failures of the delete files fail the whole query.
-    async fn read_deletes(
+    async fn load_deleted_rows(
         &self,
         source: &ScanSource,
-    ) -> Result<BTreeMap<String, Vec<(i64, usize)>>, SearchError> {
+    ) -> Result<BTreeMap<usize, Vec<usize>>, SearchError> {
         let mut deleted_by_uri: BTreeMap<String, Vec<(i64, usize)>> = BTreeMap::new();
         for delete_file in &source.position_deletes {
             for entry in self
@@ -270,20 +253,19 @@ where
                     .push((delete_file.sequence_number, entry.pos));
             }
         }
-        Ok(deleted_by_uri)
+        Ok(deleted_rows_by_file(source, &deleted_by_uri))
     }
 
     /// The scan path: statistical file pruning over the plan's files, then
     /// the morsel pump — one task per file, bounded by the task limit.
     async fn run_scan(
         &self,
-        source: &ScanSource,
-        bound: &BoundQuery,
-        core: Arc<QueryCore>,
+        ctx: &RequestContext<'_>,
         files: &[FileRef],
-        deleted: &BTreeMap<usize, Vec<usize>>,
         counters: &mut Counters,
     ) -> Result<(TopK, BTreeMap<usize, F::Scanner>), SearchError> {
+        let source = ctx.source;
+        let bound = ctx.bound;
         // File pruning: drop files whose statistics certainly exclude them.
         let survivors: Vec<(usize, &DataFileInfo)> = files
             .iter()
@@ -320,9 +302,9 @@ where
                 scanner,
                 filter: filter.clone(),
                 filter_fields: filter_fields.clone(),
-                query: Arc::clone(&core),
+                query: Arc::clone(&ctx.core),
                 limits: self.limits,
-                deleted_rows: deleted.get(&file_idx).cloned().unwrap_or_default(),
+                deleted_rows: ctx.deleted.get(&file_idx).cloned().unwrap_or_default(),
             };
             tasks.spawn(async move {
                 let mut counters = Counters::default();
@@ -367,20 +349,21 @@ where
     /// scores and completed supplement scans alike — and rescans. Source
     /// faults are fatal.
     #[allow(clippy::too_many_lines)] // one execution contract, walked in phases
-    #[allow(clippy::too_many_arguments)] // one phase's explicit input list
     async fn run_ann(
         &self,
-        source: &ScanSource,
-        bound: &BoundQuery,
-        core: Arc<QueryCore>,
-        index: &ValidatedIndex,
-        nprobe: usize,
-        candidate_limit: usize,
-        scan_files: &[FileRef],
-        deleted: &BTreeMap<usize, Vec<usize>>,
+        ctx: &RequestContext<'_>,
+        request: &AnnRequest<'_>,
         counters: &mut Counters,
         ann: &mut AnnCounters,
     ) -> Result<AnnOutcome<F::Scanner>, AnnAbort> {
+        let source = ctx.source;
+        let bound = ctx.bound;
+        let core = &ctx.core;
+        let deleted = ctx.deleted;
+        let index = request.index;
+        let nprobe = request.nprobe;
+        let candidate_limit = request.candidate_limit;
+        let scan_files = request.scan_files;
         if bound.filter.is_some() {
             // The planner never routes a filtered request to ANN (rule 5);
             // reaching this means a rule regressed.
@@ -594,7 +577,7 @@ where
                 scanner,
                 filter: filter.clone(),
                 filter_fields: filter_fields.clone(),
-                query: Arc::clone(&core),
+                query: Arc::clone(core),
                 limits: self.limits,
                 deleted_rows: deleted.get(&file_idx).cloned().unwrap_or_default(),
             };
@@ -831,6 +814,33 @@ where
     }
 }
 
+/// Read-only request state shared across scan, ANN and fallback execution.
+struct RequestContext<'a> {
+    source: &'a ScanSource,
+    bound: &'a BoundQuery,
+    core: Arc<QueryCore>,
+    deleted: &'a BTreeMap<usize, Vec<usize>>,
+}
+
+/// The ANN-specific plan parameters handed to [`SearchExecutor::run_ann`].
+struct AnnRequest<'a> {
+    index: &'a ValidatedIndex,
+    nprobe: usize,
+    candidate_limit: usize,
+    scan_files: &'a [FileRef],
+}
+
+/// The unified outcome of executing a [`SearchPlan`] (scan, ANN, or ANN
+/// fallback), ready for late projection and response assembly.
+struct ExecutionOutcome<S> {
+    top: TopK,
+    scanners: BTreeMap<usize, S>,
+    execution: Execution,
+    reason: PlanReason,
+    generation: Option<String>,
+    ann: Option<AnnCounters>,
+}
+
 /// The ANN phase's output: the merged global Top-K and the scanners the
 /// hit files' tasks handed back.
 struct AnnOutcome<S> {
@@ -920,6 +930,23 @@ fn profile_phase(phase: &'static str, started: Instant) {
         elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX),
         "search phase completed"
     );
+}
+
+/// Create the request-level tracing span with empty summary slots filled in
+/// by [`summarize`] once execution finishes.
+fn search_span(snapshot_id: Option<i64>) -> tracing::Span {
+    info_span!(
+        "search",
+        snapshot_id,
+        took_ms = tracing::field::Empty,
+        execution = tracing::field::Empty,
+        files_total = tracing::field::Empty,
+        files_scanned = tracing::field::Empty,
+        row_groups_scanned = tracing::field::Empty,
+        rows_scanned = tracing::field::Empty,
+        rows_selected = tracing::field::Empty,
+        hits = tracing::field::Empty,
+    )
 }
 
 /// Record the finished query's counters onto its span and log the summary.

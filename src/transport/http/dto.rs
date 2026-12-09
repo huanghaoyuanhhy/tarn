@@ -10,7 +10,7 @@ use tarn_core::io::ObjectReads;
 use tarn_core::mount::{CachePolicy, TableFormat, VectorSchema};
 use tarn_core::schema::DataType;
 
-use crate::service::{MountError, MountView};
+use crate::service::{MountError, MountView, SearchOutcome};
 
 /// Source identity and provider kind as published in the catalog; observed
 /// state lives under `status` (the k8s status analogue). `phase` is
@@ -299,7 +299,12 @@ pub struct SearchHitResponse {
 
 impl SearchResponse {
     #[must_use]
-    pub fn of(response: tarn_query::SearchResponse) -> Self {
+    pub fn of(outcome: SearchOutcome) -> Self {
+        let SearchOutcome {
+            response,
+            io,
+            index_io,
+        } = outcome;
         Self {
             took_ms: response.took_ms,
             returned_hits: response.returned_hits,
@@ -321,8 +326,8 @@ impl SearchResponse {
                 supplement_files: ann.supplement_files,
                 attempted_generation: ann.attempted_generation,
             }),
-            io: response.io,
-            index_io: response.index_io,
+            io,
+            index_io,
             counters: CountersResponse {
                 files_total: response.counters.files_total,
                 files_scanned: response.counters.files_scanned,

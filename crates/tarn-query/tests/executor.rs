@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
-use tarn_core::io::ObjectReads;
 use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, VectorSchema};
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchQuery};
 use tarn_core::schema::{DataType, Field, FieldId, Schema};
@@ -676,15 +675,13 @@ async fn row_group_statistics_prune_before_the_scan() {
 
     // The response carries the pruning counters the span records (search
     // design §11). `row_groups_total` covers opened files only — the file
-    // pruned at file level never has its layout read. The fake scanner
-    // touches no store, so `io` stays empty.
+    // pruned at file level never has its layout read.
     assert_eq!(response.counters.files_total, 2);
     assert_eq!(response.counters.files_scanned, 1);
     assert_eq!(response.counters.row_groups_total, 2);
     assert_eq!(response.counters.row_groups_scanned, 1);
     assert_eq!(response.counters.rows_scanned, 3);
     assert_eq!(response.counters.rows_selected, 1);
-    assert_eq!(response.io, ObjectReads::default());
 }
 
 #[tokio::test]

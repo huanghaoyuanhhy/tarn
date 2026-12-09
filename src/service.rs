@@ -13,6 +13,7 @@ use tarn_catalog::layout::TenantId;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
 use tarn_catalog::snapshot::CatalogSnapshot;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
+use tarn_core::io::ObjectReads;
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
 use tarn_core::query::SearchQuery;
 use tarn_core::schema::{DataType, Schema};
@@ -584,6 +585,21 @@ impl tarn_query::IndexSource for IndexPlaneStore {
     }
 }
 
+/// A completed search at the service boundary: the query engine's result
+/// paired with the two per-request object-store meters the service owns
+/// (source plane and index plane, search design §11).
+#[derive(Debug)]
+pub struct SearchOutcome {
+    pub response: EngineResponse,
+    /// Source-plane object-store read traffic (resolution metadata, scans,
+    /// rerank, projection).
+    pub io: ObjectReads,
+    /// Index-plane object-store read traffic (published chain, training
+    /// artifact, segments). Separate from `io`; the request's total is their
+    /// sum.
+    pub index_io: ObjectReads,
+}
+
 /// Search failure categories: request-level query faults, mount resolution
 /// (mapped per search design §10) and query execution failures.
 #[derive(Debug, thiserror::Error)]
@@ -690,7 +706,7 @@ impl SearchService {
         &self,
         path: &MountPath,
         query: &SearchQuery,
-    ) -> Result<EngineResponse, SearchServiceError> {
+    ) -> Result<SearchOutcome, SearchServiceError> {
         // inf/NaN coordinates poison the cosine normalization and defeat the
         // kernel's NaN guard (a +inf query turns cosine into an empty 200),
         // so the vector is rejected before resolution: a bad query costs
@@ -752,10 +768,12 @@ impl SearchService {
             cache: self.index_cache.clone(),
         };
         let executor = SearchExecutor::with_limits(factory, index_source, limits);
-        let mut response = executor.search(&scan_source, query, &published_ref).await?;
-        response.io = meter.snapshot();
-        response.index_io = index_meter.snapshot();
-        Ok(response)
+        let response = executor.search(&scan_source, query, &published_ref).await?;
+        Ok(SearchOutcome {
+            response,
+            io: meter.snapshot(),
+            index_io: index_meter.snapshot(),
+        })
     }
 }
 

@@ -31,21 +31,21 @@ pub async fn post_search(
 ) -> Result<Json<SearchResponse>, ApiError> {
     let Json(query) = body.map_err(|rejection| ApiError::InvalidInput(rejection.body_text()))?;
     let path = valid_path(&raw_path)?;
-    let response = state
+    let outcome = state
         .search
         .search(&path, &query)
         .await
         .map_err(search_error)?;
     info!(
         mount = %path,
-        took_ms = response.took_ms,
-        hits = response.returned_hits,
-        object_gets = response.io.object_gets,
-        range_gets = response.io.range_gets,
-        bytes_read = response.io.bytes_read,
+        took_ms = outcome.response.took_ms,
+        hits = outcome.response.returned_hits,
+        object_gets = outcome.io.object_gets,
+        range_gets = outcome.io.range_gets,
+        bytes_read = outcome.io.bytes_read,
         "search request served"
     );
-    Ok(Json(SearchResponse::of(response)))
+    Ok(Json(SearchResponse::of(outcome)))
 }
 
 /// Map search failures onto the stable categories of search design §10.

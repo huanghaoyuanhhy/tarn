@@ -182,8 +182,9 @@ fn query(vector: &[f32], top_k: usize, mode: Option<SearchMode>) -> SearchQuery 
     }
 }
 
-fn hit_ids(response: &tarn_query::SearchResponse) -> Vec<String> {
-    response
+fn hit_ids(outcome: &crate::service::SearchOutcome) -> Vec<String> {
+    outcome
+        .response
         .hits
         .iter()
         .map(|hit| hit.id.clone())
@@ -206,22 +207,35 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
     let request = query(&[1.0, 0.0, 0.0], 3, None);
 
     let ann = service.search(&path, &request).await.unwrap();
-    assert_eq!(ann.execution, tarn_query::Execution::Ann);
-    assert_eq!(ann.plan_reason, tarn_query::PlanReason::AnnSelected);
-    assert_eq!(ann.index_generation.as_deref(), Some(generation.as_str()));
-    let ann_counters = ann.ann.as_ref().expect("an ann run reports counters");
+    assert_eq!(ann.response.execution, tarn_query::Execution::Ann);
+    assert_eq!(
+        ann.response.plan_reason,
+        tarn_query::PlanReason::AnnSelected
+    );
+    assert_eq!(
+        ann.response.index_generation.as_deref(),
+        Some(generation.as_str())
+    );
+    let ann_counters = ann
+        .response
+        .ann
+        .as_ref()
+        .expect("an ann run reports counters");
     assert_eq!(ann_counters.segments_opened, 1, "one nonempty partition");
     assert_eq!(ann_counters.candidates_kept, 3, "every row is a candidate");
     assert_eq!(ann_counters.rerank_rows, 3, "every candidate is reranked");
     assert_eq!(ann_counters.supplement_files, 0, "full file coverage");
-    assert_eq!(ann.returned_hits, 3);
+    assert_eq!(ann.response.returned_hits, 3);
 
     let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
     exact_request.mode = Some(SearchMode::Exact);
     let exact = service.search(&path, &exact_request).await.unwrap();
-    assert_eq!(exact.execution, tarn_query::Execution::Scan);
-    assert_eq!(exact.plan_reason, tarn_query::PlanReason::ExactRequested);
-    assert_eq!(exact.index_generation, None);
+    assert_eq!(exact.response.execution, tarn_query::Execution::Scan);
+    assert_eq!(
+        exact.response.plan_reason,
+        tarn_query::PlanReason::ExactRequested
+    );
+    assert_eq!(exact.response.index_generation, None);
     assert_eq!(
         exact.index_io.object_gets, 0,
         "exact never reads the index plane"
@@ -237,17 +251,20 @@ async fn ann_equals_exact_when_every_cluster_is_probed() {
     exact_ids.sort();
     assert_eq!(ann_ids, exact_ids);
     // Top hit is `apple`; the null label row falls back to its locator id.
-    assert_eq!(ann.hits[0].id, "apple");
+    assert_eq!(ann.response.hits[0].id, "apple");
     assert!(
-        ann.hits[1].id.contains('#'),
+        ann.response.hits[1].id.contains('#'),
         "a null id column value uses the locator"
     );
-    assert_eq!(ann.hits[2].id, "zebra");
+    assert_eq!(ann.response.hits[2].id, "zebra");
     assert!(
-        ann.hits.iter().all(|hit| hit.score.is_finite()),
+        ann.response.hits.iter().all(|hit| hit.score.is_finite()),
         "refine estimates stay finite"
     );
-    assert!(ann.hits[0].score > 0.5, "self similarity ranks first");
+    assert!(
+        ann.response.hits[0].score > 0.5,
+        "self similarity ranks first"
+    );
 }
 
 /// An explicit `nprobe = 1` probes one of the two clusters; a candidate
@@ -270,9 +287,9 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
         nprobe: Some(std::num::NonZeroUsize::new(1).unwrap()),
         candidate_limit: None,
     });
-    let response = service.search(&path, &request).await.unwrap();
-    assert_eq!(response.execution, tarn_query::Execution::Ann);
-    let ann = response.ann.as_ref().unwrap();
+    let outcome = service.search(&path, &request).await.unwrap();
+    assert_eq!(outcome.response.execution, tarn_query::Execution::Ann);
+    let ann = outcome.response.ann.as_ref().unwrap();
     assert_eq!(ann.probed_clusters, 1, "exactly the requested probe budget");
     assert!(
         ann.candidates_kept < 3,
@@ -284,7 +301,7 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
         "every candidate is reranked"
     );
     assert_eq!(
-        response.returned_hits, ann.candidates_kept,
+        outcome.response.returned_hits, ann.candidates_kept,
         "no widening to fill top_k"
     );
 
@@ -295,11 +312,12 @@ async fn bounded_probes_and_budgets_return_fewer_hits_without_widening() {
     exact_request.mode = Some(SearchMode::Exact);
     let exact = service.search(&path, &exact_request).await.unwrap();
     let exact_ids = exact
+        .response
         .hits
         .iter()
         .map(|hit| hit.id.as_str())
         .collect::<Vec<_>>();
-    for hit in &response.hits {
+    for hit in &outcome.response.hits {
         assert!(
             exact_ids.contains(&hit.id.as_str()),
             "{} with {} is not an exact hit",
@@ -345,20 +363,25 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
-    let response = service.search(&path, &request).await.unwrap();
+    let outcome = service.search(&path, &request).await.unwrap();
 
     // The fallback completed as a scan that still answers the query.
-    assert_eq!(response.execution, tarn_query::Execution::Scan);
+    assert_eq!(outcome.response.execution, tarn_query::Execution::Scan);
     assert!(matches!(
-        response.plan_reason,
+        outcome.response.plan_reason,
         tarn_query::PlanReason::AnnFallback(_)
     ));
     assert!(
-        response.plan_reason.to_string().contains("missing.tidx"),
+        outcome
+            .response
+            .plan_reason
+            .to_string()
+            .contains("missing.tidx"),
         "the abort reason names the fault: {}",
-        response.plan_reason
+        outcome.response.plan_reason
     );
-    let ann = response
+    let ann = outcome
+        .response
         .ann
         .as_ref()
         .expect("the aborted attempt is recorded");
@@ -367,9 +390,12 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
         Some(generation.as_str()),
         "a failed attempt records its generation"
     );
-    assert_eq!(response.returned_hits, 3, "the fallback scan is complete");
+    assert_eq!(
+        outcome.response.returned_hits, 3,
+        "the fallback scan is complete"
+    );
     assert!(
-        response.index_io.bytes_read > 0,
+        outcome.index_io.bytes_read > 0,
         "the failed attempt's reads stay counted"
     );
 
@@ -377,7 +403,7 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
     let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
     exact_request.mode = Some(SearchMode::Exact);
     let exact = service.search(&path, &exact_request).await.unwrap();
-    assert_eq!(hit_ids(&response), hit_ids(&exact));
+    assert_eq!(hit_ids(&outcome), hit_ids(&exact));
 }
 
 /// Parameter validation runs before anything else: `exact` rejects `ann`
@@ -427,12 +453,15 @@ async fn parameter_validation_precedes_the_index_plane() {
 
     // The same mount without parameters simply scans: absent is not an
     // error.
-    let response = service
+    let outcome = service
         .search(&plain, &query(&[1.0, 0.0, 0.0], 3, None))
         .await
         .unwrap();
-    assert_eq!(response.execution, tarn_query::Execution::Scan);
-    assert_eq!(response.plan_reason, tarn_query::PlanReason::IndexAbsent);
+    assert_eq!(outcome.response.execution, tarn_query::Execution::Scan);
+    assert_eq!(
+        outcome.response.plan_reason,
+        tarn_query::PlanReason::IndexAbsent
+    );
 }
 
 /// Deleting and recreating a mount mints a new index identity: the old
@@ -458,15 +487,18 @@ async fn a_recreated_mount_does_not_inherit_the_old_generation() {
     );
 
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
-    let response = service
+    let outcome = service
         .search(&path, &query(&[1.0, 0.0, 0.0], 3, None))
         .await
         .unwrap();
-    assert_eq!(response.execution, tarn_query::Execution::Scan);
+    assert_eq!(outcome.response.execution, tarn_query::Execution::Scan);
     // The old chain is keyed by the old index id; the new mount's chain is
     // empty. Either way the request scans rather than mixing generations.
-    assert_eq!(response.plan_reason, tarn_query::PlanReason::IndexAbsent);
-    assert_eq!(response.returned_hits, 3);
+    assert_eq!(
+        outcome.response.plan_reason,
+        tarn_query::PlanReason::IndexAbsent
+    );
+    assert_eq!(outcome.response.returned_hits, 3);
 }
 
 /// Position-deleted rows never reach the ANN response when the generation
@@ -512,10 +544,13 @@ async fn the_ann_response_matches_the_published_coverage() {
     let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
     let request = query(&[1.0, 0.0, 0.0], 3, None);
     let ann = service.search(&path, &request).await.unwrap();
-    assert_eq!(ann.execution, tarn_query::Execution::Ann);
-    assert_eq!(ann.index_generation.as_deref(), Some(generation.as_str()));
+    assert_eq!(ann.response.execution, tarn_query::Execution::Ann);
     assert_eq!(
-        ann.returned_hits as u64, indexed_rows,
+        ann.response.index_generation.as_deref(),
+        Some(generation.as_str())
+    );
+    assert_eq!(
+        ann.response.returned_hits as u64, indexed_rows,
         "the response covers exactly the generation's declared rows"
     );
 
@@ -523,7 +558,7 @@ async fn the_ann_response_matches_the_published_coverage() {
     let mut exact_request = query(&[1.0, 0.0, 0.0], 3, None);
     exact_request.mode = Some(SearchMode::Exact);
     let exact = service.search(&path, &exact_request).await.unwrap();
-    assert_eq!(exact.returned_hits as u64, indexed_rows);
+    assert_eq!(exact.response.returned_hits as u64, indexed_rows);
     assert_eq!(hit_ids(&ann), hit_ids(&exact));
 }
 
@@ -643,9 +678,9 @@ async fn recall_against_the_exact_oracle() {
     for query in &queries {
         let mut request = query_of(query, TOP_K);
         request.mode = Some(SearchMode::Exact);
-        let response = search.search(&path, &request).await.unwrap();
-        assert_eq!(response.execution, tarn_query::Execution::Scan);
-        oracle_hits.push(hit_ids(&response));
+        let outcome = search.search(&path, &request).await.unwrap();
+        assert_eq!(outcome.response.execution, tarn_query::Execution::Scan);
+        oracle_hits.push(hit_ids(&outcome));
     }
 
     println!(
@@ -666,17 +701,27 @@ async fn recall_against_the_exact_oracle() {
                     nprobe: Some(std::num::NonZeroUsize::new(nprobe).unwrap()),
                     candidate_limit: Some(std::num::NonZeroUsize::new(candidate_limit).unwrap()),
                 });
-                let response = search.search(&path, &request).await.unwrap();
-                let ann = response.ann.as_ref().expect("auto reports ann counters");
+                let outcome = search.search(&path, &request).await.unwrap();
+                let ann = outcome
+                    .response
+                    .ann
+                    .as_ref()
+                    .expect("auto reports ann counters");
                 chunks += ann.chunks_read;
                 scored += ann.rows_scored;
-                gets += response.index_io.object_gets + response.index_io.range_gets;
-                bytes += response.index_io.bytes_read;
-                hits_sum += response.returned_hits as f64;
+                gets += outcome.index_io.object_gets + outcome.index_io.range_gets;
+                bytes += outcome.index_io.bytes_read;
+                hits_sum += outcome.response.returned_hits as f64;
                 let found = truth
                     .iter()
                     .take(TOP_K)
-                    .filter(|expected| response.hits.iter().any(|hit| hit.id == expected.as_str()))
+                    .filter(|expected| {
+                        outcome
+                            .response
+                            .hits
+                            .iter()
+                            .any(|hit| hit.id == expected.as_str())
+                    })
                     .count();
                 recall_sum += found as f64 / truth.len().min(TOP_K) as f64;
             }
