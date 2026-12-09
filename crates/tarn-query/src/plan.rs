@@ -10,6 +10,8 @@
 //! the current name, type and nullability the response and the null-fill
 //! fallback need.
 
+use std::sync::Arc;
+
 use tarn_core::query::{CompareOp, Comparison, Filter, SearchMode, SearchQuery};
 use tarn_core::schema::{DataType, Field, Schema};
 use tarn_index::meta::{BindingView, IndexMeta};
@@ -43,10 +45,10 @@ pub struct AnnBudget {
 /// needs, the resolved id column, and the effective ANN parameters.
 #[derive(Clone, Debug)]
 pub struct BoundQuery {
-    pub filter: Option<CompiledFilter>,
+    pub filter: Option<Arc<CompiledFilter>>,
     /// Distinct scalar fields the filter reads. Each field's position is its
     /// plan-local slot in the compiled filter and the scan's filter pass.
-    pub filter_fields: Vec<Field>,
+    pub filter_fields: Arc<[Field]>,
     /// Payload fields the projection fetches (the request's `columns`).
     pub projection: Vec<Field>,
     pub id_column: IdColumn,
@@ -320,7 +322,11 @@ fn bind(
 
     let mut filter_fields = Vec::new();
     let filter = match &query.filter {
-        Some(filter) => Some(compile_filter(filter, schema, &mut filter_fields)?),
+        Some(filter) => Some(Arc::new(compile_filter(
+            filter,
+            schema,
+            &mut filter_fields,
+        )?)),
         None => None,
     };
 
@@ -383,7 +389,7 @@ fn bind(
 
     Ok(BoundQuery {
         filter,
-        filter_fields,
+        filter_fields: Arc::from(filter_fields),
         projection,
         id_column,
         top_k: query.top_k.get(),
@@ -847,8 +853,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            planned.bound.filter_fields,
-            vec![field(2, "year", DataType::Int64, true)]
+            planned.bound.filter_fields.as_ref(),
+            &[field(2, "year", DataType::Int64, true)]
         );
         assert_eq!(
             planned.bound.projection,
@@ -1247,8 +1253,8 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            planned.bound.filter,
-            Some(CompiledFilter::InList { ref literals, .. })
+            planned.bound.filter.as_deref(),
+            Some(CompiledFilter::InList { literals, .. })
                 if literals == &[LiteralValue::Int64(2024), LiteralValue::Int64(2025)]
         ));
 
@@ -1279,10 +1285,10 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(
-                planned.bound.filter,
-                Some(CompiledFilter::VectorNullCheck { is_null }) if is_null == expected
+                planned.bound.filter.as_deref(),
+                Some(CompiledFilter::VectorNullCheck { is_null }) if *is_null == expected
             ));
-            assert_eq!(planned.bound.filter_fields, []);
+            assert!(planned.bound.filter_fields.is_empty());
         }
     }
 }

@@ -287,8 +287,6 @@ where
             .collect();
         counters.files_scanned += survivors.len();
 
-        let filter = bound.filter.clone().map(Arc::new);
-        let filter_fields = bound.filter_fields.clone();
         let mut tasks = JoinSet::new();
         let task_permits = Arc::new(Semaphore::new(self.limits.max_file_tasks));
         for (file_idx, file) in survivors {
@@ -300,8 +298,8 @@ where
                 file: file.clone(),
                 file_idx,
                 scanner,
-                filter: filter.clone(),
-                filter_fields: filter_fields.clone(),
+                filter: bound.filter.clone(),
+                filter_fields: Arc::clone(&bound.filter_fields),
                 query: Arc::clone(&ctx.core),
                 limits: self.limits,
                 deleted_rows: ctx.deleted.get(&file_idx).cloned().unwrap_or_default(),
@@ -564,8 +562,6 @@ where
         counters.files_scanned += supplement.len();
         ann.supplement_files = supplement.len();
 
-        let filter = bound.filter.clone().map(Arc::new);
-        let filter_fields = bound.filter_fields.clone();
         for (file_idx, file) in supplement {
             let Ok(permit) = task_permits.clone().acquire_owned().await else {
                 break;
@@ -575,8 +571,8 @@ where
                 file: file.clone(),
                 file_idx,
                 scanner,
-                filter: filter.clone(),
-                filter_fields: filter_fields.clone(),
+                filter: bound.filter.clone(),
+                filter_fields: Arc::clone(&bound.filter_fields),
                 query: Arc::clone(core),
                 limits: self.limits,
                 deleted_rows: deleted.get(&file_idx).cloned().unwrap_or_default(),

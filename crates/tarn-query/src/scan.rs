@@ -232,7 +232,7 @@ pub struct FileTask<S: FileScanner> {
     pub scanner: S,
     pub filter: Option<Arc<CompiledFilter>>,
     /// The filter's scalar fields, keyed by stable id when fetched.
-    pub filter_fields: Vec<tarn_core::schema::Field>,
+    pub filter_fields: Arc<[tarn_core::schema::Field]>,
     pub query: Arc<QueryCore>,
     pub limits: SearchLimits,
     /// This file's position-deleted rows, ascending and deduped, as absolute
@@ -267,6 +267,14 @@ pub async fn scan_file<S: FileScanner>(
     let layout = task.scanner.metadata().await.map_err(SearchError::from)?;
     counters.row_groups_total += layout.row_groups.len();
 
+    let filter_needs_vector = task
+        .filter
+        .as_ref()
+        .is_some_and(|filter| filter.needs_vector());
+    let filter_columns = task.filter.is_some().then(|| ScanColumns {
+        vector: filter_needs_vector,
+        scalars: task.filter_fields.to_vec(),
+    });
     let mut top = TopK::new(task.query.top_k);
     // Position-deleted rows are ascending and deduped; the cursor slides with
     // the row groups so each group only clears its own slice of the list.
@@ -296,22 +304,11 @@ pub async fn scan_file<S: FileScanner>(
         // or when the filter itself reads the vector's validity — a list
         // null check — in which case the same batch also feeds the scoring
         // pass instead of decoding the chunk twice.
-        let filter_needs_vector = task
-            .filter
-            .as_ref()
-            .is_some_and(|filter| filter.needs_vector());
         let mut filter_batch = None;
-        let mut mask = if let Some(filter) = &task.filter {
+        let mut mask = if let (Some(filter), Some(columns)) = (&task.filter, &filter_columns) {
             let batch = task
                 .scanner
-                .scan_batch(
-                    rg_idx,
-                    rows.clone(),
-                    &ScanColumns {
-                        vector: filter_needs_vector,
-                        scalars: task.filter_fields.clone(),
-                    },
-                )
+                .scan_batch(rg_idx, rows.clone(), columns)
                 .await
                 .map_err(SearchError::from)?;
             let mask = crate::filter::evaluate(filter, &batch);
