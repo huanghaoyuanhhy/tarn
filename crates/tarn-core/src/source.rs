@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 pub enum SourceSpec {
     /// S3 and S3-compatible object storage (AWS S3, `MinIO`, OSS, R2, ...).
     S3(S3ProviderConfig),
+    /// Google Cloud Storage via the native GCS JSON/XML APIs (`ifGenerationMatch=0`
+    /// for atomic conditional creates).
+    Gcs(GcsProviderConfig),
     /// A local filesystem directory for local testing and development.
     /// Conditional writes are serialized by an in-process lock only — there is
     /// no cross-process file lock, so at most one writer process may target a
@@ -30,6 +33,7 @@ impl SourceSpec {
     pub const fn provider_name(&self) -> &'static str {
         match self {
             Self::S3(_) => "s3",
+            Self::Gcs(_) => "gcs",
             Self::Fs(_) => "fs",
             Self::Ram => "ram",
         }
@@ -39,7 +43,7 @@ impl SourceSpec {
     /// configurations fail before any storage is touched.
     ///
     /// # Errors
-    /// Returns an error for an empty bucket/root or blank static credentials.
+    /// Returns an error for an empty bucket/root or invalid credentials.
     pub fn validate(&self) -> Result<(), InvalidSpec> {
         match self {
             Self::S3(config) => {
@@ -57,6 +61,41 @@ impl SourceSpec {
                         }
                     }
                     Credentials::Iam | Credentials::Anonymous => {}
+                }
+                Ok(())
+            }
+            Self::Gcs(config) => {
+                if config.bucket.trim().is_empty() || config.bucket.contains('/') {
+                    return Err(InvalidSpec::Bucket);
+                }
+                match &config.cred {
+                    GcsCredentials::Adc { service_account } => {
+                        if service_account
+                            .as_deref()
+                            .is_some_and(|sa| sa.trim().is_empty())
+                        {
+                            return Err(InvalidSpec::GcsAdcServiceAccount);
+                        }
+                    }
+                    GcsCredentials::ServiceAccount { key, key_path } => match (key, key_path) {
+                        (Some(json), None) => {
+                            let valid_object = !json.trim().is_empty()
+                                && serde_json::from_str::<serde_json::Value>(json)
+                                    .is_ok_and(|value| value.is_object());
+                            if !valid_object {
+                                return Err(InvalidSpec::GcsServiceAccount);
+                            }
+                        }
+                        (None, Some(path)) => {
+                            if path.trim().is_empty() {
+                                return Err(InvalidSpec::GcsServiceAccount);
+                            }
+                        }
+                        (Some(_), Some(_)) | (None, None) => {
+                            return Err(InvalidSpec::GcsServiceAccount);
+                        }
+                    },
+                    GcsCredentials::Anonymous => {}
                 }
                 Ok(())
             }
@@ -82,6 +121,60 @@ pub struct S3ProviderConfig {
     #[serde(default)]
     pub force_path_style: bool,
     pub cred: Credentials,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcsProviderConfig {
+    pub bucket: String,
+    #[serde(default)]
+    pub base_path: String,
+    /// Optional custom GCS endpoint (defaults to `https://storage.googleapis.com`).
+    pub endpoint: Option<String>,
+    /// Optional `OAuth2` scope (defaults to `https://www.googleapis.com/auth/devstorage.read_write`).
+    pub scope: Option<String>,
+    pub cred: GcsCredentials,
+}
+
+#[derive(Clone, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum GcsCredentials {
+    /// Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`,
+    /// well-known `gcloud` ADC, or GCE/GKE VM metadata server).
+    Adc {
+        /// Optional GCE VM metadata service account email or alias
+        /// (defaults to the VM's `default` service account).
+        #[serde(default)]
+        service_account: Option<String>,
+    },
+    /// Explicit Google Cloud credentials JSON (service account key,
+    /// authorized user, or external account), either inline as a JSON string
+    /// (`key`) or loaded from a local file (`key_path`).
+    ServiceAccount {
+        #[serde(default)]
+        key: Option<String>,
+        #[serde(default)]
+        key_path: Option<String>,
+    },
+    /// Unauthenticated requests for public buckets or local GCS emulators.
+    Anonymous,
+}
+
+impl GcsCredentials {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Adc { .. } => "adc",
+            Self::ServiceAccount { .. } => "service_account",
+            Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+impl fmt::Debug for GcsCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("GcsCredentials").field(&self.kind()).finish()
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -196,6 +289,12 @@ pub enum InvalidSpec {
     Root,
     #[error("cred.type = static requires non-empty access_key_id and secret_access_key")]
     StaticCredential,
+    #[error(
+        "cred.type = service_account requires exactly one of non-empty JSON `key` or non-empty `key_path`"
+    )]
+    GcsServiceAccount,
+    #[error("cred.service_account must be non-empty when provided")]
+    GcsAdcServiceAccount,
 }
 
 #[cfg(test)]
@@ -231,6 +330,18 @@ mod tests {
         })
     }
 
+    fn gcs_spec() -> SourceSpec {
+        SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "corp-lakehouse-gcs".into(),
+            base_path: "warehouse".into(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::Adc {
+                service_account: None,
+            },
+        })
+    }
+
     #[test]
     fn spec_round_trips_through_the_documented_request_body() {
         let s3 = s3_spec();
@@ -239,6 +350,13 @@ mod tests {
         assert_eq!(json["provider_config"]["bucket"], "corp-lakehouse");
         assert_eq!(json["provider_config"]["cred"]["type"], "iam");
         assert_eq!(serde_json::from_value::<SourceSpec>(json).unwrap(), s3);
+
+        let gcs = gcs_spec();
+        let json = serde_json::to_value(&gcs).unwrap();
+        assert_eq!(json["provider"], "gcs");
+        assert_eq!(json["provider_config"]["bucket"], "corp-lakehouse-gcs");
+        assert_eq!(json["provider_config"]["cred"]["type"], "adc");
+        assert_eq!(serde_json::from_value::<SourceSpec>(json).unwrap(), gcs);
 
         let fs = SourceSpec::Fs(FsProviderConfig {
             root: "/tmp/tarn-data".into(),
@@ -292,6 +410,91 @@ mod tests {
     }
 
     #[test]
+    fn gcs_spec_validation_rejects_invalid_fields() {
+        assert_eq!(gcs_spec().validate(), Ok(()));
+
+        let empty_gcs_bucket = SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "a/b".into(),
+            base_path: String::new(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::Anonymous,
+        });
+        assert_eq!(empty_gcs_bucket.validate(), Err(InvalidSpec::Bucket));
+
+        let blank_adc_sa = SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "corp-lakehouse-gcs".into(),
+            base_path: String::new(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::Adc {
+                service_account: Some("   ".into()),
+            },
+        });
+        assert_eq!(
+            blank_adc_sa.validate(),
+            Err(InvalidSpec::GcsAdcServiceAccount)
+        );
+
+        let bad_gcs_sa_cases = [
+            GcsCredentials::ServiceAccount {
+                key: None,
+                key_path: None,
+            },
+            GcsCredentials::ServiceAccount {
+                key: Some(r#"{"type":"service_account"}"#.into()),
+                key_path: Some("/tmp/sa.json".into()),
+            },
+            GcsCredentials::ServiceAccount {
+                key: Some("not-json".into()),
+                key_path: None,
+            },
+            GcsCredentials::ServiceAccount {
+                key: Some("[1,2,3]".into()),
+                key_path: None,
+            },
+            GcsCredentials::ServiceAccount {
+                key: None,
+                key_path: Some("   ".into()),
+            },
+        ];
+        for cred in bad_gcs_sa_cases {
+            let spec = SourceSpec::Gcs(GcsProviderConfig {
+                bucket: "corp-lakehouse-gcs".into(),
+                base_path: String::new(),
+                endpoint: None,
+                scope: None,
+                cred,
+            });
+            assert_eq!(spec.validate(), Err(InvalidSpec::GcsServiceAccount));
+        }
+
+        let valid_gcs_key = SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "corp-lakehouse-gcs".into(),
+            base_path: String::new(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::ServiceAccount {
+                key: Some(r#"{"type":"service_account","client_email":"sa@proj.iam"}"#.into()),
+                key_path: None,
+            },
+        });
+        assert_eq!(valid_gcs_key.validate(), Ok(()));
+
+        let valid_gcs_path = SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "corp-lakehouse-gcs".into(),
+            base_path: String::new(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::ServiceAccount {
+                key: None,
+                key_path: Some("/etc/tarn/gcs-sa.json".into()),
+            },
+        });
+        assert_eq!(valid_gcs_path.validate(), Ok(()));
+    }
+
+    #[test]
     fn spec_debug_output_does_not_contain_secrets() {
         let spec = SourceSpec::S3(S3ProviderConfig {
             bucket: "corp-lakehouse".into(),
@@ -310,14 +513,32 @@ mod tests {
         assert!(!debug.contains("key-secret"));
         assert!(!debug.contains("token-secret"));
         assert!(debug.contains("static"));
+
+        let gcs_spec = SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "corp-lakehouse-gcs".into(),
+            base_path: String::new(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::ServiceAccount {
+                key: Some(r#"{"private_key":"super-secret-pem-key"}"#.into()),
+                key_path: None,
+            },
+        });
+        let gcs_debug = format!("{gcs_spec:?}");
+        assert!(!gcs_debug.contains("super-secret-pem-key"));
+        assert!(gcs_debug.contains("service_account"));
     }
 
     #[test]
     fn unknown_credential_types_are_rejected() {
         // `sealed` used to be a catalog-internal storage form; the schema is
-        // closed, so no client type outside the three variants exists.
+        // closed, so no client type outside the documented variants exists.
         let json = serde_json::json!({"type": "sealed", "blob": "tarnenc:v1:static:k1:AAAA"});
-        assert!(serde_json::from_value::<Credentials>(json).is_err());
+        assert!(serde_json::from_value::<Credentials>(json.clone()).is_err());
+        assert!(serde_json::from_value::<GcsCredentials>(json).is_err());
         assert!(serde_json::from_value::<Credentials>(serde_json::json!({"type": "iam"})).is_ok());
+        assert!(
+            serde_json::from_value::<GcsCredentials>(serde_json::json!({"type": "adc"})).is_ok()
+        );
     }
 }

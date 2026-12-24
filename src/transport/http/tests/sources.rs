@@ -156,3 +156,40 @@ async fn get_connectivity_probe_reports_unreachable_backends() {
     assert_eq!(body["status"]["phase"], "unreachable");
     assert!(body["status"]["reason"].is_string());
 }
+
+#[tokio::test]
+async fn gcs_sources_validate_and_probe_over_http() {
+    let app = app().await;
+
+    let gcs_body = json!({
+        "provider": "gcs",
+        "provider_config": {
+            "bucket": "corp-lakehouse-gcs",
+            "base_path": "warehouse",
+            "endpoint": "http://127.0.0.1:1",
+            "cred": { "type": "anonymous" }
+        }
+    });
+    let (status, body) = send(&app, "PUT", "/v1/sources/gcs-prod", Some(gcs_body)).await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(body["provider"], "gcs");
+    assert_eq!(body["status"]["phase"], "published");
+    assert!(body.get("provider_config").is_none());
+
+    let (status, body) = send(&app, "GET", "/v1/sources/gcs-prod", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["provider"], "gcs");
+    assert_eq!(body["status"]["phase"], "unreachable");
+    assert!(body["status"]["reason"].is_string());
+
+    let invalid_sa = json!({
+        "provider": "gcs",
+        "provider_config": {
+            "bucket": "corp-lakehouse-gcs",
+            "cred": { "type": "service_account", "key": "not-json" }
+        }
+    });
+    let (status, body) = send(&app, "PUT", "/v1/sources/gcs-bad", Some(invalid_sa)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "invalid_input");
+}

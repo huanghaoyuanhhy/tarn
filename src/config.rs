@@ -289,7 +289,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tarn_core::source::Credentials;
+    use tarn_core::source::{Credentials, GcsCredentials};
 
     #[test]
     fn parses_minimal_iam_config() {
@@ -475,7 +475,7 @@ mod tests {
         let err = Config::parse(
             r#"
             [storage]
-            provider = "gcs"
+            provider = "azblob"
             [storage.provider_config]
             bucket = "corp-lakehouse"
             [storage.provider_config.cred]
@@ -484,6 +484,123 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
+    }
+
+    #[test]
+    fn parses_gcs_configs() {
+        let adc = Config::parse(
+            r#"
+            [storage]
+            provider = "gcs"
+
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            base_path = "warehouse"
+
+            [storage.provider_config.cred]
+            type = "adc"
+            service_account = "tarn@proj.iam.gserviceaccount.com"
+            "#,
+        )
+        .unwrap();
+        let SourceSpec::Gcs(pc) = &adc.storage else {
+            panic!("expected gcs provider");
+        };
+        assert_eq!(pc.bucket, "corp-lakehouse-gcs");
+        assert_eq!(pc.base_path, "warehouse");
+        assert_eq!(pc.endpoint, None);
+        assert_eq!(pc.scope, None);
+        assert_eq!(
+            pc.cred,
+            GcsCredentials::Adc {
+                service_account: Some("tarn@proj.iam.gserviceaccount.com".into()),
+            }
+        );
+
+        let sa = Config::parse(
+            r#"
+            [storage]
+            provider = "gcs"
+
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            endpoint = "http://127.0.0.1:4443"
+            scope = "https://www.googleapis.com/auth/devstorage.read_only"
+
+            [storage.provider_config.cred]
+            type = "service_account"
+            key_path = "/etc/tarn/gcs-sa.json"
+            "#,
+        )
+        .unwrap();
+        let SourceSpec::Gcs(pc) = &sa.storage else {
+            panic!("expected gcs provider");
+        };
+        assert_eq!(pc.endpoint.as_deref(), Some("http://127.0.0.1:4443"));
+        assert_eq!(
+            pc.scope.as_deref(),
+            Some("https://www.googleapis.com/auth/devstorage.read_only")
+        );
+        assert_eq!(
+            pc.cred,
+            GcsCredentials::ServiceAccount {
+                key: None,
+                key_path: Some("/etc/tarn/gcs-sa.json".into()),
+            }
+        );
+
+        let anon = Config::parse(
+            r#"
+            [storage]
+            provider = "gcs"
+
+            [storage.provider_config]
+            bucket = "public-gcs-datasets"
+
+            [storage.provider_config.cred]
+            type = "anonymous"
+            "#,
+        )
+        .unwrap();
+        let SourceSpec::Gcs(pc) = &anon.storage else {
+            panic!("expected gcs provider");
+        };
+        assert_eq!(pc.cred, GcsCredentials::Anonymous);
+    }
+
+    #[test]
+    fn rejects_invalid_gcs_credentials() {
+        for toml_text in [
+            r#"
+            [storage]
+            provider = "gcs"
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            [storage.provider_config.cred]
+            type = "service_account"
+            "#,
+            r#"
+            [storage]
+            provider = "gcs"
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            [storage.provider_config.cred]
+            type = "service_account"
+            key = "not-json"
+            "#,
+            r#"
+            [storage]
+            provider = "gcs"
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            [storage.provider_config.cred]
+            type = "adc"
+            service_account = "  "
+            "#,
+        ] {
+            let err = Config::parse(toml_text).unwrap_err();
+            assert!(matches!(err, ConfigError::Invalid(_)), "{err}");
+        }
     }
 
     #[test]
@@ -806,6 +923,33 @@ mod tests {
 
             [storage.provider_config.cred]
             type = "iam"
+            "#,
+        )
+        .unwrap();
+
+        let mut root = toml::map::Map::new();
+        root.insert(
+            "storage".into(),
+            toml::Value::try_from(&config.storage).expect("storage spec serializes"),
+        );
+        let document = toml::to_string(&root).unwrap();
+        let reparsed = Config::parse(&document).unwrap();
+        assert_eq!(reparsed.storage, config.storage);
+    }
+
+    #[test]
+    fn gcs_provider_config_round_trips_through_toml() {
+        let config = Config::parse(
+            r#"
+            [storage]
+            provider = "gcs"
+
+            [storage.provider_config]
+            bucket = "corp-lakehouse-gcs"
+            base_path = "warehouse"
+
+            [storage.provider_config.cred]
+            type = "adc"
             "#,
         )
         .unwrap();

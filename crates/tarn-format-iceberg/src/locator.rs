@@ -12,20 +12,29 @@ pub const METADATA_DIR: &str = "metadata";
 pub const VERSION_HINT_FILE: &str = "version-hint.text";
 
 /// Resolves absolute file URIs from Iceberg metadata (`s3://bucket/...`,
-/// `file:///root/...`) into bucket-relative object keys for the store, which
-/// is rooted at the Source's `base_path`.
+/// `gs://bucket/...`, `file:///root/...`) into bucket-relative object keys for
+/// the store, which is rooted at the Source's `base_path`.
 ///
-/// The bucket and base path are checked against the Source: a URI pointing at
-/// another bucket, or outside the base path, means the metadata does not
-/// describe a table inside this Source and is rejected as corrupt. A `ram`
-/// Source has no physical identity, so `s3://` bucket authorities are
-/// accepted without verification (tests, and data that never came from a
-/// real bucket). For an `fs` Source the root directory plays the bucket's
-/// role: `file://` URIs must live under it.
+/// The scheme, bucket, and base path are checked against the Source: a URI
+/// pointing at another bucket, another storage scheme, or outside the base
+/// path means the metadata does not describe a table inside this Source and is
+/// rejected as corrupt. A `ram` Source has no physical identity, so `s3://`
+/// and `gs://` bucket authorities are accepted without verification (tests,
+/// and data that never came from a real bucket). For an `fs` Source the root
+/// directory plays the bucket's role: `file://` URIs must live under it.
 #[derive(Clone, Debug)]
 pub struct PathResolver {
+    scheme: SourceScheme,
     bucket: Option<String>,
     base_path: String,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SourceScheme {
+    S3,
+    Gcs,
+    Fs,
+    Ram,
 }
 
 impl PathResolver {
@@ -39,6 +48,16 @@ impl PathResolver {
                 let base_path = normalize_base_path(&config.base_path)
                     .map_err(|err| ReaderError::Corrupt(format!("{err} in Source base path")))?;
                 Ok(Self {
+                    scheme: SourceScheme::S3,
+                    bucket: Some(config.bucket.clone()),
+                    base_path,
+                })
+            }
+            SourceSpec::Gcs(config) => {
+                let base_path = normalize_base_path(&config.base_path)
+                    .map_err(|err| ReaderError::Corrupt(format!("{err} in Source base path")))?;
+                Ok(Self {
+                    scheme: SourceScheme::Gcs,
                     bucket: Some(config.bucket.clone()),
                     base_path,
                 })
@@ -47,11 +66,13 @@ impl PathResolver {
                 // The filesystem root acts as the container, like a bucket.
                 let root = config.root.trim_end_matches('/');
                 Ok(Self {
+                    scheme: SourceScheme::Fs,
                     bucket: Some(root.to_owned()),
                     base_path: String::new(),
                 })
             }
             SourceSpec::Ram => Ok(Self {
+                scheme: SourceScheme::Ram,
                 bucket: None,
                 base_path: String::new(),
             }),
@@ -61,12 +82,29 @@ impl PathResolver {
     /// Resolve a metadata URI into a bucket-relative object key.
     ///
     /// # Errors
-    /// `Corrupt` for URIs naming another bucket or outside the base path,
-    /// `Unsupported` for schemes other than `s3://` and `file://`, and
-    /// invalid keys via `ObjectLocation`.
+    /// `Corrupt` for URIs naming another bucket, a mismatched scheme, or a
+    /// path outside the base path; `Unsupported` for schemes other than
+    /// `s3://`, `gs://`, and `file://`; and invalid keys via `ObjectLocation`.
     pub fn resolve_uri(&self, uri: &str) -> Result<ObjectLocation> {
         let location = match uri.split_once("://") {
             Some(("s3", rest)) => {
+                if !matches!(self.scheme, SourceScheme::S3 | SourceScheme::Ram) {
+                    return Err(ReaderError::Corrupt(format!(
+                        "`s3://` URI does not match Source scheme: {uri}"
+                    )));
+                }
+                let (authority, key) = rest
+                    .split_once('/')
+                    .ok_or_else(|| ReaderError::Corrupt(format!("URI has no object key: {uri}")))?;
+                self.check_bucket(authority, uri)?;
+                key
+            }
+            Some(("gs", rest)) => {
+                if !matches!(self.scheme, SourceScheme::Gcs | SourceScheme::Ram) {
+                    return Err(ReaderError::Corrupt(format!(
+                        "`gs://` URI does not match Source scheme: {uri}"
+                    )));
+                }
                 let (authority, key) = rest
                     .split_once('/')
                     .ok_or_else(|| ReaderError::Corrupt(format!("URI has no object key: {uri}")))?;
@@ -74,8 +112,13 @@ impl PathResolver {
                 key
             }
             Some(("file", path)) => {
+                if self.scheme != SourceScheme::Fs {
+                    return Err(ReaderError::Corrupt(format!(
+                        "`file://` URI without an fs Source: {uri}"
+                    )));
+                }
                 // The container directory appears as the path prefix; strip
-                // it the way an `s3://` authority is stripped.
+                // it the way an `s3://` or `gs://` authority is stripped.
                 let expected = self.bucket.as_deref().ok_or_else(|| {
                     ReaderError::Corrupt(format!("`file://` URI without an fs Source: {uri}"))
                 })?;
@@ -155,7 +198,9 @@ fn corrupt_path(err: InvalidObjectPath, context: &str) -> ReaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tarn_core::source::{Credentials, FsProviderConfig, S3ProviderConfig};
+    use tarn_core::source::{
+        Credentials, FsProviderConfig, GcsCredentials, GcsProviderConfig, S3ProviderConfig,
+    };
 
     fn s3_spec(base_path: &str) -> SourceSpec {
         SourceSpec::S3(S3ProviderConfig {
@@ -165,6 +210,16 @@ mod tests {
             endpoint: None,
             force_path_style: false,
             cred: Credentials::Anonymous,
+        })
+    }
+
+    fn gcs_spec(base_path: &str) -> SourceSpec {
+        SourceSpec::Gcs(GcsProviderConfig {
+            bucket: "lakehouse".into(),
+            base_path: base_path.into(),
+            endpoint: None,
+            scope: None,
+            cred: GcsCredentials::Anonymous,
         })
     }
 
@@ -181,6 +236,42 @@ mod tests {
             .resolve_uri("s3://lakehouse/data/part-0000.parquet")
             .unwrap();
         assert_eq!(key.as_str(), "data/part-0000.parquet");
+    }
+
+    #[test]
+    fn resolves_gcs_uris_and_rejects_mismatched_schemes_and_buckets() {
+        let resolver = PathResolver::from_source_spec(&gcs_spec("warehouse")).unwrap();
+        let key = resolver
+            .resolve_uri("gs://lakehouse/warehouse/db/table/metadata/v2.metadata.json")
+            .unwrap();
+        assert_eq!(key.as_str(), "db/table/metadata/v2.metadata.json");
+
+        let foreign = resolver
+            .resolve_uri("gs://other-bucket/warehouse/db/table/metadata/v2.metadata.json")
+            .unwrap_err();
+        assert!(foreign.to_string().contains("other-bucket"), "{foreign}");
+
+        let escape = resolver
+            .resolve_uri("gs://lakehouse/elsewhere/table/metadata/v2.metadata.json")
+            .unwrap_err();
+        assert!(matches!(escape, ReaderError::Corrupt(_)), "{escape}");
+
+        let mismatched_s3 = resolver
+            .resolve_uri("s3://lakehouse/warehouse/db/table/metadata/v2.metadata.json")
+            .unwrap_err();
+        assert!(
+            matches!(mismatched_s3, ReaderError::Corrupt(_)),
+            "{mismatched_s3}"
+        );
+
+        let s3_resolver = PathResolver::from_source_spec(&s3_spec("warehouse")).unwrap();
+        let mismatched_gs = s3_resolver
+            .resolve_uri("gs://lakehouse/warehouse/db/table/metadata/v2.metadata.json")
+            .unwrap_err();
+        assert!(
+            matches!(mismatched_gs, ReaderError::Corrupt(_)),
+            "{mismatched_gs}"
+        );
     }
 
     #[test]
@@ -204,6 +295,10 @@ mod tests {
             .resolve_uri("s3://fixture-bucket/table/metadata/snap-1.avro")
             .unwrap();
         assert_eq!(key.as_str(), "table/metadata/snap-1.avro");
+        let gs_key = resolver
+            .resolve_uri("gs://fixture-bucket/table/metadata/snap-1.avro")
+            .unwrap();
+        assert_eq!(gs_key.as_str(), "table/metadata/snap-1.avro");
 
         // `ram` has no container directory, so `file://` URIs have nothing
         // to resolve against.

@@ -3,8 +3,13 @@
 //!
 //! ```text
 //! cargo run -p tarn-format-iceberg --example seed_table_from_parquet -- \
-//!     <fs-root> <table-dir> <data-subdir> <rows-per-file>
+//!     <fs-root> <table-dir> <data-subdir> <rows-per-file> [uri-prefix]
 //! ```
+//!
+//! When `uri-prefix` is omitted, URIs default to `file://<fs-root>/`. Pass a
+//! prefix such as `gs://my-bucket/warehouse/` or `s3://my-bucket/warehouse/`
+//! to emit cloud-ready Iceberg metadata whose object keys match the local
+//! relative layout before uploading the directory tree.
 //!
 //! The Parquet files are left untouched; only `metadata/v1.metadata.json`,
 //! `metadata/manifest-1.avro` and `metadata/snap-1.avro` are written under
@@ -25,9 +30,9 @@ use iceberg::spec::{
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if args.len() != 5 {
+    if args.len() != 5 && args.len() != 6 {
         eprintln!(
-            "usage: seed_table_from_parquet <fs-root> <table-dir> <data-subdir> <rows-per-file>"
+            "usage: seed_table_from_parquet <fs-root> <table-dir> <data-subdir> <rows-per-file> [uri-prefix]"
         );
         std::process::exit(2);
     }
@@ -35,6 +40,11 @@ async fn main() {
     let table_dir = &args[2];
     let data_subdir = &args[3];
     let rows_per_file: u64 = args[4].parse().expect("rows-per-file");
+    let prefix = if args.len() == 6 {
+        format!("{}/", args[5].trim_end_matches('/'))
+    } else {
+        format!("file://{root}/")
+    };
 
     let data_dir = PathBuf::from(format!("{root}/{data_subdir}"));
     let mut names: Vec<String> = std::fs::read_dir(&data_dir)
@@ -55,7 +65,6 @@ async fn main() {
         data_dir.display()
     );
 
-    let prefix = format!("file://{root}/");
     let table_uri = format!("{prefix}{table_dir}");
     let manifest_uri = format!("{table_uri}/metadata/manifest-1.avro");
     let list_uri = format!("{table_uri}/metadata/snap-1.avro");
@@ -72,18 +81,17 @@ async fn main() {
     )
     .build_v2_data();
 
-    for name in &names {
+    for (idx, name) in names.iter().enumerate() {
         let rel = format!("{data_subdir}/{name}");
         let size = std::fs::metadata(format!("{root}/{rel}"))
             .expect("data file")
             .len();
-        // Iceberg requires bounds; the build does not use them, so the
-        // required-field bounds are a single repeated value.
-        let lower = HashMap::from([(2, iceberg::spec::Datum::long(0))]);
-        let upper = HashMap::from([(
-            2,
-            iceberg::spec::Datum::long(i64::try_from(rows_per_file).expect("rows fit")),
-        )]);
+        let file_start =
+            i64::try_from(u64::try_from(idx).expect("idx fits") * rows_per_file).expect("start");
+        let file_end =
+            file_start + i64::try_from(rows_per_file.saturating_sub(1)).expect("rows fit");
+        let lower = HashMap::from([(2, iceberg::spec::Datum::long(file_start))]);
+        let upper = HashMap::from([(2, iceberg::spec::Datum::long(file_end))]);
         let data_file = DataFileBuilder::default()
             .content(DataContentType::Data)
             .file_path(format!("{prefix}{rel}"))

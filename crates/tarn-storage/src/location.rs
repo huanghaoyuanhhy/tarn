@@ -13,7 +13,7 @@ pub struct ObjectLocation {
 
 impl ObjectLocation {
     /// Construct a bucket-relative object key or strip the bucket from an
-    /// `s3://bucket/key` URI.
+    /// `s3://bucket/key` or `gs://bucket/key` URI.
     ///
     /// # Errors
     /// Returns an error for an empty, absolute or non-canonical key.
@@ -65,17 +65,8 @@ impl StorageLocation {
     /// provider has no physical location at all (`ram`).
     pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, InvalidObjectPath> {
         match spec {
-            SourceSpec::S3(config) => {
-                if config.bucket.trim().is_empty() || config.bucket.contains('/') {
-                    return Err(InvalidObjectPath::InvalidBucket);
-                }
-                Ok(Self {
-                    bucket: config.bucket.clone(),
-                    base: ObjectLocation {
-                        key: normalize_base_path(&config.base_path)?,
-                    },
-                })
-            }
+            SourceSpec::S3(config) => bucket_location(&config.bucket, &config.base_path),
+            SourceSpec::Gcs(config) => bucket_location(&config.bucket, &config.base_path),
             SourceSpec::Fs(config) => {
                 validate_fs_root(&config.root)?;
                 Ok(Self {
@@ -170,11 +161,23 @@ fn validate_fs_root(root: &str) -> Result<(), InvalidObjectPath> {
     Ok(())
 }
 
+fn bucket_location(bucket: &str, base_path: &str) -> Result<StorageLocation, InvalidObjectPath> {
+    if bucket.trim().is_empty() || bucket.contains('/') {
+        return Err(InvalidObjectPath::InvalidBucket);
+    }
+    Ok(StorageLocation {
+        bucket: bucket.to_owned(),
+        base: ObjectLocation {
+            key: normalize_base_path(base_path)?,
+        },
+    })
+}
+
 fn normalize(path: &str, kind: PathKind) -> Result<String, InvalidObjectPath> {
     let path = match kind {
         PathKind::Relative => Cow::Borrowed(path),
         PathKind::ObjectKey => match path.split_once("://") {
-            Some(("s3", location)) => match location.split_once('/') {
+            Some(("s3" | "gs", location)) => match location.split_once('/') {
                 Some((_, key)) => Cow::Borrowed(key),
                 None => return Err(InvalidObjectPath::InvalidSegment),
             },
@@ -261,14 +264,20 @@ mod tests {
         );
     }
 
-    /// The object-key entry point strips a full `s3://` URI down to its key,
-    /// so callers may hand back URIs the catalog printed; a bucket with no
-    /// key has nothing to strip and a non-S3 scheme is an absolute path the
-    /// key namespace cannot take.
+    /// The object-key entry point strips a full `s3://` or `gs://` URI down to
+    /// its key, so callers may hand back URIs the catalog printed; a bucket
+    /// with no key has nothing to strip and an unsupported scheme is an
+    /// absolute path the key namespace cannot take.
     #[test]
-    fn object_keys_strip_their_s3_uri_prefix() {
+    fn object_keys_strip_their_object_uri_prefix() {
         assert_eq!(
             ObjectLocation::new("s3://lakehouse/warehouse/data/part.parquet")
+                .unwrap()
+                .as_str(),
+            "warehouse/data/part.parquet"
+        );
+        assert_eq!(
+            ObjectLocation::new("gs://lakehouse/warehouse/data/part.parquet")
                 .unwrap()
                 .as_str(),
             "warehouse/data/part.parquet"
@@ -278,8 +287,33 @@ mod tests {
             Err(InvalidObjectPath::InvalidSegment)
         );
         assert_eq!(
+            ObjectLocation::new("gs://lakehouse"),
+            Err(InvalidObjectPath::InvalidSegment)
+        );
+        assert_eq!(
             ObjectLocation::new("ftp://host/data/part.parquet"),
             Err(InvalidObjectPath::Absolute)
+        );
+    }
+
+    #[test]
+    fn gcs_sources_resolve_bucket_and_base_path() {
+        let gcs = StorageLocation::from_source_spec(&SourceSpec::Gcs(
+            tarn_core::source::GcsProviderConfig {
+                bucket: "gcs-lakehouse".into(),
+                base_path: "warehouse".into(),
+                endpoint: None,
+                scope: None,
+                cred: tarn_core::source::GcsCredentials::Anonymous,
+            },
+        ))
+        .unwrap();
+        assert_eq!(gcs.bucket(), "gcs-lakehouse");
+        assert_eq!(
+            gcs.resolve("finance/quarterly", "data/part-00001.parquet")
+                .unwrap()
+                .as_str(),
+            "warehouse/finance/quarterly/data/part-00001.parquet"
         );
     }
 

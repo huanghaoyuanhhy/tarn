@@ -9,10 +9,11 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 foyer = "0.22"
 moka = { version = "0.12", default-features = false, features = ["sync"] }
-opendal = { version = "0.59", features = ["services-s3", "services-fs", "services-memory"] }
+opendal = { version = "0.59", features = ["services-s3", "services-gcs", "services-fs", "services-memory"] }
 serde = { version = "1", features = ["derive"] }
 tarn-core = { path = "../tarn-core" }
 thiserror = "2"

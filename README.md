@@ -143,7 +143,7 @@ flowchart TB
         Stage["Durable Build Staging (staging/)"]
     end
 
-    subgraph DataStore["User Data Sources (S3 / FS / RAM)"]
+    subgraph DataStore["User Data Sources (S3 / GCS / FS / RAM)"]
         Iceberg["Iceberg Metadata & Manifests"]
         Parquet["Parquet Data & Position-Delete Files (HTTP Range)"]
     end
@@ -172,7 +172,7 @@ flowchart TB
 
 | Concept | Responsibility |
 | --- | --- |
-| **Source** | Manages physical storage configuration (`s3`, `fs`, `ram`), endpoints, and credentials independently of table schemas. Never echoed back over HTTP. |
+| **Source** | Manages physical storage configuration (`s3`, `gcs`, `fs`, `ram`), endpoints, and credentials independently of table schemas. Never echoed back over HTTP. |
 | **Mount** | Maps a Source subpath to a canonical logical path (`/finance/reports`) and binds table format, vector schema, optional `id_column`, cache policy, and an engine-minted write-once `index_id` (UUIDv7). |
 | **Search** | Resolves a mount once per request from a single catalog snapshot and executes hybrid vector + scalar search without exposing storage credentials to the executor. |
 
@@ -388,7 +388,7 @@ Tarn reads a TOML config file resolved in order: `--config <path>` → `TARN_CON
 | Section | Required | Purpose |
 | --- | --- | --- |
 | `[server]` | Optional | HTTP listener address (`bind`, default `127.0.0.1:8080`). |
-| `[storage]` | Required | Tarn's own object storage (`s3`, `fs`, or `ram`), mirroring the Source API schema. |
+| `[storage]` | Required | Tarn's own object storage (`s3`, `gcs`, `fs`, or `ram`), mirroring the Source API schema. |
 | `[vault]` | Optional | At-rest envelope sealing for catalog snapshots: `noop` (default), `static` (AES-256-GCM), `kms` (reserved). |
 | `[index.cache]` | Optional | Foyer two-tier read-through cache for immutable index artifacts (`mem`, `hybrid`, `disk_all`). Disabled when omitted. |
 

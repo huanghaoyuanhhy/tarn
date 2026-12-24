@@ -21,13 +21,22 @@ impl BuildResolver for MountService {
     }
 }
 
+/// Command-line overrides for `tarn index-build`.
+#[derive(Clone, Copy, Debug)]
+pub struct CliBuildOptions {
+    pub clusters: u32,
+    pub segments: u32,
+    pub sample_rows: Option<usize>,
+    pub concurrency: usize,
+}
+
 /// The build configuration the CLI freezes into every plan it captures:
-/// the design's mid-range defaults. Sample-based training reduces `K`/`S`
-/// when the accepted sample cannot support them (§4.2).
-fn cli_build_config() -> IndexBuildConfig {
+/// sample-based training reduces `K`/`S` when the accepted sample cannot
+/// support them (§4.2).
+fn cli_build_config(options: CliBuildOptions) -> IndexBuildConfig {
     IndexBuildConfig {
-        num_clusters: 4096,
-        num_segments: 16,
+        num_clusters: options.clusters,
+        num_segments: options.segments,
         training_seed: 0,
         segment_target_bytes: 256 * 1024 * 1024,
         max_segments: 64,
@@ -37,7 +46,10 @@ fn cli_build_config() -> IndexBuildConfig {
 
 /// Compose the catalog, shared store cache and build driver over the startup
 /// configuration — the same seams `serve` uses.
-fn compose(config: &Config) -> Result<BuildDriver<MountService>, Box<dyn std::error::Error>> {
+fn compose(
+    config: &Config,
+    driver_config: DriverConfig,
+) -> Result<BuildDriver<MountService>, Box<dyn std::error::Error>> {
     let store = tarn_storage::opendal::ObjectStore::from_source_spec(&config.storage)?;
     let vault = config.vault.build()?;
     let catalog = tarn_catalog::repository::Catalog::new(store, vault);
@@ -46,7 +58,7 @@ fn compose(config: &Config) -> Result<BuildDriver<MountService>, Box<dyn std::er
     let store_cache = tarn_storage::store_cache::ObjectStoreCache::new();
     let mounts = MountService::new(catalog.clone(), store_cache.clone());
     let service = IndexBuildService::new(catalog.clone(), mounts, store_cache);
-    Ok(BuildDriver::new(catalog, service, DriverConfig::default()))
+    Ok(BuildDriver::new(catalog, service, driver_config))
 }
 
 /// Run the `build` command: capture a plan and drive it through the
@@ -56,11 +68,22 @@ fn compose(config: &Config) -> Result<BuildDriver<MountService>, Box<dyn std::er
 /// # Errors
 /// Configuration, resolution and store faults — request-level failures,
 /// not observed build states.
-pub async fn run_build(config: &Config, mount: &str) -> Result<bool, Box<dyn std::error::Error>> {
+pub async fn run_build(
+    config: &Config,
+    mount: &str,
+    options: CliBuildOptions,
+) -> Result<bool, Box<dyn std::error::Error>> {
     let path = MountPath::new(mount.to_owned())
         .map_err(|err| format!("invalid mount path `{mount}`: {err}"))?;
-    let driver = compose(config)?;
-    let outcome = driver.run(&path, cli_build_config()).await?;
+    let mut driver_config = DriverConfig {
+        max_stage_concurrency: options.concurrency,
+        ..DriverConfig::default()
+    };
+    if let Some(max_sample_rows) = options.sample_rows {
+        driver_config.sample_budget.max_sample_rows = max_sample_rows;
+    }
+    let driver = compose(config, driver_config)?;
+    let outcome = driver.run(&path, cli_build_config(options)).await?;
     Ok(report_outcome(&outcome))
 }
 
@@ -74,8 +97,13 @@ pub async fn run_resume(
     tenant: &str,
     index_id: &str,
     plan_id: &str,
+    concurrency: usize,
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let driver = compose(config)?;
+    let driver_config = DriverConfig {
+        max_stage_concurrency: concurrency,
+        ..DriverConfig::default()
+    };
+    let driver = compose(config, driver_config)?;
     let outcome = driver.resume(tenant, index_id, plan_id).await?;
     Ok(report_outcome(&outcome))
 }

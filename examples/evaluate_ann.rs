@@ -33,7 +33,9 @@ use tarn_core::mount::{
 };
 use tarn_core::query::{AnnParams, SearchMode, SearchQuery};
 use tarn_core::schema::{Field, Schema};
-use tarn_core::source::{FsProviderConfig, SourceName, SourceSpec};
+use tarn_core::source::{
+    FsProviderConfig, GcsCredentials, GcsProviderConfig, SourceName, SourceSpec,
+};
 use tarn_format_iceberg::TableSnapshot;
 use tarn_format_parquet::{ParquetFileScanner, ParquetScannerFactory};
 use tarn_index::meta::{
@@ -127,6 +129,21 @@ struct Args {
     /// Each hybrid tier's device capacity.
     #[arg(long, default_value_t = 4 * 1024 * 1024 * 1024)]
     cache_disk_bytes: usize,
+    /// Optional Google Cloud Storage bucket to host both the source Parquet
+    /// files and the published TIDX index (uses ADC credentials).
+    #[arg(long)]
+    gcs_bucket: Option<String>,
+    /// Prefix inside `--gcs-bucket` where the prepared suite's `data/*.parquet`
+    /// files live.
+    #[arg(long, default_value = "")]
+    gcs_source_prefix: String,
+    /// Prefix inside `--gcs-bucket` where Tarn stores its catalog, staging,
+    /// and published `.tidx` index artifacts.
+    #[arg(long, default_value = "")]
+    gcs_index_prefix: String,
+    /// Concurrent in-flight queries for throughput benchmarking (1 = serial).
+    #[arg(long, default_value = "1")]
+    concurrency: NonZeroUsize,
 }
 
 #[derive(Deserialize)]
@@ -366,6 +383,18 @@ fn fs_spec(root: &Path) -> Result<SourceSpec> {
     }))
 }
 
+fn gcs_spec(bucket: &str, base_path: &str) -> SourceSpec {
+    SourceSpec::Gcs(GcsProviderConfig {
+        bucket: bucket.to_owned(),
+        base_path: base_path.to_owned(),
+        endpoint: None,
+        scope: None,
+        cred: GcsCredentials::Adc {
+            service_account: None,
+        },
+    })
+}
+
 fn write_new_json(path: &Path, value: &Value) -> Result<()> {
     let file = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer_pretty(BufWriter::new(file), value)?;
@@ -449,6 +478,9 @@ async fn prepare(
         "suite": suite_path, "suite_crc32c": tarn_index::crc32c::crc32c(suite_bytes),
         "metric": metric, "clusters": args.clusters, "segments": args.segments,
         "sample_rows": args.sample_rows, "training_seed": 0,
+        "gcs_bucket": args.gcs_bucket,
+        "gcs_source_prefix": args.gcs_source_prefix,
+        "gcs_index_prefix": args.gcs_index_prefix,
     });
     let config_path = work_dir.join("inputs.json");
     if config_path.exists() {
@@ -462,16 +494,22 @@ async fn prepare(
     } else {
         write_new_json(&config_path, &config)?;
     }
-    let index_root = work_dir.join("store");
-    std::fs::create_dir_all(&index_root)?;
-    let index_store = ObjectStore::from_source_spec(&fs_spec(&index_root)?)?;
+    let (index_store, source_spec) = if let Some(bucket) = &args.gcs_bucket {
+        let index_store = ObjectStore::from_source_spec(&gcs_spec(bucket, &args.gcs_index_prefix))?;
+        let source_spec = gcs_spec(bucket, &args.gcs_source_prefix);
+        (index_store, source_spec)
+    } else {
+        let index_root = work_dir.join("store");
+        std::fs::create_dir_all(&index_root)?;
+        let index_store = ObjectStore::from_source_spec(&fs_spec(&index_root)?)?;
+        let root = suite_path
+            .parent()
+            .ok_or("suite must have parent directory")?;
+        (index_store, fs_spec(root)?)
+    };
     let catalog = Catalog::new(index_store.clone(), tarn_core::vault::Vault::Noop);
     catalog.init("ann-evaluation").await?;
     let source_name = SourceName::new("evaluation")?;
-    let root = suite_path
-        .parent()
-        .ok_or("suite must have parent directory")?;
-    let source_spec = fs_spec(root)?;
     catalog
         .sources()
         .put(&source_name, source_spec.clone(), unix_now())
@@ -707,121 +745,132 @@ async fn run(args: Args) -> Result<()> {
             })
             .collect()
     };
+    let source = Arc::new(source);
+    let meta = meta.map(Arc::new);
+    let queries = Arc::new(queries);
+    let concurrency = args.concurrency.get();
     for (nprobe, candidate_limit) in configs {
-        let mut latency = Vec::new();
-        let mut recalls = Vec::new();
-        for iteration in 0..args.warmup + queries.len() {
-            let warmup = iteration < args.warmup;
-            let query_idx = if warmup {
-                iteration % queries.len()
-            } else {
-                iteration - args.warmup
-            };
-            let query = &queries[query_idx];
-            let request = SearchQuery {
-                vector: query.vector.clone(),
-                top_k: args.top_k,
-                filter: None,
-                columns: Vec::new(),
-                mode: Some(if args.exact {
-                    SearchMode::Exact
-                } else {
-                    SearchMode::Auto
-                }),
-                ann: if args.exact {
-                    None
-                } else {
-                    Some(AnnParams {
-                        nprobe: NonZeroUsize::new(nprobe),
-                        candidate_limit: NonZeroUsize::new(candidate_limit),
-                    })
-                },
-            };
-            let source_meter = Arc::new(ReadMeter::default());
-            let index_meter = Arc::new(ReadMeter::default());
-            let timings = Arc::new(Timings::default());
-            let factory = TimedFactory {
-                inner: ParquetScannerFactory::new(
-                    source_store.with_meter(Arc::clone(&source_meter)),
-                    source_limiter.clone(),
-                    vector_field.clone(),
-                ),
-                timings: Arc::clone(&timings),
-            };
-            let index = TimedIndex {
-                store: index_store.with_meter(Arc::clone(&index_meter)),
-                limiter: index_limiter.clone(),
-                cache: cache.clone(),
-                timings: Arc::clone(&timings),
-            };
-            let executor = SearchExecutor::with_limits(factory, index, limits);
-            let published = if args.exact {
-                PublishedIndex::NotConsulted
-            } else {
-                PublishedIndex::Parsed(meta.as_ref().ok_or("no published index")?)
-            };
-            let started = Instant::now();
-            let response = executor.search(&source, &request, &published).await?;
-            let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
-            if !args.exact && response.execution != Execution::Ann {
-                return Err(format!("ANN fell back: {:?}", response.plan_reason).into());
-            }
-            if response
-                .ann
-                .as_ref()
-                .is_some_and(|ann| ann.supplement_files != 0)
-            {
-                return Err("benchmark requires fully indexed data, found supplement scan".into());
-            }
-            if response.returned_hits != args.top_k.get() {
-                return Err("query returned fewer than top_k hits".into());
-            }
-            if warmup {
-                continue;
-            }
-            let recall = if query.neighbors.is_empty() {
-                None
-            } else {
-                let matches = query
-                    .neighbors
-                    .iter()
-                    .take(args.top_k.get())
-                    .filter(|id| response.hits.iter().any(|hit| &hit.id == *id))
-                    .count();
-                Some(matches as f64 / args.top_k.get() as f64)
-            };
-            latency.push(wall_ms);
-            recalls.extend(recall);
-            let ann = response.ann.as_ref().map(|ann| {
-                json!({
-                    "probed_clusters": ann.probed_clusters, "empty_clusters": ann.empty_clusters,
-                    "segments_opened": ann.segments_opened, "chunks_read": ann.chunks_read,
-                    "rows_scored": ann.rows_scored, "candidates_kept": ann.candidates_kept,
-                    "rerank_rows": ann.rerank_rows, "rerank_row_groups": ann.rerank_row_groups,
-                    "supplement_files": ann.supplement_files,
-                })
-            });
-            let cache_stats = cache.as_ref().map(|cache| {
-                let stats = cache.snapshot();
-                json!({
-                    "meta_hits": stats.meta_hits, "meta_misses": stats.meta_misses,
-                    "data_hits": stats.data_hits, "data_misses": stats.data_misses,
-                    "fetched_bytes": stats.fetched_bytes, "stored_bytes": stats.stored_bytes,
-                })
-            });
-            let record = json!({
-                "query": query_idx, "metric": metric, "execution": if args.exact { "scan" } else { "ann" },
-                "nprobe": nprobe, "candidate_limit": candidate_limit, "top_k": args.top_k,
-                "wall_ms": wall_ms, "took_ms": response.took_ms, "recall": recall, "hits": response.hits,
-                "source_root_override": args.source_root_override,
-                "ann": ann, "source_io": source_meter.snapshot(), "index_io": index_meter.snapshot(),
-                "cache": cache_stats, "call_time_sum_ms": timings.json(), "generation": response.index_generation,
-                "scan": { "rows_scanned": response.counters.rows_scanned, "row_groups_scanned": response.counters.row_groups_scanned },
-            });
-            serde_json::to_writer(&mut output, &record)?;
-            writeln!(output)?;
-            output.flush()?;
+        // Warmup runs serially before timed execution so caches populate
+        // deterministically without polluting measured samples.
+        for iteration in 0..args.warmup {
+            let query_idx = iteration % queries.len();
+            let _ = execute_one(
+                &args,
+                metric,
+                nprobe,
+                candidate_limit,
+                query_idx,
+                &queries[query_idx],
+                &source,
+                &source_store,
+                &index_store,
+                &source_limiter,
+                &index_limiter,
+                &vector_field,
+                cache.as_ref(),
+                meta.as_deref(),
+                limits,
+            )
+            .await?;
         }
+
+        let batch_started = Instant::now();
+        let outcomes = if concurrency == 1 {
+            let mut out = Vec::with_capacity(queries.len());
+            for (query_idx, query) in queries.iter().enumerate() {
+                out.push(
+                    execute_one(
+                        &args,
+                        metric,
+                        nprobe,
+                        candidate_limit,
+                        query_idx,
+                        query,
+                        &source,
+                        &source_store,
+                        &index_store,
+                        &source_limiter,
+                        &index_limiter,
+                        &vector_field,
+                        cache.as_ref(),
+                        meta.as_deref(),
+                        limits,
+                    )
+                    .await?,
+                );
+            }
+            out
+        } else {
+            let next_idx = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mut tasks = tokio::task::JoinSet::new();
+            let top_k = args.top_k;
+            let exact = args.exact;
+            let source_root_override = args.source_root_override.clone();
+            for _ in 0..concurrency {
+                let next_idx = Arc::clone(&next_idx);
+                let queries = Arc::clone(&queries);
+                let source = Arc::clone(&source);
+                let source_store = source_store.clone();
+                let index_store = index_store.clone();
+                let source_limiter = source_limiter.clone();
+                let index_limiter = index_limiter.clone();
+                let vector_field = vector_field.clone();
+                let cache = cache.clone();
+                let meta = meta.clone();
+                let source_root_override = source_root_override.clone();
+                tasks.spawn(async move {
+                    let mut worker_out = Vec::new();
+                    loop {
+                        let query_idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if query_idx >= queries.len() {
+                            break;
+                        }
+                        let res = execute_one_parts(
+                            top_k,
+                            exact,
+                            source_root_override.as_ref(),
+                            metric,
+                            nprobe,
+                            candidate_limit,
+                            query_idx,
+                            &queries[query_idx],
+                            &source,
+                            &source_store,
+                            &index_store,
+                            &source_limiter,
+                            &index_limiter,
+                            &vector_field,
+                            cache.as_ref(),
+                            meta.as_deref(),
+                            limits,
+                        )
+                        .await
+                        .map_err(|err| err.to_string())?;
+                        worker_out.push(res);
+                    }
+                    Ok::<_, String>(worker_out)
+                });
+            }
+            let mut out = Vec::with_capacity(queries.len());
+            while let Some(joined) = tasks.join_next().await {
+                let part = joined??;
+                out.extend(part);
+            }
+            out.sort_by_key(|item| item.query_idx);
+            out
+        };
+        let batch_secs = batch_started.elapsed().as_secs_f64();
+
+        let mut latency = Vec::with_capacity(outcomes.len());
+        let mut recalls = Vec::with_capacity(outcomes.len());
+        for outcome in outcomes {
+            latency.push(outcome.wall_ms);
+            recalls.extend(outcome.recall);
+            serde_json::to_writer(&mut output, &outcome.record)?;
+            writeln!(output)?;
+        }
+        output.flush()?;
+
         let mean_recall = if recalls.is_empty() {
             None
         } else {
@@ -829,9 +878,20 @@ async fn run(args: Args) -> Result<()> {
         };
         println!(
             "{}",
-            json!({ "nprobe": nprobe, "candidate_limit": candidate_limit, "queries": latency.len(), "recall": mean_recall,
-            "p50_ms": percentile(&latency, 0.50), "p95_ms": percentile(&latency, 0.95), "p99_ms": percentile(&latency, 0.99),
-            "mean_ms": latency.iter().sum::<f64>() / latency.len() as f64, "serial_qps": latency.len() as f64 * 1000.0 / latency.iter().sum::<f64>() })
+            json!({
+                "nprobe": nprobe,
+                "candidate_limit": candidate_limit,
+                "concurrency": concurrency,
+                "queries": latency.len(),
+                "recall": mean_recall,
+                "p50_ms": percentile(&latency, 0.50),
+                "p95_ms": percentile(&latency, 0.95),
+                "p99_ms": percentile(&latency, 0.99),
+                "mean_ms": latency.iter().sum::<f64>() / latency.len() as f64,
+                "serial_qps": latency.len() as f64 * 1000.0 / latency.iter().sum::<f64>(),
+                "wall_qps": latency.len() as f64 / batch_secs,
+                "batch_secs": batch_secs,
+            })
         );
     }
     if let Some(cache) = &cache {
@@ -841,6 +901,176 @@ async fn run(args: Args) -> Result<()> {
             .map_err(|err| format!("cache close failed: {err}"))?;
     }
     Ok(())
+}
+
+struct QueryOutcome {
+    query_idx: usize,
+    wall_ms: f64,
+    recall: Option<f64>,
+    record: Value,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one(
+    args: &Args,
+    metric: DistanceMetric,
+    nprobe: usize,
+    candidate_limit: usize,
+    query_idx: usize,
+    query: &Query,
+    source: &ScanSource,
+    source_store: &ObjectStore,
+    index_store: &ObjectStore,
+    source_limiter: &ByteLimiter,
+    index_limiter: &ByteLimiter,
+    vector_field: &Field,
+    cache: Option<&Arc<IndexObjectCache>>,
+    meta: Option<&IndexMeta>,
+    limits: SearchLimits,
+) -> Result<QueryOutcome> {
+    execute_one_parts(
+        args.top_k,
+        args.exact,
+        args.source_root_override.as_ref(),
+        metric,
+        nprobe,
+        candidate_limit,
+        query_idx,
+        query,
+        source,
+        source_store,
+        index_store,
+        source_limiter,
+        index_limiter,
+        vector_field,
+        cache,
+        meta,
+        limits,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_one_parts(
+    top_k: NonZeroUsize,
+    exact: bool,
+    source_root_override: Option<&PathBuf>,
+    metric: DistanceMetric,
+    nprobe: usize,
+    candidate_limit: usize,
+    query_idx: usize,
+    query: &Query,
+    source: &ScanSource,
+    source_store: &ObjectStore,
+    index_store: &ObjectStore,
+    source_limiter: &ByteLimiter,
+    index_limiter: &ByteLimiter,
+    vector_field: &Field,
+    cache: Option<&Arc<IndexObjectCache>>,
+    meta: Option<&IndexMeta>,
+    limits: SearchLimits,
+) -> Result<QueryOutcome> {
+    let request = SearchQuery {
+        vector: query.vector.clone(),
+        top_k,
+        filter: None,
+        columns: Vec::new(),
+        mode: Some(if exact {
+            SearchMode::Exact
+        } else {
+            SearchMode::Auto
+        }),
+        ann: if exact {
+            None
+        } else {
+            Some(AnnParams {
+                nprobe: NonZeroUsize::new(nprobe),
+                candidate_limit: NonZeroUsize::new(candidate_limit),
+            })
+        },
+    };
+    let source_meter = Arc::new(ReadMeter::default());
+    let index_meter = Arc::new(ReadMeter::default());
+    let timings = Arc::new(Timings::default());
+    let factory = TimedFactory {
+        inner: ParquetScannerFactory::new(
+            source_store.with_meter(Arc::clone(&source_meter)),
+            source_limiter.clone(),
+            vector_field.clone(),
+        ),
+        timings: Arc::clone(&timings),
+    };
+    let index = TimedIndex {
+        store: index_store.with_meter(Arc::clone(&index_meter)),
+        limiter: index_limiter.clone(),
+        cache: cache.cloned(),
+        timings: Arc::clone(&timings),
+    };
+    let executor = SearchExecutor::with_limits(factory, index, limits);
+    let published = if exact {
+        PublishedIndex::NotConsulted
+    } else {
+        PublishedIndex::Parsed(meta.ok_or("no published index")?)
+    };
+    let started = Instant::now();
+    let response = executor.search(source, &request, &published).await?;
+    let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if !exact && response.execution != Execution::Ann {
+        return Err(format!("ANN fell back: {:?}", response.plan_reason).into());
+    }
+    if response
+        .ann
+        .as_ref()
+        .is_some_and(|ann| ann.supplement_files != 0)
+    {
+        return Err("benchmark requires fully indexed data, found supplement scan".into());
+    }
+    if response.returned_hits != top_k.get() {
+        return Err("query returned fewer than top_k hits".into());
+    }
+    let recall = if query.neighbors.is_empty() {
+        None
+    } else {
+        let matches = query
+            .neighbors
+            .iter()
+            .take(top_k.get())
+            .filter(|id| response.hits.iter().any(|hit| &hit.id == *id))
+            .count();
+        Some(matches as f64 / top_k.get() as f64)
+    };
+    let ann = response.ann.as_ref().map(|ann| {
+        json!({
+            "probed_clusters": ann.probed_clusters, "empty_clusters": ann.empty_clusters,
+            "segments_opened": ann.segments_opened, "chunks_read": ann.chunks_read,
+            "rows_scored": ann.rows_scored, "candidates_kept": ann.candidates_kept,
+            "rerank_rows": ann.rerank_rows, "rerank_row_groups": ann.rerank_row_groups,
+            "supplement_files": ann.supplement_files,
+        })
+    });
+    let cache_stats = cache.map(|cache| {
+        let stats = cache.snapshot();
+        json!({
+            "meta_hits": stats.meta_hits, "meta_misses": stats.meta_misses,
+            "data_hits": stats.data_hits, "data_misses": stats.data_misses,
+            "fetched_bytes": stats.fetched_bytes, "stored_bytes": stats.stored_bytes,
+        })
+    });
+    let record = json!({
+        "query": query_idx, "metric": metric, "execution": if exact { "scan" } else { "ann" },
+        "nprobe": nprobe, "candidate_limit": candidate_limit, "top_k": top_k,
+        "wall_ms": wall_ms, "took_ms": response.took_ms, "recall": recall, "hits": response.hits,
+        "source_root_override": source_root_override,
+        "ann": ann, "source_io": source_meter.snapshot(), "index_io": index_meter.snapshot(),
+        "cache": cache_stats, "call_time_sum_ms": timings.json(), "generation": response.index_generation,
+        "scan": { "rows_scanned": response.counters.rows_scanned, "row_groups_scanned": response.counters.row_groups_scanned },
+    });
+    Ok(QueryOutcome {
+        query_idx,
+        wall_ms,
+        recall,
+        record,
+    })
 }
 
 fn main() -> Result<()> {

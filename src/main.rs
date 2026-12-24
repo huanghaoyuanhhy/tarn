@@ -55,6 +55,18 @@ enum Command {
         /// The mount path to build an index for, e.g. `/finance/reports`.
         #[arg(long, value_name = "MOUNT")]
         mount: String,
+        /// Number of IVF clusters to train (default 4096).
+        #[arg(long, default_value_t = 4096, value_name = "K")]
+        clusters: u32,
+        /// Target number of TIDX segments (default 16).
+        #[arg(long, default_value_t = 16, value_name = "S")]
+        segments: u32,
+        /// Optional override for the maximum sampled training rows.
+        #[arg(long, value_name = "ROWS")]
+        sample_rows: Option<usize>,
+        /// Maximum concurrent Map / Reduce stage tasks (default 1).
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        concurrency: usize,
     },
     /// Resume an existing build by its plan identity: completed stages are
     /// reused after revalidation, incomplete stages retry with fresh
@@ -70,6 +82,9 @@ enum Command {
         /// The plan identity the build reported.
         #[arg(long, value_name = "PLAN")]
         plan: String,
+        /// Maximum concurrent Map / Reduce stage tasks (default 1).
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        concurrency: usize,
     },
 }
 
@@ -100,12 +115,31 @@ async fn try_main() -> Result<bool, Box<dyn std::error::Error>> {
     let config = Config::load(&args.config).await?;
     match args.command {
         None | Some(Command::Serve) => serve(config).await.map(|()| true),
-        Some(Command::Build { mount }) => index_build::run_build(&config, &mount).await,
+        Some(Command::Build {
+            mount,
+            clusters,
+            segments,
+            sample_rows,
+            concurrency,
+        }) => {
+            index_build::run_build(
+                &config,
+                &mount,
+                index_build::CliBuildOptions {
+                    clusters,
+                    segments,
+                    sample_rows,
+                    concurrency,
+                },
+            )
+            .await
+        }
         Some(Command::Resume {
             tenant,
             index,
             plan,
-        }) => index_build::run_resume(&config, &tenant, &index, &plan).await,
+            concurrency,
+        }) => index_build::run_resume(&config, &tenant, &index, &plan, concurrency).await,
     }
 }
 
@@ -144,6 +178,14 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             cred = pc.cred.kind(),
             "storage configured"
         ),
+        tarn_core::source::SourceSpec::Gcs(pc) => info!(
+            bucket = %pc.bucket,
+            base_path = %pc.base_path,
+            endpoint = ?pc.endpoint,
+            scope = ?pc.scope,
+            cred = pc.cred.kind(),
+            "storage configured"
+        ),
         tarn_core::source::SourceSpec::Fs(fs) => {
             // The fs backend's conditional writes are only serialized within
             // this process: concurrent writers against one root can
@@ -152,8 +194,8 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
             warn!(
                 root = %fs.root,
                 "fs storage is for local testing and experience only; \
-                 production requires an S3-compatible store with atomic and \
-                 conditional writes"
+                 production requires an S3-compatible or GCS store with atomic \
+                 and conditional writes"
             );
             info!(root = %fs.root, "storage configured");
         }

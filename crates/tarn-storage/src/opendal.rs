@@ -9,28 +9,30 @@
 //!
 //! Two kinds of backends exist:
 //!
-//! - `Native` (S3 and compatible stores): the create condition runs
-//!   server-side (`If-None-Match: *`). Whether a concrete S3-compatible
-//!   vendor honors it must be verified per backend; see `design/catalog.md`
-//!   §7.
+//! - `Native` (S3-compatible stores and Google Cloud Storage): the create
+//!   condition runs server-side (`If-None-Match: *` on S3;
+//!   `ifGenerationMatch=0` on GCS). Whether a concrete S3-compatible vendor
+//!   honors it must be verified per backend; see `design/catalog.md` §7.
 //! - `Guarded` (`ram`, `fs`): the create condition is honored natively on
 //!   `ram` and in-process on `fs` under one in-process [`tokio::sync::Mutex`].
 //!   The contract is one writer process per store: two tarn processes against
 //!   one `fs` root silently lose commits, which is why `fs` is a local
-//!   testing and experience backend — production requires an
-//!   S3-compatible store with atomic and conditional writes.
+//!   testing and experience backend — production requires an S3-compatible
+//!   or GCS store with atomic and conditional writes.
 
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use bytes::Bytes;
 use opendal::BytesRange;
 use opendal::options::{ListOptions, ReadOptions, WriteOptions};
-use opendal::services::{Fs, Memory, S3};
+use opendal::services::{Fs, Gcs, Memory, S3};
 use opendal::{Error, ErrorKind, Operator, Writer};
 use tarn_core::io::ObjectReads;
-use tarn_core::source::{Credentials, SourceSpec};
+use tarn_core::source::{Credentials, GcsCredentials, GcsProviderConfig, SourceSpec};
 use tokio::sync::Mutex;
 
 #[derive(Debug, thiserror::Error)]
@@ -100,6 +102,7 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
             }
             Operator::new(builder)
         }
+        SourceSpec::Gcs(config) => build_gcs_operator(config),
         SourceSpec::Fs(config) => {
             if config.root.trim().is_empty() {
                 return Err(Error::new(ErrorKind::ConfigInvalid, "empty fs root"));
@@ -122,6 +125,68 @@ pub fn build_operator(spec: &SourceSpec) -> Result<Operator, Error> {
         }
         SourceSpec::Ram => Operator::new(Memory::default()),
     }
+}
+
+fn build_gcs_operator(config: &GcsProviderConfig) -> Result<Operator, Error> {
+    if config.bucket.trim().is_empty() || config.bucket.contains('/') {
+        return Err(Error::new(ErrorKind::ConfigInvalid, "invalid gcs bucket"));
+    }
+    let mut builder = Gcs::default().bucket(&config.bucket);
+    if !config.base_path.is_empty() {
+        builder = builder.root(&config.base_path);
+    }
+    if let Some(endpoint) = &config.endpoint {
+        if endpoint.trim().is_empty() {
+            return Err(Error::new(ErrorKind::ConfigInvalid, "empty gcs endpoint"));
+        }
+        builder = builder.endpoint(endpoint);
+    }
+    if let Some(scope) = &config.scope {
+        if scope.trim().is_empty() {
+            return Err(Error::new(ErrorKind::ConfigInvalid, "empty gcs scope"));
+        }
+        builder = builder.scope(scope);
+    }
+    match &config.cred {
+        GcsCredentials::Adc { service_account } => {
+            if let Some(sa) = service_account {
+                if sa.trim().is_empty() {
+                    return Err(Error::new(
+                        ErrorKind::ConfigInvalid,
+                        "empty gcs adc service_account",
+                    ));
+                }
+                builder = builder.service_account(sa);
+            }
+        }
+        GcsCredentials::ServiceAccount { key, key_path } => {
+            // Explicit service-account credentials must not silently fall back
+            // to ambient host/VM credentials on error.
+            builder = builder.disable_config_load().disable_vm_metadata();
+            match (key, key_path) {
+                (Some(json), None) if !json.trim().is_empty() => {
+                    let encoded = BASE64_STANDARD.encode(json.as_bytes());
+                    builder = builder.credential(&encoded);
+                }
+                (None, Some(path)) if !path.trim().is_empty() => {
+                    builder = builder.credential_path(path);
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::ConfigInvalid,
+                        "gcs service_account credentials require exactly one of non-empty key or key_path",
+                    ));
+                }
+            }
+        }
+        GcsCredentials::Anonymous => {
+            builder = builder
+                .skip_signature()
+                .disable_config_load()
+                .disable_vm_metadata();
+        }
+    }
+    Operator::new(builder)
 }
 
 /// Counts one request's object-store read traffic at this crate's boundary —
@@ -195,7 +260,7 @@ impl ObjectStore {
     /// Returns the `OpenDAL` builder error for structurally invalid config.
     pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, Error> {
         let inner = match spec {
-            SourceSpec::S3(_) => StoreInner::Native(build_operator(spec)?),
+            SourceSpec::S3(_) | SourceSpec::Gcs(_) => StoreInner::Native(build_operator(spec)?),
             SourceSpec::Fs(_) | SourceSpec::Ram => StoreInner::Guarded(GuardedStore {
                 operator: build_operator(spec)?,
                 lock: Mutex::new(()),
@@ -448,9 +513,10 @@ impl ObjectStore {
 
 /// Map an `OpenDAL` write failure onto the catalog's conflict category.
 ///
-/// S3 reports a failed `If-None-Match: *` as 412 (`ConditionNotMatch` in
-/// `OpenDAL`) or a conflicting concurrent operation as 409 (`Conflict`).
-/// Both mean the create lost its race.
+/// S3 (`If-None-Match: *`) and GCS (`ifGenerationMatch=0`) report a failed
+/// create precondition as 412 (`ConditionNotMatch` in `OpenDAL`) or a
+/// conflicting concurrent operation as 409 (`Conflict`). Both mean the
+/// create lost its race.
 fn map_write_result<T>(result: Result<T, Error>) -> Result<(), StoreError> {
     match result {
         Ok(_) => Ok(()),
@@ -829,6 +895,79 @@ mod tests {
             panic!("expected empty fs root to fail");
         };
         assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+    }
+
+    #[test]
+    fn gcs_operators_build_as_native_stores_and_reject_invalid_configs() {
+        use tarn_core::source::GcsProviderConfig;
+
+        for cred in [
+            GcsCredentials::Adc {
+                service_account: None,
+            },
+            GcsCredentials::Adc {
+                service_account: Some("bench@proj.iam.gserviceaccount.com".into()),
+            },
+            GcsCredentials::ServiceAccount {
+                key: Some(r#"{"type":"service_account","client_email":"sa@proj.iam"}"#.into()),
+                key_path: None,
+            },
+            GcsCredentials::ServiceAccount {
+                key: None,
+                key_path: Some("/tmp/does-not-exist-yet.json".into()),
+            },
+            GcsCredentials::Anonymous,
+        ] {
+            let spec = SourceSpec::Gcs(GcsProviderConfig {
+                bucket: "tarn-bench".into(),
+                base_path: "warehouse".into(),
+                endpoint: Some("http://127.0.0.1:4443".into()),
+                scope: Some("https://www.googleapis.com/auth/devstorage.read_write".into()),
+                cred,
+            });
+            let store = ObjectStore::from_source_spec(&spec).expect("valid gcs spec builds");
+            assert!(matches!(*store.inner, StoreInner::Native(_)));
+        }
+
+        let invalid_cases = [
+            GcsProviderConfig {
+                bucket: "   ".into(),
+                base_path: String::new(),
+                endpoint: None,
+                scope: None,
+                cred: GcsCredentials::Anonymous,
+            },
+            GcsProviderConfig {
+                bucket: "tarn-bench".into(),
+                base_path: String::new(),
+                endpoint: Some("  ".into()),
+                scope: None,
+                cred: GcsCredentials::Anonymous,
+            },
+            GcsProviderConfig {
+                bucket: "tarn-bench".into(),
+                base_path: String::new(),
+                endpoint: None,
+                scope: Some(String::new()),
+                cred: GcsCredentials::Anonymous,
+            },
+            GcsProviderConfig {
+                bucket: "tarn-bench".into(),
+                base_path: String::new(),
+                endpoint: None,
+                scope: None,
+                cred: GcsCredentials::ServiceAccount {
+                    key: None,
+                    key_path: None,
+                },
+            },
+        ];
+        for config in invalid_cases {
+            let Err(err) = build_operator(&SourceSpec::Gcs(config)) else {
+                panic!("expected invalid gcs config to fail");
+            };
+            assert_eq!(err.kind(), ErrorKind::ConfigInvalid);
+        }
     }
 
     #[tokio::test]

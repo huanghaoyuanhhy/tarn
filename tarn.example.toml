@@ -25,6 +25,8 @@ bind = "127.0.0.1:8080"
 # Supported providers:
 #   - "s3": S3 and S3-compatible stores supporting server-side conditional
 #           writes (`If-None-Match: *`) (AWS S3, MinIO, RustFS, OSS, R2, ...)
+#   - "gcs": Google Cloud Storage via the native GCS API (`ifGenerationMatch=0`
+#           for atomic conditional creates)
 #   - "fs": a local directory for single-process testing and local development
 #           only (conditional writes are serialized by an in-process mutex;
 #           there is no cross-process lock, so concurrent writer processes
@@ -58,6 +60,30 @@ type = "iam"
 # Public read-only datasets:
 # [storage.provider_config.cred]
 # type = "anonymous"
+
+# Google Cloud Storage (replace the s3 blocks above with):
+# [storage]
+# provider = "gcs"
+#
+# [storage.provider_config]
+# bucket = "corp-lakehouse-gcs"
+# base_path = "warehouse"
+# # endpoint = "http://127.0.0.1:4443"  # optional custom endpoint / emulator
+# # scope = "https://www.googleapis.com/auth/devstorage.read_write"
+#
+# # Pick exactly one credential type: adc / service_account / anonymous
+# [storage.provider_config.cred]
+# type = "adc"
+# # service_account = "tarn@my-project.iam.gserviceaccount.com"  # optional GCE VM metadata SA
+#
+# # Explicit service account JSON file (or inline JSON via `key`):
+# # [storage.provider_config.cred]
+# # type = "service_account"
+# # key_path = "/etc/tarn/gcs-sa.json"
+#
+# # Public read-only buckets or local emulators:
+# # [storage.provider_config.cred]
+# # type = "anonymous"
 
 # Local filesystem catalog (replace the s3 blocks above with):
 # [storage]

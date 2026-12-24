@@ -143,7 +143,7 @@ flowchart TB
         Stage["构建持久化 Staging (staging/)"]
     end
 
-    subgraph DataStore["用户数据 Source (S3 / FS / RAM)"]
+    subgraph DataStore["用户数据 Source (S3 / GCS / FS / RAM)"]
         Iceberg["Iceberg 元数据与 Manifest"]
         Parquet["Parquet 数据与 Position-Delete 文件 (HTTP Range)"]
     end
@@ -172,7 +172,7 @@ flowchart TB
 
 | 概念 | 职责 |
 | --- | --- |
-| **Source** | 独立于具体表结构管理物理存储配置（`s3` / `fs` / `ram`）、endpoint 和凭证；HTTP 响应永不回显凭证。 |
+| **Source** | 独立于具体表结构管理物理存储配置（`s3` / `gcs` / `fs` / `ram`）、endpoint 和凭证；HTTP 响应永不回显凭证。 |
 | **Mount** | 将 Source 子路径绑定到规范逻辑路径（如 `/finance/reports`），声明表格式、向量列与维度、可选 `id_column`、缓存策略，并由引擎铸造一次性 `index_id`（UUIDv7）。 |
 | **Search** | 每次请求从同一份 catalog 快照一次性完成解析，在不向执行器传递存储凭证的前提下执行向量与标量混合检索。 |
 
@@ -388,7 +388,7 @@ tarn [--config <path>] index-resume --tenant default --index <index_id> --plan <
 | 配置段 | 是否必填 | 说明 |
 | --- | --- | --- |
 | `[server]` | 可选 | HTTP 监听地址（`bind`，默认 `127.0.0.1:8080`）。 |
-| `[storage]` | 必填 | Tarn 自有对象存储（`s3` / `fs` / `ram`），字段结构与 Source API 保持一致。 |
+| `[storage]` | 必填 | Tarn 自有对象存储（`s3` / `gcs` / `fs` / `ram`），字段结构与 Source API 保持一致。 |
 | `[vault]` | 可选 | Catalog 快照静态加密信封：`noop`（默认）、`static`（AES-256-GCM）、`kms`（预留）。 |
 | `[index.cache]` | 可选 | 不可变索引产物的 Foyer 双层透传缓存（`mem` / `hybrid` / `disk_all`），省略时关闭。 |
 
