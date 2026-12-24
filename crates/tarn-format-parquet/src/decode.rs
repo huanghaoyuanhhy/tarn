@@ -695,7 +695,7 @@ fn decode_v2<T: DataType>(
     let page_rows = usize::try_from(num_rows)?;
     // V2 pages start at record boundaries. A continuation here would shift
     // the row count without declaring a new row.
-    if rep_counts.zeros != page_rows || decoded.reps[range].last().is_some_and(|rep| *rep != 0) {
+    if rep_counts.zeros != page_rows || decoded.reps[range].first().is_some_and(|rep| *rep != 0) {
         return Err(parquet::errors::ParquetError::General(format!(
             "V2 page has {} row starts, header declares {page_rows}",
             rep_counts.zeros
@@ -2143,5 +2143,76 @@ mod tests {
             &mut decoded,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn v2_list_page_checks_leading_record_boundary() {
+        use parquet::encodings::rle::RleEncoder;
+
+        let schema = SchemaDescriptor::new(Arc::new(
+            parse_message_type(
+                "message test { REQUIRED GROUP embedding (LIST) { REPEATED GROUP list { REQUIRED FLOAT element; } } }",
+            )
+            .unwrap(),
+        ));
+        let descr = schema.column(0);
+        let encode_levels = |levels: &[i16]| -> Vec<u8> {
+            let mut enc = RleEncoder::new(1, 32);
+            for &level in levels {
+                enc.put(u64::try_from(level).unwrap());
+            }
+            enc.consume()
+        };
+
+        // Valid 1-row, 2-element list page: reps = [0, 1], defs = [1, 1].
+        let rep = encode_levels(&[0, 1]);
+        let def = encode_levels(&[1, 1]);
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&rep);
+        buf.extend_from_slice(&def);
+        buf.extend_from_slice(&1.0_f32.to_le_bytes());
+        buf.extend_from_slice(&2.0_f32.to_le_bytes());
+        let mut decoded = DecodedChunk::<parquet::data_type::FloatType>::default();
+        decode_v2(
+            &descr,
+            None,
+            V2Page {
+                buf: Bytes::from(buf),
+                num_values: 2,
+                encoding: Encoding::PLAIN,
+                num_nulls: 0,
+                num_rows: 1,
+                def_len: u32::try_from(def.len()).unwrap(),
+                rep_len: u32::try_from(rep.len()).unwrap(),
+            },
+            &mut decoded,
+        )
+        .unwrap();
+        assert_eq!(decoded.values, [1.0, 2.0]);
+        assert_eq!(decoded.reps, [0, 1]);
+
+        // Continuation page starting mid-record (reps = [1, 0]) must be rejected.
+        let bad_rep = encode_levels(&[1, 0]);
+        let mut bad_buf = Vec::new();
+        bad_buf.extend_from_slice(&bad_rep);
+        bad_buf.extend_from_slice(&def);
+        bad_buf.extend_from_slice(&3.0_f32.to_le_bytes());
+        bad_buf.extend_from_slice(&4.0_f32.to_le_bytes());
+        let err = decode_v2(
+            &descr,
+            None,
+            V2Page {
+                buf: Bytes::from(bad_buf),
+                num_values: 2,
+                encoding: Encoding::PLAIN,
+                num_nulls: 0,
+                num_rows: 1,
+                def_len: u32::try_from(def.len()).unwrap(),
+                rep_len: u32::try_from(bad_rep.len()).unwrap(),
+            },
+            &mut decoded,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("row starts"), "{err}");
     }
 }
