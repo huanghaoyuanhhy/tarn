@@ -35,6 +35,7 @@ use tarn_index::tidx::verify::parse_tail;
 use tarn_index::training::{Training, TrainingLimits};
 use uuid::Uuid;
 
+use crate::ann_cache::{AnnMetaCache, SegmentCacheKey, TrainingCacheKey};
 use crate::error::{ScanError, SearchError};
 use crate::plan::FileRef;
 use crate::source::ScanSource;
@@ -486,6 +487,78 @@ pub(crate) struct SegmentJob {
 /// against: the meta's `(uri, object_identity)` pairs for this segment.
 type ReferencedFiles = Arc<BTreeMap<String, String>>;
 
+/// Load and validate one segment's directory catalog, serving from `cache`
+/// when present. Missing or corrupt segments are never inserted.
+async fn load_segment_catalog<I: IndexSource>(
+    index_source: &I,
+    job: &SegmentJob,
+    expected: &SegmentIdentity,
+    cache: Option<&AnnMetaCache>,
+) -> Result<Arc<SegmentCatalog>, String> {
+    let cache_key = SegmentCacheKey {
+        index_generation: expected.index_generation.as_uuid(),
+        segment_id: job.segment_id,
+        object_key: job.object_key.clone(),
+        file_len: job.file_len,
+    };
+    if let Some(cached) = cache.and_then(|cache| cache.get_segment(&cache_key)) {
+        return Ok(cached);
+    }
+
+    let key = &job.object_key;
+    // The tail anchors and the footer catalog, bounded and identity-bound
+    // (TIDX design §3.5). The object length comes from the validated meta,
+    // so no HEAD is needed.
+    let trailer = index_source
+        .read_range(
+            key,
+            job.file_len - tarn_index::tidx::TRAILER_LEN,
+            job.file_len,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    let tail = parse_tail(&trailer, Some(job.file_len)).map_err(|err| err.to_string())?;
+    let footer = index_source
+        .read_range(
+            key,
+            tail.footer_offset,
+            tail.footer_offset + tail.footer_len,
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+    let envelope = bounded::parse_envelope(&trailer, job.file_len, &footer, expected)
+        .map_err(|err| err.to_string())?;
+    // The four routing sections, fetched as bounded ranges. A section the
+    // catalog omits is a fault — all four are required for this release.
+    let mut sections = BTreeMap::new();
+    for kind in SegmentCatalog::QUERY_SECTION_KINDS {
+        let entry = envelope
+            .sections
+            .iter()
+            .find(|entry| entry.kind_code == kind.code())
+            .ok_or_else(|| format!("segment {} lacks section kind {}", job.ordinal, kind.code()))?;
+        let end = entry
+            .offset
+            .checked_add(entry.stored_len)
+            .ok_or_else(|| format!("section {} overflows the object", kind.code()))?;
+        let bytes = index_source
+            .read_range(key, entry.offset, end)
+            .await
+            .map_err(|err| err.to_string())?;
+        // The routing sections are small; the catalog decodes from owned
+        // buffers, so the shared cache bytes are copied per section here.
+        sections.insert(kind.code(), bytes.to_vec());
+    }
+    let catalog = Arc::new(
+        SegmentCatalog::open(&envelope, &sections, ReadLimits::default())
+            .map_err(|err| err.to_string())?,
+    );
+    if let Some(cache) = cache {
+        cache.insert_segment(cache_key, Arc::clone(&catalog));
+    }
+    Ok(catalog)
+}
+
 /// Score one segment's selected clusters against the bounded reader.
 /// Every failure is an index fault (search design §14.3): the caller falls
 /// back to a full snapshot scan.
@@ -504,6 +577,7 @@ pub(crate) async fn score_segment<I: IndexSource>(
     uri_to_idx: &BTreeMap<String, usize>,
     candidate_limit: usize,
     limits: &ReadLimits,
+    meta_cache: Option<&AnnMetaCache>,
 ) -> Result<(Vec<AnnCandidate>, SegmentProgress), String> {
     let key = &job.object_key;
     let read_range = |start: u64, end: u64| {
@@ -511,55 +585,7 @@ pub(crate) async fn score_segment<I: IndexSource>(
         async move { index_source.read_range(&key, start, end).await }
     };
 
-    // The tail anchors and the footer catalog, bounded and identity-bound
-    // (TIDX design §3.5). The object length comes from the validated meta,
-    // so no HEAD is needed.
-    let trailer = index_source
-        .read_range(
-            key,
-            job.file_len - tarn_index::tidx::TRAILER_LEN,
-            job.file_len,
-        )
-        .await
-        .map_err(|err| err.to_string())?;
-    let footer = {
-        let tail = parse_tail(&trailer, Some(job.file_len)).map_err(|err| err.to_string())?;
-        let bytes = index_source
-            .read_range(
-                key,
-                tail.footer_offset,
-                tail.footer_offset + tail.footer_len,
-            )
-            .await
-            .map_err(|err| err.to_string())?;
-        bounded::parse_envelope(&trailer, job.file_len, &bytes, expected)
-            .map_err(|err| err.to_string())?;
-        bytes
-    };
-    // The four routing sections, fetched as bounded ranges. A section the
-    // catalog omits is a fault — all four are required for this release.
-    let envelope = bounded::parse_envelope(&trailer, job.file_len, &footer, expected)
-        .map_err(|err| err.to_string())?;
-    let mut sections = BTreeMap::new();
-    for kind in SegmentCatalog::QUERY_SECTION_KINDS {
-        let entry = envelope
-            .sections
-            .iter()
-            .find(|entry| entry.kind_code == kind.code())
-            .ok_or_else(|| format!("segment {} lacks section kind {}", job.ordinal, kind.code()))?;
-        let end = entry
-            .offset
-            .checked_add(entry.stored_len)
-            .ok_or_else(|| format!("section {} overflows the object", kind.code()))?;
-        let bytes = read_range(entry.offset, end)
-            .await
-            .map_err(|err| err.to_string())?;
-        // The routing sections are small; the catalog decodes from owned
-        // buffers, so the shared cache bytes are copied per section here.
-        sections.insert(kind.code(), bytes.to_vec());
-    }
-    let directory = SegmentCatalog::open(&envelope, &sections, ReadLimits::default())
-        .map_err(|err| err.to_string())?;
+    let directory = load_segment_catalog(index_source, job, expected, meta_cache).await?;
 
     // The segment's local configuration must bind to the frozen shared
     // parameters — never a retrained or independently routed copy (search
@@ -717,31 +743,52 @@ pub(crate) async fn score_segment<I: IndexSource>(
 /// Load and validate the shared training artifact the generation names
 /// (search design §14.2): identity, length, checksum, field, dimension,
 /// metric, normalization and cluster count must all match the validated
-/// meta and the request's fixed view.
+/// meta and the request's fixed view. When `meta_cache` holds the already
+/// verified artifact, the byte read and CRC/parse are skipped while the
+/// binding checks still run.
 pub(crate) async fn load_training<I: IndexSource>(
     index_source: &I,
     index: &ValidatedIndex,
     source: &ScanSource,
+    meta_cache: Option<&AnnMetaCache>,
 ) -> Result<Arc<Training>, String> {
-    let bytes = index_source
-        .read(&index.training.object_key)
-        .await
-        .map_err(|err| err.to_string())?;
-    let expected_len = index.training.file_len;
-    if u64::try_from(bytes.len()).map_err(|_| "training artifact length overflow".to_owned())?
-        != expected_len
+    let cache_key = TrainingCacheKey {
+        index_generation: index.generation.clone(),
+        training_id: index.training.training_id,
+        object_key: index.training.object_key.clone(),
+        file_len: index.training.file_len,
+        crc32c: index.training.crc32c,
+    };
+    let (training, from_cache) = if let Some(cached) =
+        meta_cache.and_then(|cache| cache.get_training(&cache_key))
     {
-        return Err(format!(
-            "training artifact is {} bytes, the meta pins {expected_len}",
-            bytes.len()
-        ));
-    }
-    let training =
-        Training::read(&bytes, &TrainingLimits::default()).map_err(|err| err.to_string())?;
-    // The meta descriptor's crc32c binds the artifact's bytes to the
-    // published record; `Training::read` has already verified the same
-    // value against the trailer.
-    let crc = tarn_index::crc32c::crc32c(&bytes);
+        (cached, true)
+    } else {
+        let bytes = index_source
+            .read(&index.training.object_key)
+            .await
+            .map_err(|err| err.to_string())?;
+        let expected_len = index.training.file_len;
+        if u64::try_from(bytes.len()).map_err(|_| "training artifact length overflow".to_owned())?
+            != expected_len
+        {
+            return Err(format!(
+                "training artifact is {} bytes, the meta pins {expected_len}",
+                bytes.len()
+            ));
+        }
+        let training =
+            Training::read(&bytes, &TrainingLimits::default()).map_err(|err| err.to_string())?;
+        // The meta descriptor's crc32c binds the artifact's bytes to the
+        // published record; `Training::read` has already verified the same
+        // value against the trailer.
+        let crc = tarn_index::crc32c::crc32c(&bytes);
+        if crc != index.training.crc32c {
+            return Err("training artifact disagrees on training crc".to_owned());
+        }
+        (Arc::new(training), false)
+    };
+
     let generation = Uuid::parse_str(&index.generation)
         .map_err(|_| "index generation is not a UUID".to_owned())?;
     let metric = index_metric(source.spec.vector_schema.metric);
@@ -758,7 +805,6 @@ pub(crate) async fn load_training<I: IndexSource>(
             "training id",
             training.training_id().as_uuid() == index.training.training_id,
         ),
-        ("training crc", crc == index.training.crc32c),
         (
             "vector field id",
             training.vector_field_id() == index.vector_field_id,
@@ -779,7 +825,10 @@ pub(crate) async fn load_training<I: IndexSource>(
             return Err(format!("training artifact disagrees on {name}"));
         }
     }
-    Ok(Arc::new(training))
+    if !from_cache && let Some(cache) = meta_cache {
+        cache.insert_training(cache_key, Arc::clone(&training));
+    }
+    Ok(training)
 }
 
 /// Select the globally probed clusters (search design §14.2): L2

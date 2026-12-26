@@ -230,6 +230,8 @@ impl ReadMeter {
     }
 }
 
+static NEXT_STORE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Object storage for catalog metadata with conditional-write semantics.
 ///
 /// Cheaply cloneable: clones share one backend and one write guard, so a
@@ -241,7 +243,12 @@ pub struct ObjectStore {
     meter: Option<Arc<ReadMeter>>,
 }
 
-enum StoreInner {
+struct StoreInner {
+    id: u64,
+    backend: StoreBackend,
+}
+
+enum StoreBackend {
     Native(Operator),
     Guarded(GuardedStore),
 }
@@ -259,17 +266,30 @@ impl ObjectStore {
     /// # Errors
     /// Returns the `OpenDAL` builder error for structurally invalid config.
     pub fn from_source_spec(spec: &SourceSpec) -> Result<Self, Error> {
-        let inner = match spec {
-            SourceSpec::S3(_) | SourceSpec::Gcs(_) => StoreInner::Native(build_operator(spec)?),
-            SourceSpec::Fs(_) | SourceSpec::Ram => StoreInner::Guarded(GuardedStore {
+        let backend = match spec {
+            SourceSpec::S3(_) | SourceSpec::Gcs(_) => StoreBackend::Native(build_operator(spec)?),
+            SourceSpec::Fs(_) | SourceSpec::Ram => StoreBackend::Guarded(GuardedStore {
                 operator: build_operator(spec)?,
                 lock: Mutex::new(()),
             }),
         };
         Ok(Self {
-            inner: Arc::new(inner),
+            inner: Arc::new(StoreInner {
+                id: NEXT_STORE_ID.fetch_add(1, Ordering::Relaxed),
+                backend,
+            }),
             meter: None,
         })
+    }
+
+    /// Process-local identity of the underlying store backend. Clones and
+    /// metered handles share one id, while independently built stores
+    /// (distinct `SourceSpec`s or separate `ram` instances) receive distinct
+    /// ids so metadata caches keyed by `(store.id(), key)` never collide
+    /// across sources or tests.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.inner.id
     }
 
     /// A handle sharing this store's backend whose reads count into `meter`.
@@ -288,10 +308,9 @@ impl ObjectStore {
     }
 
     fn operator(&self) -> &Operator {
-        match &*self.inner {
-            StoreInner::Native(operator) | StoreInner::Guarded(GuardedStore { operator, .. }) => {
-                operator
-            }
+        match &self.inner.backend {
+            StoreBackend::Native(operator)
+            | StoreBackend::Guarded(GuardedStore { operator, .. }) => operator,
         }
     }
 
@@ -429,9 +448,9 @@ impl ObjectStore {
         // every other guarded write; the condition itself stays with the
         // backend, which honors it atomically on `ram` and on `fs` within the
         // one-writer-process contract (module docs).
-        let _guard = match &*self.inner {
-            StoreInner::Native(_) => None,
-            StoreInner::Guarded(GuardedStore { lock, .. }) => Some(lock.lock().await),
+        let _guard = match &self.inner.backend {
+            StoreBackend::Native(_) => None,
+            StoreBackend::Guarded(GuardedStore { lock, .. }) => Some(lock.lock().await),
         };
         let options = WriteOptions {
             if_not_exists: true,
@@ -470,8 +489,8 @@ impl ObjectStore {
         chunk_bytes: usize,
         concurrent: usize,
     ) -> Result<ObjectStreamWriter<'a>, StoreError> {
-        match &*self.inner {
-            StoreInner::Native(operator) => {
+        match &self.inner.backend {
+            StoreBackend::Native(operator) => {
                 let writer = operator
                     .writer_with(key)
                     .if_not_exists(true)
@@ -485,7 +504,7 @@ impl ObjectStore {
                     _guard: None,
                 })
             }
-            StoreInner::Guarded(GuardedStore { operator, lock }) => {
+            StoreBackend::Guarded(GuardedStore { operator, lock }) => {
                 let guard = lock.lock().await;
                 // The memory backend defers the create condition to `close`,
                 // so pre-check existence to fail the call eagerly. Only an
@@ -926,7 +945,7 @@ mod tests {
                 cred,
             });
             let store = ObjectStore::from_source_spec(&spec).expect("valid gcs spec builds");
-            assert!(matches!(*store.inner, StoreInner::Native(_)));
+            assert!(matches!(store.inner.backend, StoreBackend::Native(_)));
         }
 
         let invalid_cases = [
@@ -1008,5 +1027,18 @@ mod tests {
             store.read_plain("data/blob").await.unwrap().as_deref(),
             Some(b"atomic payload".as_slice())
         );
+    }
+
+    #[test]
+    fn store_ids_persist_across_clones_and_meters_and_differ_across_stores() {
+        let first = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+        let second = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+
+        assert_eq!(first.id(), first.clone().id());
+        assert_eq!(
+            first.id(),
+            first.with_meter(Arc::new(ReadMeter::default())).id()
+        );
+        assert_ne!(first.id(), second.id());
     }
 }

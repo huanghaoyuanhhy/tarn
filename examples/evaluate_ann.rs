@@ -37,7 +37,7 @@ use tarn_core::source::{
     FsProviderConfig, GcsCredentials, GcsProviderConfig, SourceName, SourceSpec,
 };
 use tarn_format_iceberg::TableSnapshot;
-use tarn_format_parquet::{ParquetFileScanner, ParquetScannerFactory};
+use tarn_format_parquet::{ParquetFileScanner, ParquetMetaCache, ParquetScannerFactory};
 use tarn_index::meta::{
     IndexMeta, index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
 };
@@ -48,8 +48,9 @@ use tarn_index_build::{
 use tarn_query::batch::VectorRows;
 use tarn_query::scan::FileLayout;
 use tarn_query::{
-    ByteLimiter, Execution, FileScanner, FileScannerFactory, IndexSource, ProjectionBatch,
-    PublishedIndex, RowBatch, ScanColumns, ScanError, ScanSource, SearchExecutor, SearchLimits,
+    AnnMetaCache, ByteLimiter, Execution, FileScanner, FileScannerFactory, IndexSource,
+    ProjectionBatch, PublishedIndex, RowBatch, ScanColumns, ScanError, ScanSource, SearchExecutor,
+    SearchLimits,
 };
 use tarn_storage::cache::{
     CacheEngine, CacheError, CacheLayout, IndexCacheConfig, IndexObjectCache,
@@ -144,6 +145,10 @@ struct Args {
     /// Concurrent in-flight queries for throughput benchmarking (1 = serial).
     #[arg(long, default_value = "1")]
     concurrency: NonZeroUsize,
+    /// Disable the process-wide Parquet and ANN metadata caches (for A/B
+    /// comparison against the uncached path).
+    #[arg(long)]
+    no_meta_cache: bool,
 }
 
 #[derive(Deserialize)]
@@ -733,6 +738,8 @@ async fn run(args: Args) -> Result<()> {
         .clone();
     let source_limiter = ByteLimiter::new(limits.inflight_bytes);
     let index_limiter = ByteLimiter::new(limits.inflight_bytes);
+    let parquet_meta_cache = (!args.no_meta_cache).then(ParquetMetaCache::new);
+    let ann_meta_cache = (!args.no_meta_cache).then(AnnMetaCache::new);
     let configs: Vec<(usize, usize)> = if args.exact {
         vec![(0, 0)]
     } else {
@@ -768,6 +775,8 @@ async fn run(args: Args) -> Result<()> {
                 &index_limiter,
                 &vector_field,
                 cache.as_ref(),
+                parquet_meta_cache.as_ref(),
+                ann_meta_cache.as_ref(),
                 meta.as_deref(),
                 limits,
             )
@@ -793,6 +802,8 @@ async fn run(args: Args) -> Result<()> {
                         &index_limiter,
                         &vector_field,
                         cache.as_ref(),
+                        parquet_meta_cache.as_ref(),
+                        ann_meta_cache.as_ref(),
                         meta.as_deref(),
                         limits,
                     )
@@ -816,6 +827,8 @@ async fn run(args: Args) -> Result<()> {
                 let index_limiter = index_limiter.clone();
                 let vector_field = vector_field.clone();
                 let cache = cache.clone();
+                let parquet_meta_cache = parquet_meta_cache.clone();
+                let ann_meta_cache = ann_meta_cache.clone();
                 let meta = meta.clone();
                 let source_root_override = source_root_override.clone();
                 tasks.spawn(async move {
@@ -841,6 +854,8 @@ async fn run(args: Args) -> Result<()> {
                             &index_limiter,
                             &vector_field,
                             cache.as_ref(),
+                            parquet_meta_cache.as_ref(),
+                            ann_meta_cache.as_ref(),
                             meta.as_deref(),
                             limits,
                         )
@@ -925,6 +940,8 @@ async fn execute_one(
     index_limiter: &ByteLimiter,
     vector_field: &Field,
     cache: Option<&Arc<IndexObjectCache>>,
+    parquet_meta_cache: Option<&ParquetMetaCache>,
+    ann_meta_cache: Option<&AnnMetaCache>,
     meta: Option<&IndexMeta>,
     limits: SearchLimits,
 ) -> Result<QueryOutcome> {
@@ -944,6 +961,8 @@ async fn execute_one(
         index_limiter,
         vector_field,
         cache,
+        parquet_meta_cache,
+        ann_meta_cache,
         meta,
         limits,
     )
@@ -967,6 +986,8 @@ async fn execute_one_parts(
     index_limiter: &ByteLimiter,
     vector_field: &Field,
     cache: Option<&Arc<IndexObjectCache>>,
+    parquet_meta_cache: Option<&ParquetMetaCache>,
+    ann_meta_cache: Option<&AnnMetaCache>,
     meta: Option<&IndexMeta>,
     limits: SearchLimits,
 ) -> Result<QueryOutcome> {
@@ -992,12 +1013,20 @@ async fn execute_one_parts(
     let source_meter = Arc::new(ReadMeter::default());
     let index_meter = Arc::new(ReadMeter::default());
     let timings = Arc::new(Timings::default());
-    let factory = TimedFactory {
-        inner: ParquetScannerFactory::new(
-            source_store.with_meter(Arc::clone(&source_meter)),
+    let metered_source = source_store.with_meter(Arc::clone(&source_meter));
+    let inner_factory = match parquet_meta_cache {
+        Some(meta_cache) => ParquetScannerFactory::with_meta_cache(
+            metered_source,
             source_limiter.clone(),
             vector_field.clone(),
+            meta_cache.clone(),
         ),
+        None => {
+            ParquetScannerFactory::new(metered_source, source_limiter.clone(), vector_field.clone())
+        }
+    };
+    let factory = TimedFactory {
+        inner: inner_factory,
         timings: Arc::clone(&timings),
     };
     let index = TimedIndex {
@@ -1006,7 +1035,10 @@ async fn execute_one_parts(
         cache: cache.cloned(),
         timings: Arc::clone(&timings),
     };
-    let executor = SearchExecutor::with_limits(factory, index, limits);
+    let mut executor = SearchExecutor::with_limits(factory, index, limits);
+    if let Some(meta_cache) = ann_meta_cache {
+        executor = executor.with_ann_meta_cache(meta_cache.clone());
+    }
     let published = if exact {
         PublishedIndex::NotConsulted
     } else {

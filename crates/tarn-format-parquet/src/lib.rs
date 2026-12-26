@@ -23,10 +23,13 @@
 
 mod decode;
 mod footer;
+pub mod meta_cache;
 mod page_index;
 
 #[cfg(feature = "test-fixtures")]
 pub mod fixtures;
+
+pub use meta_cache::ParquetMetaCache;
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -41,6 +44,8 @@ use tarn_query::batch::{
 use tarn_query::error::ScanError;
 use tarn_query::scan::{ByteLimiter, FileLayout, FileScanner, RowGroupLayout};
 use tarn_storage::opendal::ObjectStore;
+
+use meta_cache::{CachedFooter, CachedOffsetIndex};
 
 /// The two columns of an Iceberg position-delete file (Iceberg v2 spec).
 const POSITION_DELETE_FILE_PATH: &str = "file_path";
@@ -75,11 +80,13 @@ pub(crate) async fn read_span(
 }
 
 /// Builds [`ParquetFileScanner`]s for one resolved view: the view's object
-/// store plus the vector field the mount declares.
+/// store plus the vector field the mount declares, optionally sharing a
+/// process-wide [`ParquetMetaCache`] for immutable footers and offset indexes.
 pub struct ParquetScannerFactory {
     store: ObjectStore,
     limiter: ByteLimiter,
     vector: Field,
+    meta_cache: Option<ParquetMetaCache>,
 }
 
 impl ParquetScannerFactory {
@@ -89,6 +96,24 @@ impl ParquetScannerFactory {
             store,
             limiter,
             vector,
+            meta_cache: None,
+        }
+    }
+
+    /// Build a scanner factory sharing `meta_cache` across all opened
+    /// scanners and requests.
+    #[must_use]
+    pub fn with_meta_cache(
+        store: ObjectStore,
+        limiter: ByteLimiter,
+        vector: Field,
+        meta_cache: ParquetMetaCache,
+    ) -> Self {
+        Self {
+            store,
+            limiter,
+            vector,
+            meta_cache: Some(meta_cache),
         }
     }
 
@@ -98,6 +123,7 @@ impl ParquetScannerFactory {
             limiter: self.limiter.clone(),
             vector: self.vector.clone(),
             key: key.to_owned(),
+            meta_cache: self.meta_cache.clone(),
             resolved: None,
             page_index: PageIndex::Unread,
             vector_buffers: decode::VectorDecodeBuffers::default(),
@@ -118,9 +144,9 @@ impl tarn_query::scan::FileScannerFactory for ParquetScannerFactory {
     ) -> Result<Vec<PositionDelete>, ScanError> {
         let key = file.path.as_str();
         let mut scanner = self.scanner_for(key);
-        let (metadata, _) = scanner.prepare().await?;
+        let footer = scanner.prepare().await?;
         let mut entries = Vec::new();
-        for row_group in 0..metadata.num_row_groups() {
+        for row_group in 0..footer.metadata.num_row_groups() {
             let columns = scanner
                 .named_scalars(row_group, &[POSITION_DELETE_FILE_PATH, POSITION_DELETE_POS])
                 .await?;
@@ -191,7 +217,8 @@ pub struct ParquetFileScanner {
     limiter: ByteLimiter,
     vector: Field,
     key: String,
-    resolved: Option<(Arc<ParquetMetaData>, Arc<ColumnIndex>)>,
+    meta_cache: Option<ParquetMetaCache>,
+    resolved: Option<Arc<CachedFooter>>,
     page_index: PageIndex,
     vector_buffers: decode::VectorDecodeBuffers,
 }
@@ -213,7 +240,7 @@ enum PageIndex {
 /// footer's schema; Tarn refuses files without them rather than guessing
 /// identities from names, which schema evolution invalidates.
 #[derive(Debug, Default)]
-struct ColumnIndex {
+pub(crate) struct ColumnIndex {
     /// Field id → the top-level scalar leaf's ordinal in the file's column
     /// list (row groups list their columns in the same order).
     scalars: BTreeMap<FieldId, usize>,
@@ -234,17 +261,31 @@ struct ListLeaf {
 }
 
 impl ParquetFileScanner {
-    /// The cached Parquet metadata and field-id index, loading the footer and
-    /// building the index on first use.
-    async fn prepare(&mut self) -> Result<(Arc<ParquetMetaData>, Arc<ColumnIndex>), ScanError> {
+    /// The cached Parquet metadata, field-id index and row-group layout,
+    /// consulting the shared [`ParquetMetaCache`] before fetching the footer.
+    async fn prepare(&mut self) -> Result<Arc<CachedFooter>, ScanError> {
         if let Some(resolved) = &self.resolved {
-            let (metadata, index) = resolved;
-            return Ok((Arc::clone(metadata), Arc::clone(index)));
+            return Ok(Arc::clone(resolved));
+        }
+        if let Some(cache) = &self.meta_cache
+            && let Some(cached) = cache.get_footer(self.store.id(), &self.key)
+        {
+            self.resolved = Some(Arc::clone(&cached));
+            return Ok(cached);
         }
         let metadata = Arc::new(footer::read_footer(&self.store, &self.key).await?);
-        let index = Arc::new(build_index(&metadata, &self.key)?);
-        self.resolved = Some((Arc::clone(&metadata), Arc::clone(&index)));
-        Ok((metadata, index))
+        let columns = Arc::new(build_index(&metadata, &self.key)?);
+        let layout = build_layout(&metadata, &self.key)?;
+        let cached = Arc::new(CachedFooter {
+            metadata,
+            columns,
+            layout,
+        });
+        if let Some(cache) = &self.meta_cache {
+            cache.insert_footer(self.store.id(), &self.key, Arc::clone(&cached));
+        }
+        self.resolved = Some(Arc::clone(&cached));
+        Ok(cached)
     }
 
     /// One column chunk as in-memory bytes, bounded by the byte limiter.
@@ -260,14 +301,39 @@ impl ParquetFileScanner {
             PageIndex::Absent => return Ok(None),
             PageIndex::Unread => {}
         }
-        let (metadata, _) = self.prepare().await?;
+        if let Some(cache) = &self.meta_cache
+            && let Some(cached) = cache.get_offset_index(self.store.id(), &self.key)
+        {
+            return match cached {
+                CachedOffsetIndex::Absent => {
+                    self.page_index = PageIndex::Absent;
+                    Ok(None)
+                }
+                CachedOffsetIndex::Present(index) => {
+                    self.page_index = PageIndex::Present(Arc::clone(&index));
+                    Ok(Some(index))
+                }
+            };
+        }
+        let footer = self.prepare().await?;
         let Some(index) =
-            page_index::read_offset_index(&self.store, &self.limiter, &self.key, &metadata).await?
+            page_index::read_offset_index(&self.store, &self.limiter, &self.key, &footer.metadata)
+                .await?
         else {
+            if let Some(cache) = &self.meta_cache {
+                cache.insert_offset_index(self.store.id(), &self.key, CachedOffsetIndex::Absent);
+            }
             self.page_index = PageIndex::Absent;
             return Ok(None);
         };
         let index = Arc::new(index);
+        if let Some(cache) = &self.meta_cache {
+            cache.insert_offset_index(
+                self.store.id(),
+                &self.key,
+                CachedOffsetIndex::Present(Arc::clone(&index)),
+            );
+        }
         self.page_index = PageIndex::Present(Arc::clone(&index));
         Ok(Some(index))
     }
@@ -307,7 +373,8 @@ impl ParquetFileScanner {
         row_group: usize,
         names: &[&str],
     ) -> Result<BTreeMap<String, ScalarColumn>, ScanError> {
-        let (metadata, _) = self.prepare().await?;
+        let footer = self.prepare().await?;
+        let metadata = &footer.metadata;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -315,7 +382,7 @@ impl ParquetFileScanner {
                 key: self.key.clone(),
                 detail: format!("row group {row_group} out of range"),
             })?;
-        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let group = self.group_range(metadata, row_group, rg.num_rows())?;
         let mut columns = BTreeMap::new();
         for name in names {
             let column = decode::decode_named_scalar_column(self, rg, name).await?;
@@ -327,15 +394,8 @@ impl ParquetFileScanner {
 
 impl FileScanner for ParquetFileScanner {
     async fn metadata(&mut self) -> Result<FileLayout, ScanError> {
-        let (metadata, _) = self.prepare().await?;
-        let mut row_groups = Vec::with_capacity(metadata.num_row_groups());
-        for rg in metadata.row_groups() {
-            row_groups.push(RowGroupLayout {
-                num_rows: row_count(&self.key, rg.num_rows())?,
-                statistics: footer::row_group_statistics(rg),
-            });
-        }
-        Ok(FileLayout { row_groups })
+        let footer = self.prepare().await?;
+        Ok(footer.layout.clone())
     }
 
     async fn scan_batch(
@@ -344,7 +404,9 @@ impl FileScanner for ParquetFileScanner {
         rows: Range<usize>,
         columns: &ScanColumns,
     ) -> Result<RowBatch, ScanError> {
-        let (metadata, index) = self.prepare().await?;
+        let footer = self.prepare().await?;
+        let metadata = &footer.metadata;
+        let index = &footer.columns;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -352,7 +414,7 @@ impl FileScanner for ParquetFileScanner {
                 key: self.key.clone(),
                 detail: format!("row group {row_group} out of range"),
             })?;
-        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let group = self.group_range(metadata, row_group, rg.num_rows())?;
         if rows.start < group.start || rows.end > group.end || rows.end < rows.start {
             return Err(ScanError::Corrupt {
                 key: self.key.clone(),
@@ -371,13 +433,13 @@ impl FileScanner for ParquetFileScanner {
         if columns.vector {
             let mut buffers = std::mem::take(&mut self.vector_buffers);
             let decoded =
-                decode::decode_vector_column(self, rg, &index, &self.vector, &mut buffers).await;
+                decode::decode_vector_column(self, rg, index, &self.vector, &mut buffers).await;
             self.vector_buffers = buffers;
             let vector = decoded?;
             batch.vector = decode::slice_vector(vector, rows.start - group.start, &rows);
         }
         for field in &columns.scalars {
-            let column = decode::decode_scalar_column(self, rg, &index, field).await?;
+            let column = decode::decode_scalar_column(self, rg, index, field).await?;
             batch.scalars.push(decode::slice_scalar(
                 column,
                 rows.start - group.start,
@@ -405,7 +467,9 @@ impl FileScanner for ParquetFileScanner {
         row_group: usize,
         rows: &[usize],
     ) -> Result<tarn_query::batch::VectorRows, ScanError> {
-        let (metadata, index) = self.prepare().await?;
+        let footer = self.prepare().await?;
+        let metadata = &footer.metadata;
+        let index = &footer.columns;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -413,7 +477,7 @@ impl FileScanner for ParquetFileScanner {
                 key: self.key.clone(),
                 detail: format!("row group {row_group} out of range"),
             })?;
-        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let group = self.group_range(metadata, row_group, rg.num_rows())?;
         let group_rows = group.end - group.start;
         // Rows arrive as sorted, deduped locators; the returned rows mirror
         // them so every vector lines up with its row id.
@@ -443,7 +507,7 @@ impl FileScanner for ParquetFileScanner {
         }
         let mut buffers = std::mem::take(&mut self.vector_buffers);
         let decoded =
-            decode::decode_vector_column(self, rg, &index, &self.vector, &mut buffers).await;
+            decode::decode_vector_column(self, rg, index, &self.vector, &mut buffers).await;
         self.vector_buffers = buffers;
         let vector = decoded?;
         // Validate every requested row against the decoded column before
@@ -486,7 +550,9 @@ impl FileScanner for ParquetFileScanner {
         rows: &[usize],
         fields: &[Field],
     ) -> Result<ProjectionBatch, ScanError> {
-        let (metadata, index) = self.prepare().await?;
+        let footer = self.prepare().await?;
+        let metadata = &footer.metadata;
+        let index = &footer.columns;
         let rg = metadata
             .row_groups()
             .get(row_group)
@@ -494,7 +560,7 @@ impl FileScanner for ParquetFileScanner {
                 key: self.key.clone(),
                 detail: format!("row group {row_group} out of range"),
             })?;
-        let group = self.group_range(&metadata, row_group, rg.num_rows())?;
+        let group = self.group_range(metadata, row_group, rg.num_rows())?;
         let group_rows = group.end - group.start;
         // Rows come back sorted ascending (the projection passes sorted,
         // deduped locators); values align with them.
@@ -532,7 +598,7 @@ impl FileScanner for ParquetFileScanner {
                 self,
                 row_group,
                 rg,
-                &index,
+                index,
                 field,
                 offsets.as_deref(),
                 &local_rows,
@@ -617,6 +683,19 @@ pub async fn vector_sample_layout(
         });
     }
     Ok(groups)
+}
+
+/// Convert the footer's row-group metadata and scalar bounds into the
+/// query layer's [`FileLayout`] once per cached footer.
+fn build_layout(metadata: &ParquetMetaData, key: &str) -> Result<FileLayout, ScanError> {
+    let mut row_groups = Vec::with_capacity(metadata.num_row_groups());
+    for rg in metadata.row_groups() {
+        row_groups.push(RowGroupLayout {
+            num_rows: row_count(key, rg.num_rows())?,
+            statistics: footer::row_group_statistics(rg),
+        });
+    }
+    Ok(FileLayout { row_groups })
 }
 
 /// Resolve the file's columns by the field ids its footer embeds.

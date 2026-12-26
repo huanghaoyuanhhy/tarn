@@ -110,12 +110,12 @@ impl ByteLimiter {
 
 /// The footer-derived layout of one data file: row groups in file order with
 /// the statistics row-group pruning consumes.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct FileLayout {
     pub row_groups: Vec<RowGroupLayout>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct RowGroupLayout {
     pub num_rows: usize,
     pub statistics: FileStatistics,

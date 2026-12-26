@@ -17,6 +17,7 @@
 //! credentials never reach execution.
 
 pub mod ann;
+pub mod ann_cache;
 pub mod batch;
 pub mod distance;
 pub mod error;
@@ -29,6 +30,7 @@ pub mod source;
 pub mod topk;
 
 pub use ann::{AnnCounters, IndexSource, PublishedIndex};
+pub use ann_cache::AnnMetaCache;
 pub use batch::{
     ProjectionBatch, RowBatch, RowMask, ScalarColumn, ScanColumns, Selection, StrColumn,
     TypedColumn, Validity, VectorColumn,

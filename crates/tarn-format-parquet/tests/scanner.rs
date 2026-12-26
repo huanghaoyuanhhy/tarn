@@ -11,8 +11,8 @@ use parquet::file::properties::EnabledStatistics;
 use tarn_core::query::CompareOp;
 use tarn_core::schema::{DataType, Field, FieldId};
 use tarn_core::source::SourceSpec;
-use tarn_format_parquet::ParquetScannerFactory;
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
+use tarn_format_parquet::{ParquetMetaCache, ParquetScannerFactory};
 use tarn_query::batch::{ScalarColumn, Validity};
 use tarn_query::error::ScanError;
 use tarn_query::filter::{CompiledFilter, LiteralValue, evaluate};
@@ -995,4 +995,176 @@ async fn projection_without_an_offset_index_falls_back_to_the_chunk() {
     );
     let reads = meter.snapshot();
     assert_eq!(reads.range_gets, 2, "footer probe + one whole-column chunk");
+}
+
+#[tokio::test]
+async fn meta_cache_reuses_footers_and_offset_indexes_across_scanners() {
+    let store = ram_store();
+    let indexed_fixture = fixture(vec![3, 2]);
+    let indexed_size = seed_fixture(&store, "indexed.parquet", &indexed_fixture).await;
+    let plain_fixture = ParquetFixture {
+        columns: vec![id_column(), label_column()],
+        row_groups: vec![5],
+        offset_index_disabled: true,
+        statistics: Some(EnabledStatistics::Chunk),
+        ..ParquetFixture::default()
+    };
+    let plain_size = seed_fixture(&store, "plain.parquet", &plain_fixture).await;
+
+    let meta_cache = ParquetMetaCache::new();
+
+    // First pass populates both footer and offset-index entries.
+    let cold_meter = Arc::new(ReadMeter::default());
+    let cold_factory = ParquetScannerFactory::with_meta_cache(
+        store.with_meter(Arc::clone(&cold_meter)),
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache.clone(),
+    );
+    let mut scanner = cold_factory
+        .open(&file_info("indexed.parquet", indexed_size, 5))
+        .unwrap();
+    let cold_layout = scanner.metadata().await.unwrap();
+    let cold_batch = scanner.fetch_rows(0, &[0, 2], &[id_field()]).await.unwrap();
+    assert_eq!(
+        cold_meter.snapshot().range_gets,
+        3,
+        "cold indexed read fetches footer + offset index + data page"
+    );
+
+    // Second factory sharing the same cache serves metadata with zero store
+    // reads and projection with only the data page window.
+    let warm_meter = Arc::new(ReadMeter::default());
+    let warm_factory = ParquetScannerFactory::with_meta_cache(
+        store.with_meter(Arc::clone(&warm_meter)),
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache.clone(),
+    );
+    let mut warm_scanner = warm_factory
+        .open(&file_info("indexed.parquet", indexed_size, 5))
+        .unwrap();
+    let warm_layout = warm_scanner.metadata().await.unwrap();
+    assert_eq!(warm_layout.row_groups.len(), cold_layout.row_groups.len());
+    assert_eq!(
+        warm_meter.snapshot().range_gets,
+        0,
+        "warm metadata call must not touch the store"
+    );
+    let warm_batch = warm_scanner
+        .fetch_rows(0, &[0, 2], &[id_field()])
+        .await
+        .unwrap();
+    assert_eq!(warm_batch.rows, cold_batch.rows);
+    assert_eq!(warm_batch.columns, cold_batch.columns);
+    assert_eq!(
+        warm_meter.snapshot().range_gets,
+        1,
+        "warm projection reads only the data page window"
+    );
+
+    // Absence of an offset index is an immutable property of the file and is
+    // cached alongside the footer.
+    let mut plain_cold = cold_factory
+        .open(&file_info("plain.parquet", plain_size, 5))
+        .unwrap();
+    plain_cold
+        .fetch_rows(0, &[0, 4], &[id_field()])
+        .await
+        .unwrap();
+
+    let plain_meter = Arc::new(ReadMeter::default());
+    let plain_factory = ParquetScannerFactory::with_meta_cache(
+        store.with_meter(Arc::clone(&plain_meter)),
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache,
+    );
+    let mut plain_warm = plain_factory
+        .open(&file_info("plain.parquet", plain_size, 5))
+        .unwrap();
+    let batch = plain_warm
+        .fetch_rows(0, &[0, 4], &[id_field()])
+        .await
+        .unwrap();
+    assert_eq!(
+        batch.columns.get(&FieldId(1)).expect("id column"),
+        &[serde_json::json!(5), serde_json::json!(9)]
+    );
+    assert_eq!(
+        plain_meter.snapshot().range_gets,
+        1,
+        "warm plain projection reads only the column chunk"
+    );
+}
+
+#[tokio::test]
+async fn meta_cache_isolates_identical_keys_across_distinct_stores() {
+    let store_a = ram_store();
+    let store_b = ram_store();
+    let size_a = seed_fixture(&store_a, "part.parquet", &fixture(vec![5])).await;
+    let size_b = seed_fixture(&store_b, "part.parquet", &fixture(vec![2, 3])).await;
+
+    let meta_cache = ParquetMetaCache::new();
+    let factory_a = ParquetScannerFactory::with_meta_cache(
+        store_a,
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache.clone(),
+    );
+    let factory_b = ParquetScannerFactory::with_meta_cache(
+        store_b,
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache,
+    );
+
+    let layout_a = factory_a
+        .open(&file_info("part.parquet", size_a, 5))
+        .unwrap()
+        .metadata()
+        .await
+        .unwrap();
+    let layout_b = factory_b
+        .open(&file_info("part.parquet", size_b, 5))
+        .unwrap()
+        .metadata()
+        .await
+        .unwrap();
+    assert_eq!(layout_a.row_groups.len(), 1);
+    assert_eq!(layout_b.row_groups.len(), 2);
+}
+
+#[tokio::test]
+async fn meta_cache_never_caches_missing_files() {
+    let store = ram_store();
+    let meta_cache = ParquetMetaCache::new();
+    let factory = ParquetScannerFactory::with_meta_cache(
+        store.clone(),
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache.clone(),
+    );
+    let err = factory
+        .open(&file_info("late.parquet", 128, 5))
+        .unwrap()
+        .metadata()
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ScanError::Store { .. }), "{err}");
+
+    let size = seed_fixture(&store, "late.parquet", &fixture(vec![5])).await;
+    let factory = ParquetScannerFactory::with_meta_cache(
+        store,
+        ByteLimiter::new(1024 * 1024),
+        embedding_field(),
+        meta_cache,
+    );
+    let layout = factory
+        .open(&file_info("late.parquet", size, 5))
+        .unwrap()
+        .metadata()
+        .await
+        .unwrap();
+    assert_eq!(layout.row_groups.len(), 1);
 }

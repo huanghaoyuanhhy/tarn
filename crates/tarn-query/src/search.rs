@@ -21,6 +21,7 @@ use crate::ann::{
     self, AnnAbort, AnnCandidate, AnnCounters, IndexSource, PublishedIndex, SegmentJob,
     ValidatedIndex,
 };
+use crate::ann_cache::AnnMetaCache;
 use crate::error::SearchError;
 use crate::plan::{self, AccessPlan, BoundQuery, FileRef, PlanReason, SearchPlan};
 use crate::prune::{self, PruneDecision};
@@ -72,6 +73,7 @@ pub struct SearchExecutor<F, I> {
     factory: F,
     index_source: I,
     limits: SearchLimits,
+    ann_meta_cache: Option<AnnMetaCache>,
 }
 
 impl<F, I> SearchExecutor<F, I>
@@ -85,6 +87,7 @@ where
             factory,
             index_source,
             limits: SearchLimits::default(),
+            ann_meta_cache: None,
         }
     }
 
@@ -94,7 +97,16 @@ where
             factory,
             index_source,
             limits,
+            ann_meta_cache: None,
         }
+    }
+
+    /// Share a process-wide parsed metadata cache for immutable training
+    /// artifacts and TIDX segment catalogs.
+    #[must_use]
+    pub fn with_ann_meta_cache(mut self, cache: AnnMetaCache) -> Self {
+        self.ann_meta_cache = Some(cache);
+        self
     }
 
     /// Execute one search against a resolved view. The view is resolved once
@@ -373,9 +385,14 @@ where
         // Shared training artifact: identity, length, checksum, field,
         // dimension, metric and normalization all bind (search design §14.2).
         let started_training = Instant::now();
-        let training = ann::load_training(&self.index_source, index, source)
-            .await
-            .map_err(AnnAbort::Fallback)?;
+        let training = ann::load_training(
+            &self.index_source,
+            index,
+            source,
+            self.ann_meta_cache.as_ref(),
+        )
+        .await
+        .map_err(AnnAbort::Fallback)?;
         profile_phase("training", started_training);
         let started_routing = Instant::now();
         // The frozen numeric path: preprocess under the metric contract,
@@ -475,6 +492,7 @@ where
                     .collect(),
             );
             let index_source = self.index_source.clone();
+            let ann_meta_cache = self.ann_meta_cache.clone();
             let training = Arc::clone(&training);
             let rotated = Arc::clone(&rotated);
             let uri_to_idx = Arc::clone(&uri_to_idx);
@@ -494,6 +512,7 @@ where
                     &uri_to_idx,
                     candidate_limit,
                     &read_limits,
+                    ann_meta_cache.as_ref(),
                 )
                 .await;
                 drop(permit);

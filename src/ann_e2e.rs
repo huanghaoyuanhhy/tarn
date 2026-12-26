@@ -562,6 +562,105 @@ async fn the_ann_response_matches_the_published_coverage() {
     assert_eq!(hit_ids(&ann), hit_ids(&exact));
 }
 
+/// Warm ANN queries reuse every metadata cache layer — Iceberg snapshot,
+/// published `IndexMeta`, Parquet footer/offset-index, and parsed
+/// `Training`/`SegmentCatalog` — without changing hit results.
+#[tokio::test]
+async fn warm_ann_queries_reuse_all_metadata_caches() {
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
+    build_index(&catalog, &mounts, &store_cache, &path).await;
+
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
+    let request = query(&[1.0, 0.0, 0.0], 3, None);
+
+    let cold = service.search(&path, &request).await.unwrap();
+    assert_eq!(cold.response.execution, tarn_query::Execution::Ann);
+    assert!(cold.io.object_gets >= 3, "cold reads Iceberg metadata");
+    assert!(cold.io.range_gets >= 2, "cold reads footer and projection");
+    assert_eq!(
+        cold.index_io.object_gets, 2,
+        "cold reads published index meta + training artifact"
+    );
+    assert!(
+        cold.index_io.range_gets > 6,
+        "cold reads segment trailer, footer, 4 routing sections, and chunks"
+    );
+
+    let warm = service.search(&path, &request).await.unwrap();
+    assert_eq!(warm.response.execution, tarn_query::Execution::Ann);
+    assert_eq!(hit_ids(&warm), hit_ids(&cold));
+    assert_eq!(
+        warm.io.object_gets, 0,
+        "warm query reuses cached Iceberg snapshot"
+    );
+    assert_eq!(
+        warm.io.range_gets, 1,
+        "warm query reads only the projection column page (footer + offset index cached)"
+    );
+    assert_eq!(
+        warm.index_io.object_gets, 0,
+        "warm query reuses cached index meta and parsed training artifact"
+    );
+    assert_eq!(
+        warm.index_io.range_gets + 6,
+        cold.index_io.range_gets,
+        "warm query skips all 6 segment header/routing range reads"
+    );
+}
+
+/// An ANN fallback invalidates the cached published index meta so a repaired
+/// generation published to the meta chain is discovered immediately on the
+/// next request.
+#[tokio::test]
+async fn ann_fallback_invalidates_cached_index_meta() {
+    let (catalog, mounts, store_cache, store) = compose().await;
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
+    build_index(&catalog, &mounts, &store_cache, &path).await;
+
+    let service = SearchService::with_index_cache(mounts.clone(), store.clone(), None);
+    let request = query(&[1.0, 0.0, 0.0], 3, None);
+
+    // Warm the index-meta cache with the healthy generation.
+    let first = service.search(&path, &request).await.unwrap();
+    assert_eq!(first.response.execution, tarn_query::Execution::Ann);
+
+    // Read the current head meta and delete its segment object so the cached
+    // meta triggers a fallback.
+    let index_id = mount_entity(&catalog, &path).await.index_id;
+    let tenant = catalog.tenant().as_str().to_owned();
+    let prefix = tarn_index::meta::index_meta_versions_prefix(&tenant, &index_id);
+    let keys = store.list(&prefix).await.unwrap();
+    let head = tarn_index::meta::index_meta_head_from_keys(&tenant, &index_id, &keys).unwrap();
+    let head_key = tarn_index::meta::index_meta_version_key(&tenant, &index_id, head).unwrap();
+    let meta: tarn_index::meta::IndexMeta =
+        serde_json::from_slice(&store.read_plain(&head_key).await.unwrap().unwrap()).unwrap();
+    store.delete(&meta.segments[0].object_key).await.unwrap();
+
+    // The cached meta tries to read the deleted chunk and falls back,
+    // invalidating its cache slot.
+    let fallback = service.search(&path, &request).await.unwrap();
+    assert_eq!(fallback.response.execution, tarn_query::Execution::Scan);
+    assert!(matches!(
+        fallback.response.plan_reason,
+        tarn_query::PlanReason::AnnFallback(_)
+    ));
+
+    // Rebuilding publishes a new generation v2 for the same snapshot; the
+    // very next query must see it immediately rather than staying pinned to v1.
+    let new_generation = build_index(&catalog, &mounts, &store_cache, &path).await;
+    let recovered = service.search(&path, &request).await.unwrap();
+    assert_eq!(recovered.response.execution, tarn_query::Execution::Ann);
+    assert_eq!(
+        recovered.response.index_generation.as_deref(),
+        Some(new_generation.as_str())
+    );
+}
+
 /// Recall against the exact-scan oracle over a larger real generation
 /// (search design §12: recall is verified separately, and the oracle is
 /// explicitly `exact`). A clustered dataset is built through the real

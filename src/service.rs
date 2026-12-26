@@ -7,8 +7,11 @@
 //! module moves into the planned namespace crate when routing lands.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use moka::policy::EvictionPolicy;
+use moka::sync::Cache;
 use tarn_catalog::layout::TenantId;
 use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
 use tarn_catalog::snapshot::CatalogSnapshot;
@@ -19,13 +22,71 @@ use tarn_core::query::SearchQuery;
 use tarn_core::schema::{DataType, Schema};
 use tarn_core::source::SourceName;
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapshot};
-use tarn_format_parquet::ParquetScannerFactory;
+use tarn_format_parquet::{ParquetMetaCache, ParquetScannerFactory};
 use tarn_index_build::ResolvedBuild;
 use tarn_query::scan::{ByteLimiter, SearchLimits};
-use tarn_query::{ScanSource, SearchExecutor, SearchResponse as EngineResponse};
+use tarn_query::{AnnMetaCache, ScanSource, SearchExecutor, SearchResponse as EngineResponse};
 use tarn_storage::cache::{CacheError, IndexObjectCache};
 use tarn_storage::opendal::{ObjectStore, ReadMeter, StoreError};
 use tarn_storage::store_cache::ObjectStoreCache;
+
+/// Maximum distinct mount observations retained in the table-metadata cache.
+const MAX_CACHED_SNAPSHOTS: u64 = 1024;
+
+/// Maximum distinct published index-meta records retained in memory.
+const MAX_CACHED_INDEX_METAS: u64 = 1024;
+
+/// Key for a cached Iceberg table observation. Binding both entity revisions
+/// guarantees that any mount or source update (or delete/recreate) misses the
+/// cache immediately, while catalog resolution itself stays freshly probed
+/// (search design §4.1).
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct SnapshotCacheKey {
+    tenant: String,
+    mount_path: String,
+    mount_revision: String,
+    source_revision: String,
+}
+
+#[derive(Clone)]
+struct CachedObservation {
+    snapshot: Arc<TableSnapshot>,
+    schema_identity: String,
+    vector_field_id: i32,
+    cached_at: Instant,
+}
+
+/// Key for a cached published [`tarn_index::meta::IndexMeta`]. Including the
+/// resolved revisions and table snapshot id ensures a configuration change or
+/// table snapshot advance misses immediately instead of pinning an older
+/// generation.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct IndexMetaCacheKey {
+    tenant: String,
+    index_id: String,
+    mount_revision: String,
+    source_revision: String,
+    snapshot_id: Option<i64>,
+}
+
+#[derive(Clone)]
+struct CachedIndexMeta {
+    meta: Arc<tarn_index::meta::IndexMeta>,
+    cached_at: Instant,
+}
+
+/// Whether a metadata cache entry written at `cached_at` is still fresh under
+/// [`tarn_core::mount::CachePolicy::metadata_ttl_seconds`]: `-1` is pinned,
+/// `0` disables caching, and positive values expire after that many seconds.
+fn ttl_allows(cached_at: Instant, ttl_seconds: i64) -> bool {
+    if ttl_seconds < 0 {
+        return true;
+    }
+    let Ok(secs) = u64::try_from(ttl_seconds) else {
+        return false;
+    };
+    secs > 0 && cached_at.elapsed() < Duration::from_secs(secs)
+}
 
 /// A resolved mount: the published record plus the on-read observation of
 /// the table it names.
@@ -114,12 +175,13 @@ impl From<ResolveFault> for tarn_index_build::BuildResolveError {
 }
 
 /// Resolves logical mount paths against the catalog and the table-format
-/// readers. Cheaply cloneable; clones and every service composed over the
-/// same [`ObjectStoreCache`] read a Source through the same operators.
+/// readers. Cheaply cloneable; clones share one [`ObjectStoreCache`] and one
+/// TTL-bounded table-snapshot metadata cache (search design §4.1, §15).
 #[derive(Clone)]
 pub struct MountService {
     catalog: Catalog,
     store_cache: ObjectStoreCache,
+    snapshot_cache: Cache<SnapshotCacheKey, CachedObservation>,
 }
 
 impl MountService {
@@ -132,6 +194,10 @@ impl MountService {
         Self {
             catalog,
             store_cache,
+            snapshot_cache: Cache::builder()
+                .max_capacity(MAX_CACHED_SNAPSHOTS)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
     }
 
@@ -219,9 +285,57 @@ impl MountService {
     ) -> Result<TableSnapshot, MountError> {
         let source = resolve_source_from(catalog, entity)?;
         let store = self.store_cache.get(&source.spec)?.with_meter(meter);
-        self.observe(entity, &source, store)
+        let observed = self
+            .observe_cached(entity, &source, store)
             .await
-            .map_err(MountError::from)
+            .map_err(MountError::from)?;
+        Ok((*observed.snapshot).clone())
+    }
+
+    /// Observe the mount's table, reusing a cached snapshot when the mount's
+    /// `cache_policy.metadata_ttl_seconds` allows it. Errors (including
+    /// `TableNotFound` for a pending `auto` mount) are never cached.
+    async fn observe_cached(
+        &self,
+        entity: &MountEntity,
+        source: &SourceEntity,
+        store: ObjectStore,
+    ) -> Result<CachedObservation, ResolveFault> {
+        let ttl = entity.spec.cache_policy.metadata_ttl_seconds;
+        let key = SnapshotCacheKey {
+            tenant: entity.tenant.clone(),
+            mount_path: entity.path.to_string(),
+            mount_revision: entity.revision.clone(),
+            source_revision: source.revision.clone(),
+        };
+        if ttl != 0
+            && let Some(entry) = self.snapshot_cache.get(&key)
+            && ttl_allows(entry.cached_at, ttl)
+        {
+            return Ok(entry);
+        }
+        let snapshot = self.observe(entity, source, store).await?;
+        let schema_identity = tarn_index::meta::schema_identity(&snapshot.schema);
+        let vector_field_id = snapshot
+            .schema
+            .field_by_name(&entity.spec.vector_schema.column)
+            .map(|field| field.id.0)
+            .ok_or_else(|| {
+                ResolveFault::InvalidMount(format!(
+                    "vector column `{}` is not in the table schema",
+                    entity.spec.vector_schema.column
+                ))
+            })?;
+        let entry = CachedObservation {
+            snapshot: Arc::new(snapshot),
+            schema_identity,
+            vector_field_id,
+            cached_at: Instant::now(),
+        };
+        if ttl != 0 {
+            self.snapshot_cache.insert(key, entry.clone());
+        }
+        Ok(entry)
     }
 
     /// Observe the mount's table: read the current snapshot through `store`
@@ -303,18 +417,8 @@ impl MountService {
         // `auto` mounts whose subpath holds no Iceberg metadata surface the
         // reader's `TableNotFound` here like plain `iceberg` ones: there is
         // nothing to search under the path either way.
-        let snapshot = self.observe(&entity, &source, store.clone()).await?;
-        let schema_identity = tarn_index::meta::schema_identity(&snapshot.schema);
-        let vector_field_id = snapshot
-            .schema
-            .field_by_name(&entity.spec.vector_schema.column)
-            .map(|field| field.id.0)
-            .ok_or_else(|| {
-                MountError::InvalidMount(format!(
-                    "vector column `{}` is not in the table schema",
-                    entity.spec.vector_schema.column
-                ))
-            })?;
+        let observed = self.observe_cached(&entity, &source, store.clone()).await?;
+        let snapshot = &observed.snapshot;
         Ok(ResolvedMount {
             spec: entity.spec.clone(),
             // The index plane keys the published meta chain by the mount's
@@ -327,12 +431,12 @@ impl MountService {
             source_name: source.name.to_string(),
             source_revision: source.revision.clone(),
             table_identity: entity.spec.subpath.clone(),
-            schema_identity,
-            vector_field_id,
+            schema_identity: observed.schema_identity,
+            vector_field_id: observed.vector_field_id,
             snapshot_id: snapshot.snapshot_id,
-            schema: snapshot.schema,
-            files: snapshot.data_files,
-            position_deletes: snapshot.position_deletes,
+            schema: snapshot.schema.clone(),
+            files: snapshot.data_files.clone(),
+            position_deletes: snapshot.position_deletes.clone(),
             store,
         })
     }
@@ -498,7 +602,6 @@ impl ResolvedMount {
 /// snapshot with a reason — because a missing or unreadable meta is an
 /// index-plane fact, not a request error (search design §10).
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // the parsed head rides in the value; one per request
 enum PublishedMeta {
     /// `exact` mode: the index plane was never consulted.
     NotConsulted,
@@ -507,7 +610,7 @@ enum PublishedMeta {
     /// A head version exists but its bytes could not be read or parsed.
     Unreadable { detail: String },
     /// The head version's parsed meta.
-    Parsed(tarn_index::meta::IndexMeta),
+    Parsed(Arc<tarn_index::meta::IndexMeta>),
 }
 
 /// The index-plane read seam (search design §14.3): byte reads of the
@@ -614,8 +717,10 @@ pub enum SearchServiceError {
 
 /// Executes searches against resolved mounts: composition beside
 /// [`MountService`] (search design §3). One process-wide byte limiter bounds
-/// the column-chunk bytes in flight across all concurrent queries, and a
-/// second one bounds the index plane's reads.
+/// the column-chunk bytes in flight across all concurrent queries, a second
+/// bounds the index plane's reads, and process-wide LRU caches retain
+/// decoded Parquet metadata, parsed ANN training/segment metadata, and
+/// TTL-bounded published index-meta records.
 #[derive(Clone)]
 pub struct SearchService {
     mounts: MountService,
@@ -627,6 +732,14 @@ pub struct SearchService {
     /// The process-wide index read-through cache; absent when
     /// `[index.cache]` is left disabled.
     index_cache: Option<Arc<IndexObjectCache>>,
+    /// Process-wide cache of immutable Parquet footers and offset indexes.
+    parquet_meta_cache: ParquetMetaCache,
+    /// Process-wide cache of parsed immutable training artifacts and segment
+    /// catalogs.
+    ann_meta_cache: AnnMetaCache,
+    /// TTL-bounded cache of published `IndexMeta` head records that match
+    /// their resolved mount/source/snapshot binding.
+    index_meta_cache: Cache<IndexMetaCacheKey, CachedIndexMeta>,
 }
 
 impl SearchService {
@@ -644,7 +757,55 @@ impl SearchService {
             index_store,
             index_limiter: ByteLimiter::new(SearchLimits::default().inflight_bytes),
             index_cache,
+            parquet_meta_cache: ParquetMetaCache::new(),
+            ann_meta_cache: AnnMetaCache::new(),
+            index_meta_cache: Cache::builder()
+                .max_capacity(MAX_CACHED_INDEX_METAS)
+                .eviction_policy(EvictionPolicy::lru())
+                .build(),
         }
+    }
+
+    /// Read the head version of one index's meta chain, serving a matching
+    /// record from `index_meta_cache` while `metadata_ttl_seconds` allows it.
+    /// Absent, unreadable, or stale-binding heads are never cached so a
+    /// newly published generation is discovered on the very next request.
+    async fn read_published_meta_cached(
+        &self,
+        mount: &ResolvedMount,
+        index_meter: &Arc<ReadMeter>,
+    ) -> (PublishedMeta, Option<IndexMetaCacheKey>) {
+        let ttl = mount.spec.cache_policy.metadata_ttl_seconds;
+        let cache_key = IndexMetaCacheKey {
+            tenant: mount.tenant.clone(),
+            index_id: mount.index_id.clone(),
+            mount_revision: mount.mount_revision.clone(),
+            source_revision: mount.source_revision.clone(),
+            snapshot_id: mount.snapshot_id,
+        };
+        if ttl != 0
+            && let Some(entry) = self.index_meta_cache.get(&cache_key)
+            && ttl_allows(entry.cached_at, ttl)
+        {
+            return (PublishedMeta::Parsed(entry.meta), Some(cache_key));
+        }
+        let store = self.index_store.with_meter(Arc::clone(index_meter));
+        let published = self
+            .read_published_meta(&store, &mount.tenant, &mount.index_id)
+            .await;
+        if ttl != 0
+            && let PublishedMeta::Parsed(ref meta) = published
+            && meta_matches_mount(meta, mount)
+        {
+            self.index_meta_cache.insert(
+                cache_key.clone(),
+                CachedIndexMeta {
+                    meta: Arc::clone(meta),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        (published, Some(cache_key))
     }
 
     /// Read the head version of one index's meta chain (search design
@@ -677,7 +838,7 @@ impl SearchService {
         };
         match store.read_plain(&key).await {
             Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
-                Ok(meta) => PublishedMeta::Parsed(meta),
+                Ok(meta) => PublishedMeta::Parsed(Arc::new(meta)),
                 Err(err) => PublishedMeta::Unreadable {
                     detail: format!("head version {version} is not a valid index meta: {err}"),
                 },
@@ -742,17 +903,21 @@ impl SearchService {
             })?
             .clone();
         let scan_source = mount.scan_source();
-        let factory = ParquetScannerFactory::new(mount.store, self.limiter.clone(), vector_field);
+        let factory = ParquetScannerFactory::with_meta_cache(
+            mount.store.clone(),
+            self.limiter.clone(),
+            vector_field,
+            self.parquet_meta_cache.clone(),
+        );
 
         // `exact` never consults the index plane (search design §5.3 rule 2);
         // `auto` fixes the chain's head version once, before execution.
-        let published = if query.mode.unwrap_or_default() == tarn_core::query::SearchMode::Exact {
-            PublishedMeta::NotConsulted
-        } else {
-            let store = self.index_store.with_meter(Arc::clone(&index_meter));
-            self.read_published_meta(&store, &mount.tenant, &mount.index_id)
-                .await
-        };
+        let (published, index_meta_key) =
+            if query.mode.unwrap_or_default() == tarn_core::query::SearchMode::Exact {
+                (PublishedMeta::NotConsulted, None)
+            } else {
+                self.read_published_meta_cached(&mount, &index_meter).await
+            };
         let published_ref = match &published {
             PublishedMeta::NotConsulted => tarn_query::PublishedIndex::NotConsulted,
             PublishedMeta::Absent => tarn_query::PublishedIndex::Absent,
@@ -767,14 +932,37 @@ impl SearchService {
             limiter: self.index_limiter.clone(),
             cache: self.index_cache.clone(),
         };
-        let executor = SearchExecutor::with_limits(factory, index_source, limits);
+        let executor = SearchExecutor::with_limits(factory, index_source, limits)
+            .with_ann_meta_cache(self.ann_meta_cache.clone());
         let response = executor.search(&scan_source, query, &published_ref).await?;
+        if matches!(response.plan_reason, tarn_query::PlanReason::AnnFallback(_))
+            && let Some(key) = index_meta_key
+        {
+            self.index_meta_cache.invalidate(&key);
+        }
         Ok(SearchOutcome {
             response,
             io: meter.snapshot(),
             index_io: index_meter.snapshot(),
         })
     }
+}
+
+/// Whether a published `IndexMeta` binds the request's resolved mount,
+/// source, schema and table snapshot. Only matching records are admitted into
+/// the index-meta cache so stale or mismatched heads never hide a fresh
+/// index publication.
+fn meta_matches_mount(meta: &tarn_index::meta::IndexMeta, mount: &ResolvedMount) -> bool {
+    let expected_snapshot = mount.snapshot_id.map(|id| id.to_string());
+    let actual_snapshot = meta.binding.snapshot.as_ref().map(|snap| snap.id.as_str());
+    meta.index_id == mount.index_id
+        && meta.binding.mount_path == mount.mount_path
+        && meta.binding.mount_revision == mount.mount_revision
+        && meta.binding.source_name == mount.source_name
+        && meta.binding.source_revision == mount.source_revision
+        && meta.binding.table_identity == mount.table_identity
+        && meta.binding.schema_identity == mount.schema_identity
+        && actual_snapshot == expected_snapshot.as_deref()
 }
 
 /// The declared vector column must be a `list<float>` field of the table
@@ -1089,6 +1277,213 @@ mod tests {
         assert_eq!(
             mount.files[0].uri,
             "s3://fixture-bucket/table/data/part-a.parquet"
+        );
+    }
+
+    async fn register_mount_with_ttl(
+        service: &MountService,
+        path: &str,
+        format: TableFormat,
+        ttl: i64,
+    ) -> MountPath {
+        service
+            .catalog
+            .sources()
+            .put(
+                &SourceName::new("lake").unwrap(),
+                SourceSpec::Ram,
+                unix_now(),
+            )
+            .await
+            .unwrap();
+        let spec = MountSpec {
+            source: SourceName::new("lake").unwrap(),
+            subpath: "table".into(),
+            format,
+            vector_schema: VectorSchema {
+                column: "embedding".into(),
+                metric: DistanceMetric::Cosine,
+                dimension: 3,
+            },
+            id_column: None,
+            cache_policy: CachePolicy {
+                metadata_ttl_seconds: ttl,
+            },
+        };
+        let path = MountPath::new(path).unwrap();
+        service
+            .catalog
+            .mounts()
+            .put(&path, spec, unix_now())
+            .await
+            .unwrap();
+        path
+    }
+
+    async fn backdate_snapshot_cache(service: &MountService, path: &MountPath, age: Duration) {
+        let mount = service.catalog.mounts().get(path).await.unwrap();
+        let source = service
+            .catalog
+            .sources()
+            .get(&SourceName::new("lake").unwrap())
+            .await
+            .unwrap();
+        let key = SnapshotCacheKey {
+            tenant: mount.tenant,
+            mount_path: mount.path.to_string(),
+            mount_revision: mount.revision,
+            source_revision: source.revision,
+        };
+        let mut entry = service.snapshot_cache.get(&key).expect("cached entry");
+        entry.cached_at = Instant::now()
+            .checked_sub(age)
+            .expect("monotonic clock exceeds test age");
+        service.snapshot_cache.insert(key, entry);
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_reuses_and_expires_positive_ttl() {
+        let service = ram_service().await;
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table().await.seed(&store).await;
+
+        // Positive TTL: view warms the cache and resolve_search reuses it with
+        // zero source object reads.
+        let cached_path =
+            register_mount_with_ttl(&service, "/cached", TableFormat::Iceberg, 300).await;
+        let view = service.view(&cached_path).await.unwrap();
+        assert_eq!(view.observation.unwrap().unwrap().snapshot_id, Some(1));
+
+        let warm_meter = Arc::new(ReadMeter::default());
+        let resolved = service
+            .resolve_search(
+                &cached_path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::clone(&warm_meter),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.snapshot_id, Some(1));
+        assert_eq!(
+            warm_meter.snapshot().object_gets,
+            0,
+            "search must reuse the cached table snapshot warmed by mount GET"
+        );
+
+        // Expiring the entry's timestamp forces a fresh object-store read.
+        backdate_snapshot_cache(&service, &cached_path, Duration::from_secs(301)).await;
+
+        let refresh_meter = Arc::new(ReadMeter::default());
+        service
+            .resolve_search(
+                &cached_path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::clone(&refresh_meter),
+            )
+            .await
+            .unwrap();
+        assert!(
+            refresh_meter.snapshot().object_gets >= 2,
+            "expired snapshot entry must refresh from the store"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_honors_zero_and_pinned_ttl() {
+        let service = ram_service().await;
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table().await.seed(&store).await;
+
+        // TTL = 0 disables caching completely: every resolution reads fresh.
+        let uncached_path =
+            register_mount_with_ttl(&service, "/uncached", TableFormat::Iceberg, 0).await;
+        for _ in 0..2 {
+            let meter = Arc::new(ReadMeter::default());
+            service
+                .resolve_search(&uncached_path, &query(&[0.1, 0.2, 0.3]), Arc::clone(&meter))
+                .await
+                .unwrap();
+            assert!(
+                meter.snapshot().object_gets >= 2,
+                "ttl=0 must never serve from the snapshot cache"
+            );
+        }
+
+        // TTL = -1 pins the snapshot regardless of elapsed time.
+        let pinned_path =
+            register_mount_with_ttl(&service, "/pinned", TableFormat::Iceberg, -1).await;
+        service
+            .resolve_search(
+                &pinned_path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::new(ReadMeter::default()),
+            )
+            .await
+            .unwrap();
+        backdate_snapshot_cache(&service, &pinned_path, Duration::from_secs(3600)).await;
+
+        let pin_meter = Arc::new(ReadMeter::default());
+        service
+            .resolve_search(
+                &pinned_path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::clone(&pin_meter),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            pin_meter.snapshot().object_gets,
+            0,
+            "ttl=-1 must remain cached until a revision change or eviction"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_cache_invalidates_on_revision_change_and_skips_errors() {
+        let service = ram_service().await;
+        let path = register_mount_with_ttl(&service, "/evolving", TableFormat::Auto, 300).await;
+
+        // Pending table must not be negatively cached.
+        let pending = service.view(&path).await.unwrap();
+        assert!(pending.observation.unwrap().is_none());
+
+        let store = service.test_store(&SourceSpec::Ram).unwrap();
+        sample_table().await.seed(&store).await;
+
+        let ready = service.view(&path).await.unwrap();
+        assert_eq!(ready.observation.unwrap().unwrap().snapshot_id, Some(1));
+
+        // Warm hit on the same revisions.
+        let warm_meter = Arc::new(ReadMeter::default());
+        service
+            .resolve_search(&path, &query(&[0.1, 0.2, 0.3]), Arc::clone(&warm_meter))
+            .await
+            .unwrap();
+        assert_eq!(warm_meter.snapshot().object_gets, 0);
+
+        // Updating the mount mints a new mount_revision, immediately missing
+        // the cache without waiting for TTL expiry.
+        let mut updated = service.catalog.mounts().get(&path).await.unwrap().spec;
+        updated.cache_policy.metadata_ttl_seconds = 600;
+        service
+            .catalog
+            .mounts()
+            .put(&path, updated, unix_now())
+            .await
+            .unwrap();
+
+        let post_update_meter = Arc::new(ReadMeter::default());
+        service
+            .resolve_search(
+                &path,
+                &query(&[0.1, 0.2, 0.3]),
+                Arc::clone(&post_update_meter),
+            )
+            .await
+            .unwrap();
+        assert!(
+            post_update_meter.snapshot().object_gets >= 2,
+            "a mount revision change must bypass stale cached observations"
         );
     }
 }

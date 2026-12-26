@@ -30,6 +30,7 @@ publish = false
 axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
+moka = { version = "0.12", default-features = false, features = ["sync"] }
 tarn-core = { path = "crates/tarn-core" }
 tarn-catalog = { path = "crates/tarn-catalog" }
 tarn-storage = { path = "crates/tarn-storage" }

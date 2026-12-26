@@ -4149,6 +4149,7 @@ dependencies = [
  "bytes",
  "clap",
  "http-body-util",
+ "moka",
  "serde",
  "serde_json",
  "tarn-catalog",
@@ -4215,6 +4216,7 @@ name = "tarn-format-parquet"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "moka",
  "parquet",
  "serde_json",
  "tarn-core",
@@ -4268,6 +4270,7 @@ name = "tarn-query"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "moka",
  "serde_json",
  "tarn-core",
  "tarn-index",
