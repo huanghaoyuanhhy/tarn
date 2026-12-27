@@ -100,7 +100,8 @@ export TARN_TEST_S3_REGION=us-east-1
 
 cd "$ROOT"
 set +e
-cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
+cargo test -p tarn-storage --test s3_live -- --ignored --test-threads=1 && \
+    cargo test -p tarn-catalog --test s3_live -- --ignored --test-threads=1
 STATUS=$?
 set -e
 

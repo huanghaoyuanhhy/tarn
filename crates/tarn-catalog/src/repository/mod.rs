@@ -751,6 +751,23 @@ impl Catalog {
             .await
             .map(|_| ())
     }
+
+    /// Backdate the cached snapshot's refresh timestamp by `age` so TTL
+    /// expiration tests run deterministically without wall-clock sleeps.
+    #[cfg(test)]
+    fn backdate_cache(&self, age: Duration) {
+        let mut guard = self
+            .state
+            .cache
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = guard.get_mut(&request_tenant()) {
+            entry.refreshed_at = entry
+                .refreshed_at
+                .checked_sub(age)
+                .expect("monotonic clock exceeds test age");
+        }
+    }
 }
 
 #[cfg(test)]

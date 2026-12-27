@@ -192,10 +192,13 @@ async fn snapshot_bodies_are_sealed_at_rest_and_plaintext_in_memory() {
     let head = chain_versions(&catalog).await.pop().unwrap();
     let key = version_key(&TenantId::default_tenant(), head).unwrap();
     let raw = catalog.store().read_plain(&key).await.unwrap().unwrap();
-    assert!(
-        !raw.windows(11).any(|window| window == b"AKIA_VISIBLE"),
-        "stored snapshot leaks the access key"
-    );
+    for secret in [b"AKIA_VISIBLE".as_slice(), b"secret"] {
+        assert!(
+            !raw.windows(secret.len()).any(|window| window == secret),
+            "stored snapshot leaks {:?}",
+            std::str::from_utf8(secret)
+        );
+    }
 
     let fetched = catalog.get_source(&name).await.unwrap();
     assert_eq!(fetched.spec, s3_spec("AKIA_VISIBLE"));
@@ -315,53 +318,33 @@ async fn compaction_keeps_the_newest_eight_versions() {
     }
 
     let versions = chain_versions(&catalog).await;
-    assert!(
-        versions.len() <= 9,
-        "the retained window at most: {versions:?}"
-    );
-    let head = *versions.last().unwrap();
-    assert_eq!(head, 13, "twelve commits plus the genesis");
     assert_eq!(
-        versions.first().unwrap() + 7,
-        head,
-        "only the newest window survives: {versions:?}"
+        versions,
+        (6..=13).collect::<Vec<_>>(),
+        "twelve commits plus genesis must retain exactly the newest eight versions"
     );
 
     // Compaction never loses entities: every one of the twelve is readable.
     assert_eq!(catalog.list_sources().await.unwrap().len(), 12);
 }
 
+/// Mount CRUD plus the write-once system binding lifecycle: minted once as a
+/// canonical UUID at creation, preserved across no-op puts and spec updates,
+/// and freshly minted when a deleted path is recreated.
 #[tokio::test]
-async fn mounts_round_trip_like_sources() {
-    let catalog = ram_catalog(Vault::Noop);
-    catalog.init("epoch-1").await.unwrap();
-    let path = MountPath::new("/finance/reports").unwrap();
-
-    let outcome = catalog.put_mount(&path, mount_spec(), 100).await.unwrap();
-    assert!(outcome.created);
-    assert_eq!(catalog.get_mount(&path).await.unwrap(), outcome.entity);
-
-    let listed = catalog.list_mounts().await.unwrap();
-    assert_eq!(listed, vec![outcome.entity.clone()]);
-
-    catalog.delete_mount(&path).await.unwrap();
-    assert!(matches!(
-        catalog.get_mount(&path).await,
-        Err(RepoError::NotFound)
-    ));
-}
-
-/// The system binding's lifecycle: minted once as a canonical UUID at
-/// creation, preserved verbatim across no-op puts and spec updates, and
-/// re-minted — different from the old one — by a re-created incarnation.
-#[tokio::test]
-async fn the_index_id_is_write_once_and_recreated_mounts_get_a_fresh_one() {
+async fn mounts_lifecycle_and_write_once_index_id() {
     let catalog = ram_catalog(Vault::Noop);
     catalog.init("epoch-1").await.unwrap();
     let path = MountPath::new("/finance/reports").unwrap();
 
     let first = catalog.put_mount(&path, mount_spec(), 100).await.unwrap();
     assert!(first.created);
+    assert_eq!(catalog.get_mount(&path).await.unwrap(), first.entity);
+    assert_eq!(
+        catalog.list_mounts().await.unwrap(),
+        vec![first.entity.clone()]
+    );
+
     let minted = &first.entity.index_id;
     let parsed = uuid::Uuid::parse_str(minted)
         .unwrap_or_else(|err| panic!("the minted index id is a UUID: {err}"));
@@ -376,8 +359,12 @@ async fn the_index_id_is_write_once_and_recreated_mounts_get_a_fresh_one() {
     let updated = catalog.put_mount(&path, changed, 200).await.unwrap();
     assert_eq!(updated.entity.index_id, *minted);
 
-    // Delete-and-recreate is a fresh incarnation with a fresh id.
+    // Delete removes the mount; recreating mints a fresh incarnation id.
     catalog.delete_mount(&path).await.unwrap();
+    assert!(matches!(
+        catalog.get_mount(&path).await,
+        Err(RepoError::NotFound)
+    ));
     let second = catalog.put_mount(&path, mount_spec(), 400).await.unwrap();
     assert!(second.created);
     assert_ne!(second.entity.index_id, *minted);
@@ -395,10 +382,15 @@ async fn an_invalid_spec_fails_before_any_write() {
     }
     let err = catalog.put_source(&name, invalid, 100).await.unwrap_err();
     assert!(matches!(err, RepoError::InvalidSpec(_)), "{err}");
-    assert!(
-        catalog.get_source(&name).await.is_err(),
-        "nothing was written"
+    assert_eq!(
+        chain_versions(&catalog).await,
+        vec![1],
+        "an invalid spec must not commit a version"
     );
+    assert!(matches!(
+        catalog.get_source(&name).await,
+        Err(RepoError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -448,8 +440,8 @@ async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
     let writer = Catalog::new(store.clone(), Vault::Noop);
     writer.init("epoch-1").await.unwrap();
 
-    let short = Catalog::with_cache_ttl(store.clone(), Vault::Noop, Duration::from_millis(25));
-    let v1 = short
+    let cached = Catalog::with_cache_ttl(store.clone(), Vault::Noop, Duration::from_secs(60));
+    let v1 = cached
         .snapshot_with(ReadConsistency::Eventual)
         .await
         .unwrap();
@@ -459,9 +451,9 @@ async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
         .put_source(&SourceName::new("s1").unwrap(), s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    cached.backdate_cache(Duration::from_secs(61));
 
-    let refreshed = short
+    let refreshed = cached
         .snapshot_with(ReadConsistency::Eventual)
         .await
         .unwrap();

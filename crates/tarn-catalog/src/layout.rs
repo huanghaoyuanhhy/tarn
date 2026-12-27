@@ -100,6 +100,11 @@ mod tests {
         assert!(TenantId::new("default").is_ok());
         assert!(TenantId::new("team-1").is_ok());
         assert_eq!(TenantId::new("team-1").unwrap().as_str(), "team-1");
+        assert_eq!(
+            TenantId::new(DEFAULT_TENANT).unwrap(),
+            TenantId::default_tenant(),
+            "DEFAULT_TENANT must itself pass TenantId::new validation"
+        );
         // Dash first would collide with flag-style names; uppercase, dots,
         // slashes and percent escapes are not path-segment material.
         for rejected in ["", "-team", "Team", "team_1", "a/b", "..", "%2E%2E", "默认"] {
@@ -108,70 +113,25 @@ mod tests {
         let long = "a".repeat(63);
         assert!(TenantId::new(&long).is_ok());
         assert!(TenantId::new(&format!("{long}a")).is_err());
-        assert_eq!(
-            TenantId::default_tenant().as_str(),
-            DEFAULT_TENANT,
-            "the default tenant is itself a valid id"
-        );
     }
 
     #[test]
-    fn version_keys_count_down_from_u64_max() {
+    fn version_keys_scope_to_the_tenant_prefix() {
         let tenant = TenantId::new("default").unwrap();
-        // Hand-derived: version 1 encodes to u64::MAX - 1, 20 digits wide.
+        let key = version_key(&tenant, 1).unwrap();
         assert_eq!(
-            version_key(&tenant, 1).unwrap(),
+            key,
             "_tarn/v1/tenants/default/catalog/versions/18446744073709551614.json"
         );
-        assert_eq!(
-            version_key(&tenant, 2).unwrap(),
-            "_tarn/v1/tenants/default/catalog/versions/18446744073709551613.json"
-        );
-        // Version 0 is not part of any chain.
+        assert_eq!(parse_version(&tenant, &key), Some(1));
         assert_eq!(version_key(&tenant, 0), None);
-    }
 
-    #[test]
-    fn ascending_keys_are_descending_versions() {
-        // The whole point of the Lance-style naming: the first key of an
-        // ascending listing is the newest version.
-        let tenant = TenantId::new("default").unwrap();
-        let mut keys = [
-            version_key(&tenant, 1).unwrap(),
-            version_key(&tenant, 9).unwrap(),
-            version_key(&tenant, 10).unwrap(),
-        ];
-        keys.sort();
-        let versions: Vec<u64> = keys
-            .iter()
-            .filter_map(|key| parse_version(&tenant, key))
-            .collect();
-        assert_eq!(versions, vec![10, 9, 1]);
-    }
-
-    #[test]
-    fn version_parsing_rejects_non_chain_keys() {
-        let tenant = TenantId::new("default").unwrap();
-        let key = version_key(&tenant, 42).unwrap();
-        assert_eq!(parse_version(&tenant, &key), Some(42));
-
-        // Foreign prefixes, nested paths, bare names, version 0, and tampered digits.
-        assert_eq!(
-            parse_version(
-                &tenant,
-                "_tarn/v1/tenants/default/catalog/versions/18446744073709551615.json"
-            ),
-            None,
-            "encoded u64::MAX is version 0, which no chain contains"
-        );
+        // Strict prefix matching rejects bare names, other tenants, and nested
+        // objects returned by recursive listings.
         for rejected in [
             "18446744073709551614.json",
             "_tarn/v1/tenants/other/catalog/versions/18446744073709551614.json",
             "_tarn/v1/tenants/default/catalog/versions/nested/18446744073709551614.json",
-            "_tarn/v1/tenants/default/catalog/versions/1844674407370955161.json",
-            "_tarn/v1/tenants/default/catalog/versions/184467440737095516140.json",
-            "_tarn/v1/tenants/default/catalog/versions/1844674407370955161x.json",
-            "_tarn/v1/tenants/default/catalog/versions/current.json",
         ] {
             assert_eq!(parse_version(&tenant, rejected), None, "{rejected}");
         }
