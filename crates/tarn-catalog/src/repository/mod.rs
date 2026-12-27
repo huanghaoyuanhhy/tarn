@@ -25,7 +25,8 @@
 //! event stream, if required, is a separate system that never sits on the
 //! read path.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use tarn_core::mount::{MountPath, MountSpec};
@@ -33,10 +34,9 @@ use tarn_core::query::ReadConsistency;
 use tarn_core::source::{SourceName, SourceSpec};
 use tarn_core::vault::{Vault, VaultError};
 use tarn_storage::opendal::{ObjectStore, StoreError};
-use tokio::sync::Mutex;
 
 use crate::head;
-use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
+use crate::layout::{TenantId, version_key, versions_prefix};
 use crate::snapshot::{CatalogSnapshot, EntityEntry, MountEntry, MountSystem};
 
 /// Default freshness window for eventual-consistency catalog reads.
@@ -45,10 +45,9 @@ pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
 /// Re-read/re-submit attempts before giving up with [`RepoError::Conflict`].
 const MAX_SUBMIT_ATTEMPTS: usize = 32;
 
-/// Chain versions a successful commit retains. Older versions are deleted by
-/// the committing writer; retention must exceed the freshest reader's
-/// probe window, and every read falls back to discovery when its window was
-/// trimmed underneath it.
+/// Chain versions a successful commit retains. Older versions are deleted
+/// oldest-first by the committing writer so `LIST` stays bounded to a handful
+/// of keys.
 const RETAINED_VERSIONS: usize = 8;
 
 /// The tenant every request resolves to until multi-tenancy lands. The
@@ -278,6 +277,42 @@ fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<App
     })
 }
 
+/// Classification of the chain listing immediately after `create_new(v)`
+/// succeeds.
+#[derive(Debug, Eq, PartialEq)]
+enum PostCreateVerdict {
+    /// Our version is the highest surviving version: compact and admit cache.
+    Head,
+    /// A concurrent writer already built on top of our committed version: keep
+    /// the object intact, do not replay the intent, and invalidate any older
+    /// local cache entry.
+    Superseded { head_version: u64 },
+    /// Under oldest-first stop-on-error compaction, `v` surviving while `v+1`
+    /// is absent below a higher head proves `create_new` landed in a compacted
+    /// slot: delete the invisible zombie object and rebase.
+    BelowHeadZombie,
+}
+
+fn classify_post_create(next_version: u64, versions: &[u64]) -> PostCreateVerdict {
+    let Some(max_version) = versions.iter().copied().max() else {
+        return PostCreateVerdict::BelowHeadZombie;
+    };
+    if max_version == next_version {
+        return PostCreateVerdict::Head;
+    }
+    let has_self = versions.contains(&next_version);
+    let has_successor = next_version
+        .checked_add(1)
+        .is_some_and(|succ| versions.contains(&succ));
+    if has_self && !has_successor {
+        PostCreateVerdict::BelowHeadZombie
+    } else {
+        PostCreateVerdict::Superseded {
+            head_version: max_version,
+        }
+    }
+}
+
 /// One cached catalog snapshot and the monotonic timestamp at which it was
 /// last proven to be the head.
 #[derive(Clone)]
@@ -288,14 +323,14 @@ struct CachedSnapshot {
 }
 
 /// Shared state of one catalog: the store, the vault and the freshest
-/// snapshot this process has resolved.
+/// snapshot this process has resolved per tenant.
 struct CatalogState {
     store: ObjectStore,
     vault: Vault,
     /// Freshness window for eventual reads; `Duration::ZERO` always probes.
     cache_ttl: Duration,
-    /// Newest resolved head plus its last verification timestamp.
-    cache: Mutex<Option<CachedSnapshot>>,
+    /// Per-tenant newest resolved head plus its last verification timestamp.
+    cache: RwLock<HashMap<TenantId, CachedSnapshot>>,
 }
 
 impl CatalogState {
@@ -304,13 +339,17 @@ impl CatalogState {
     async fn current(&self, tenant: &TenantId) -> Result<Arc<CatalogSnapshot>, RepoError> {
         let cached = self
             .cache
-            .lock()
-            .await
-            .as_ref()
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(tenant)
             .map(|entry| (entry.version, Arc::clone(&entry.snapshot)));
         let snapshot = head::resolve(&self.store, tenant, &self.vault, cached).await?;
-        self.cache_admit(snapshot.version, Arc::clone(&snapshot), Instant::now())
-            .await;
+        self.cache_admit(
+            tenant,
+            snapshot.version,
+            Arc::clone(&snapshot),
+            Instant::now(),
+        );
         Ok(snapshot)
     }
 
@@ -319,10 +358,15 @@ impl CatalogState {
     /// elapsed, otherwise refresh via a 1-RTT `LIST` probe.
     async fn current_eventual(&self, tenant: &TenantId) -> Result<Arc<CatalogSnapshot>, RepoError> {
         if !self.cache_ttl.is_zero()
-            && let Some(entry) = self.cache.lock().await.as_ref()
-            && entry.refreshed_at.elapsed() < self.cache_ttl
+            && let Some(snapshot) = self
+                .cache
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(tenant)
+                .filter(|entry| entry.refreshed_at.elapsed() < self.cache_ttl)
+                .map(|entry| Arc::clone(&entry.snapshot))
         {
-            return Ok(Arc::clone(&entry.snapshot));
+            return Ok(snapshot);
         }
         self.current(tenant).await
     }
@@ -331,14 +375,15 @@ impl CatalogState {
     /// (a slower writer must not un-commit a faster one's visibility). When
     /// the cached version matches, advance `refreshed_at` so a `LIST` probe
     /// that confirmed no change extends the eventual-consistency window.
-    async fn cache_admit(
+    fn cache_admit(
         &self,
+        tenant: &TenantId,
         version: u64,
         snapshot: Arc<CatalogSnapshot>,
         refreshed_at: Instant,
     ) {
-        let mut guard = self.cache.lock().await;
-        match guard.as_mut() {
+        let mut guard = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+        match guard.get_mut(tenant) {
             Some(entry) if entry.version > version => {}
             Some(entry) if entry.version == version => {
                 if refreshed_at > entry.refreshed_at {
@@ -346,24 +391,40 @@ impl CatalogState {
                 }
             }
             _ => {
-                *guard = Some(CachedSnapshot {
-                    version,
-                    refreshed_at,
-                    snapshot,
-                });
+                guard.insert(
+                    tenant.clone(),
+                    CachedSnapshot {
+                        version,
+                        refreshed_at,
+                        snapshot,
+                    },
+                );
             }
         }
     }
 
+    /// Drop a cached entry that is strictly older than `min_version` so the
+    /// next eventual read refreshes instead of serving a snapshot we already
+    /// know was superseded.
+    fn cache_invalidate_older_than(&self, tenant: &TenantId, min_version: u64) {
+        let mut guard = self.cache.write().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .get(tenant)
+            .is_some_and(|entry| entry.version < min_version)
+        {
+            guard.remove(tenant);
+        }
+    }
+
     /// Submit one intent: apply it onto the head and atomically create the
-    /// next version, rebasing on every lost race until the create wins and
-    /// the writer is the head.
+    /// next version, rebasing on every lost race until the create wins.
     async fn submit(
         &self,
         tenant: &TenantId,
         intent: Intent,
         now: u64,
     ) -> Result<Applied, RepoError> {
+        let prefix = versions_prefix(tenant);
         for _ in 0..MAX_SUBMIT_ATTEMPTS {
             let head_snapshot = self.current(tenant).await?;
             let applied = apply_intent(&head_snapshot, &intent, now)?;
@@ -372,13 +433,13 @@ impl CatalogState {
             }
             let Some(next_version) = head_snapshot.version.checked_add(1) else {
                 return Err(RepoError::Corrupt {
-                    key: versions_prefix(tenant),
+                    key: prefix,
                     detail: "version chain is exhausted".into(),
                 });
             };
             let Some(key) = version_key(tenant, next_version) else {
                 return Err(RepoError::Corrupt {
-                    key: versions_prefix(tenant),
+                    key: prefix,
                     detail: "version chain is exhausted".into(),
                 });
             };
@@ -386,24 +447,30 @@ impl CatalogState {
             match self.store.create_new(&key, bytes).await {
                 Ok(()) => {
                     // Head assertion and compaction scan in one listing.
-                    let keys = self.store.list(&versions_prefix(tenant)).await?;
-                    let versions: Vec<u64> =
-                        keys.iter().filter_map(|key| parse_version(key)).collect();
-                    if versions.iter().max() == Some(&next_version) {
-                        self.compact(tenant, versions).await;
-                        self.cache_admit(
-                            next_version,
-                            Arc::clone(&applied.snapshot),
-                            Instant::now(),
-                        )
-                        .await;
-                        return Ok(applied);
+                    let keys = self.store.list(&prefix).await?;
+                    let versions: Vec<u64> = keys
+                        .iter()
+                        .filter_map(|key| tarn_core::chain::parse_version_object(&prefix, key))
+                        .collect();
+                    match classify_post_create(next_version, &versions) {
+                        PostCreateVerdict::Head => {
+                            self.compact(tenant, versions).await;
+                            self.cache_admit(
+                                tenant,
+                                next_version,
+                                Arc::clone(&applied.snapshot),
+                                Instant::now(),
+                            );
+                            return Ok(applied);
+                        }
+                        PostCreateVerdict::BelowHeadZombie => {
+                            self.store.delete(&key).await?;
+                        }
+                        PostCreateVerdict::Superseded { head_version } => {
+                            self.cache_invalidate_older_than(tenant, head_version);
+                            return Ok(applied);
+                        }
                     }
-                    // Below-head landing: our slot had been opened by
-                    // compaction while the chain moved past it. The object is
-                    // invisible to every reader (discovery takes the max), so
-                    // abandoning it is safe; rebase and try again.
-                    self.store.delete(&key).await?;
                 }
                 Err(StoreError::ConditionNotMatch) => {}
                 Err(err) => return Err(err.into()),
@@ -417,12 +484,18 @@ impl CatalogState {
         })
     }
 
-    /// Delete the versions beyond the retention window. Never touches the
-    /// head (the caller just committed it); a failed delete only leaves a
-    /// longer chain for the next commit to trim.
+    /// Delete the versions beyond the retention window, oldest-first, stopping
+    /// on the first delete error so compaction never punches a hole beneath a
+    /// surviving older version. Never touches the head (the caller just
+    /// committed it); a failed delete only leaves a longer chain for the next
+    /// commit to trim.
     async fn compact(&self, tenant: &TenantId, mut versions: Vec<u64>) {
-        versions.sort_unstable_by(|a, b| b.cmp(a));
-        for version in versions.into_iter().skip(RETAINED_VERSIONS) {
+        if versions.len() <= RETAINED_VERSIONS {
+            return;
+        }
+        versions.sort_unstable();
+        let expired = versions.len() - RETAINED_VERSIONS;
+        for version in versions.into_iter().take(expired) {
             let Some(key) = version_key(tenant, version) else {
                 continue;
             };
@@ -431,8 +504,9 @@ impl CatalogState {
                     tenant = %tenant,
                     version,
                     %err,
-                    "chain compaction delete failed; a later commit retries it"
+                    "chain compaction delete failed; stopping to preserve contiguity"
                 );
+                break;
             }
         }
     }
@@ -711,7 +785,7 @@ impl Catalog {
                 store,
                 vault,
                 cache_ttl,
-                cache: Mutex::new(None),
+                cache: RwLock::new(HashMap::new()),
             }),
         }
     }
@@ -780,39 +854,59 @@ impl Catalog {
         }
     }
 
-    /// Initialize the default tenant's chain: atomically create the genesis
-    /// snapshot. A racing or repeated init resolves the existing head
-    /// instead, so every caller ends on the same catalog.
+    /// Initialize the default tenant's chain: if any version already exists
+    /// (even after compaction has deleted version 1), resolve and validate
+    /// the current head and return its epoch; otherwise atomically create the
+    /// genesis snapshot at version 1.
     ///
     /// Returns the epoch actually in effect — the caller's value for a fresh
     /// catalog, the stored one otherwise.
     ///
     /// # Errors
-    /// Returns store errors.
+    /// Returns [`RepoError::Encode`] when `epoch` is empty, vault or decode
+    /// errors if an existing chain cannot be opened, and store errors.
     ///
     /// # Panics
     /// Never: the genesis version is the constant 1, which [`version_key`]
     /// always accepts.
     pub async fn init(&self, epoch: &str) -> Result<String, RepoError> {
+        if epoch.is_empty() {
+            return Err(RepoError::Encode("snapshot epoch is empty".into()));
+        }
         let tenant = request_tenant();
+        let prefix = versions_prefix(&tenant);
+        if head::head(&self.state.store, &tenant).await?.is_some() {
+            let existing = self.state.current(&tenant).await?;
+            return Ok(existing.epoch.clone());
+        }
         let snapshot = CatalogSnapshot::genesis(1, epoch);
         let bytes = snapshot.encode(&self.state.vault, &tenant, 1)?;
         let key = version_key(&tenant, 1).expect("the genesis version is 1");
         match self.state.store.create_new(&key, bytes).await {
             Ok(()) => {
-                self.state
-                    .cache_admit(1, Arc::new(snapshot), Instant::now())
-                    .await;
-                Ok(epoch.to_owned())
+                // Guard against a stalled cold init resurrecting version 1
+                // after another initializer already advanced and compacted
+                // the chain past it.
+                let keys = self.state.store.list(&prefix).await?;
+                let versions: Vec<u64> = keys
+                    .iter()
+                    .filter_map(|k| tarn_core::chain::parse_version_object(&prefix, k))
+                    .collect();
+                if versions.iter().copied().max() == Some(1) {
+                    self.state
+                        .cache_admit(&tenant, 1, Arc::new(snapshot), Instant::now());
+                    return Ok(epoch.to_owned());
+                }
+                if !versions.contains(&2) {
+                    let _ = self.state.store.delete(&key).await;
+                }
+                let existing = self.state.current(&tenant).await?;
+                Ok(existing.epoch.clone())
             }
             Err(StoreError::ConditionNotMatch) => {
                 // An existing catalog wins; validate it, warm the cache, and
                 // report its epoch.
-                let existing =
-                    head::resolve(&self.state.store, &tenant, &self.state.vault, None).await?;
-                self.state
-                    .cache_admit(existing.version, Arc::clone(&existing), Instant::now())
-                    .await;
+                let existing = self.state.current(&tenant).await?;
                 Ok(existing.epoch.clone())
             }
             Err(err) => Err(err.into()),

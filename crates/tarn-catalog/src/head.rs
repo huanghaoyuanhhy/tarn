@@ -11,9 +11,12 @@ use std::sync::Arc;
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
-use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
+use crate::layout::{TenantId, version_key, versions_prefix};
 use crate::repository::RepoError;
 use crate::snapshot::CatalogSnapshot;
+
+/// Retries when the head discovered by `LIST` is compacted away before `GET`.
+const MAX_HEAD_READ_ATTEMPTS: usize = 3;
 
 /// The highest version in the chain, or `None` when the tenant has no chain
 /// (never initialized).
@@ -22,14 +25,15 @@ use crate::snapshot::CatalogSnapshot;
 /// Returns [`StoreError`] on listing failures.
 pub async fn head(store: &ObjectStore, tenant: &TenantId) -> Result<Option<u64>, StoreError> {
     let keys = store.list(&versions_prefix(tenant)).await?;
-    Ok(head_from_keys(&keys))
+    Ok(head_from_keys(tenant, &keys))
 }
 
-/// The newest version among well-formed chain keys. Order-independent, so it
-/// works on every backend regardless of listing order.
+/// The newest version among well-formed chain keys under `tenant`'s version
+/// prefix. Order-independent, so it works on every backend regardless of
+/// listing order.
 #[must_use]
-pub fn head_from_keys(keys: &[String]) -> Option<u64> {
-    keys.iter().filter_map(|key| parse_version(key)).max()
+pub fn head_from_keys(tenant: &TenantId, keys: &[String]) -> Option<u64> {
+    tarn_core::chain::head_from_keys(&versions_prefix(tenant), keys)
 }
 
 /// Resolve the tenant's current snapshot via a single `LIST` probe, reusing
@@ -37,44 +41,43 @@ pub fn head_from_keys(keys: &[String]) -> Option<u64> {
 /// head.
 ///
 /// # Errors
-/// Returns [`RepoError::NotInitialized`] when the tenant has no chain, and
-/// [`RepoError::Corrupt`] when a head object fails to decode.
+/// Returns [`RepoError::NotInitialized`] when the tenant has no chain,
+/// [`RepoError::Vault`] when the configured vault does not match the stored
+/// envelope, and [`RepoError::Corrupt`] when a head object fails to decode.
 pub async fn resolve(
     store: &ObjectStore,
     tenant: &TenantId,
     vault: &Vault,
     cached: Option<(u64, Arc<CatalogSnapshot>)>,
 ) -> Result<Arc<CatalogSnapshot>, RepoError> {
-    let Some(version) = head(store, tenant).await? else {
-        return Err(RepoError::NotInitialized);
-    };
-    if let Some((cached_version, snapshot)) = cached
-        && cached_version == version
-    {
-        return Ok(snapshot);
+    let mut last_vanished_key = String::new();
+    for _ in 0..MAX_HEAD_READ_ATTEMPTS {
+        let Some(version) = head(store, tenant).await? else {
+            return Err(RepoError::NotInitialized);
+        };
+        if let Some((cached_version, ref snapshot)) = cached
+            && cached_version == version
+        {
+            return Ok(Arc::clone(snapshot));
+        }
+        let key = version_key(tenant, version).ok_or_else(|| RepoError::Corrupt {
+            key: String::new(),
+            detail: format!("version {version} is not a chain version"),
+        })?;
+        match store.read_plain(&key).await? {
+            Some(bytes) => {
+                let snapshot = CatalogSnapshot::decode(&bytes, vault, tenant, version)?;
+                return Ok(Arc::new(snapshot));
+            }
+            None => {
+                last_vanished_key = key;
+            }
+        }
     }
-    load_version(store, tenant, vault, version).await
-}
-
-/// Read and decode one specific chain version.
-async fn load_version(
-    store: &ObjectStore,
-    tenant: &TenantId,
-    vault: &Vault,
-    version: u64,
-) -> Result<Arc<CatalogSnapshot>, RepoError> {
-    let key = version_key(tenant, version).ok_or_else(|| RepoError::Corrupt {
-        key: String::new(),
-        detail: format!("version {version} is not a chain version"),
-    })?;
-    let Some(bytes) = store.read_plain(&key).await? else {
-        return Err(RepoError::Corrupt {
-            key,
-            detail: "head version vanished between listing and reading".into(),
-        });
-    };
-    let snapshot = CatalogSnapshot::decode(&bytes, vault, tenant, version)?;
-    Ok(Arc::new(snapshot))
+    Err(RepoError::Corrupt {
+        key: last_vanished_key,
+        detail: "head version vanished between listing and reading".into(),
+    })
 }
 
 #[cfg(test)]
@@ -106,9 +109,12 @@ mod tests {
             version_key(&tenant, 7).unwrap(),
             version_key(&tenant, 5).unwrap(),
         ];
-        assert_eq!(head_from_keys(&keys), Some(7));
-        assert_eq!(head_from_keys(&["unrelated/key.json".to_owned()]), None);
-        assert_eq!(head_from_keys(&[]), None);
+        assert_eq!(head_from_keys(&tenant, &keys), Some(7));
+        assert_eq!(
+            head_from_keys(&tenant, &["unrelated/key.json".to_owned()]),
+            None
+        );
+        assert_eq!(head_from_keys(&tenant, &[]), None);
     }
 
     #[tokio::test]

@@ -85,15 +85,12 @@ pub fn version_key(tenant: &TenantId, version: u64) -> Option<String> {
     tarn_core::chain::version_object_key(&versions_prefix(tenant), version)
 }
 
-/// Rebuild the version number of a chain key produced by [`version_key`].
-/// Only flat 20-digit names decode; anything else the listing picked up is
-/// not a chain version. The tenant prefix is not recoverable from a bare
-/// key, so the parse runs on the file name alone; head discovery uses the
-/// strict prefixed form.
+/// Rebuild the version number of a chain key under `tenant`'s version
+/// prefix. Only direct 20-digit names under [`versions_prefix`] decode;
+/// nested paths and foreign objects are ignored.
 #[must_use]
-pub fn parse_version(key: &str) -> Option<u64> {
-    let name = key.rsplit('/').next()?;
-    tarn_core::chain::parse_version_object("", name)
+pub fn parse_version(tenant: &TenantId, key: &str) -> Option<u64> {
+    tarn_core::chain::parse_version_object(&versions_prefix(tenant), key)
 }
 
 #[cfg(test)]
@@ -147,7 +144,10 @@ mod tests {
             version_key(&tenant, 10).unwrap(),
         ];
         keys.sort();
-        let versions: Vec<u64> = keys.iter().filter_map(|key| parse_version(key)).collect();
+        let versions: Vec<u64> = keys
+            .iter()
+            .filter_map(|key| parse_version(&tenant, key))
+            .collect();
         assert_eq!(versions, vec![10, 9, 1]);
     }
 
@@ -155,22 +155,27 @@ mod tests {
     fn version_parsing_rejects_non_chain_keys() {
         let tenant = TenantId::new("default").unwrap();
         let key = version_key(&tenant, 42).unwrap();
-        assert_eq!(parse_version(&key), Some(42));
+        assert_eq!(parse_version(&tenant, &key), Some(42));
 
-        // Full keys, bare names, foreign objects, tampered digits.
+        // Foreign prefixes, nested paths, bare names, version 0, and tampered digits.
         assert_eq!(
-            parse_version("_tarn/v1/tenants/default/catalog/versions/18446744073709551615.json"),
+            parse_version(
+                &tenant,
+                "_tarn/v1/tenants/default/catalog/versions/18446744073709551615.json"
+            ),
             None,
             "encoded u64::MAX is version 0, which no chain contains"
         );
-        assert_eq!(parse_version("18446744073709551614.json"), Some(1));
         for rejected in [
+            "18446744073709551614.json",
+            "_tarn/v1/tenants/other/catalog/versions/18446744073709551614.json",
+            "_tarn/v1/tenants/default/catalog/versions/nested/18446744073709551614.json",
             "_tarn/v1/tenants/default/catalog/versions/1844674407370955161.json",
             "_tarn/v1/tenants/default/catalog/versions/184467440737095516140.json",
             "_tarn/v1/tenants/default/catalog/versions/1844674407370955161x.json",
             "_tarn/v1/tenants/default/catalog/versions/current.json",
         ] {
-            assert_eq!(parse_version(rejected), None, "{rejected}");
+            assert_eq!(parse_version(&tenant, rejected), None, "{rejected}");
         }
     }
 }

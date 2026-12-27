@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::source::{SourceName, SourceSpec};
-use tarn_core::vault::{SealedObject, Vault};
+use tarn_core::vault::{SealedObject, Vault, VaultError};
 
 use crate::layout::TenantId;
 use crate::repository::RepoError;
@@ -109,6 +109,9 @@ impl CatalogSnapshot {
                 self.version
             )));
         }
+        if self.epoch.is_empty() {
+            return Err(RepoError::Encode("snapshot epoch is empty".into()));
+        }
         let aad = object_aad(tenant, version)?;
         let body = serde_json::to_value(self)
             .map_err(|err| RepoError::Encode(format!("version {version}: {err}")))?;
@@ -124,9 +127,9 @@ impl CatalogSnapshot {
     /// be silently skipped.
     ///
     /// # Errors
-    /// Returns [`RepoError::Corrupt`] for any envelope, version or
-    /// validation problem, and [`RepoError::Vault`] is impossible here:
-    /// unsealing failures are corruption of this object, not of the vault.
+    /// Returns [`RepoError::Vault`] when the configured vault provider or key
+    /// id does not match the stored envelope, and [`RepoError::Corrupt`] for
+    /// any envelope, authentication, version, or validation problem.
     pub fn decode(
         bytes: &[u8],
         vault: &Vault,
@@ -142,7 +145,12 @@ impl CatalogSnapshot {
             .map_err(|err| corrupt(format!("snapshot envelope does not parse: {err}")))?;
         let body = vault
             .unseal_object(&envelope, &aad)
-            .map_err(|err| corrupt(format!("snapshot envelope does not open: {err}")))?;
+            .map_err(|err| match err {
+                VaultError::ProviderMismatch(_) | VaultError::KeyMismatch { .. } => {
+                    RepoError::Vault(err)
+                }
+                other => corrupt(format!("snapshot envelope does not open: {other}")),
+            })?;
         let snapshot: Self = serde_json::from_value(body)
             .map_err(|err| corrupt(format!("snapshot body does not parse: {err}")))?;
         if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {

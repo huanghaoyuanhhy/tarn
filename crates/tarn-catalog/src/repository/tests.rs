@@ -59,13 +59,14 @@ fn mount_spec() -> MountSpec {
 
 /// Parsed version numbers currently in the chain, ascending.
 async fn chain_versions(catalog: &Catalog) -> Vec<u64> {
+    let tenant = TenantId::default_tenant();
     let mut versions: Vec<u64> = catalog
         .store()
-        .list(&versions_prefix(&TenantId::default_tenant()))
+        .list(&versions_prefix(&tenant))
         .await
         .unwrap()
         .iter()
-        .filter_map(|key| parse_version(key))
+        .filter_map(|key| parse_version(&tenant, key))
         .collect();
     versions.sort_unstable();
     versions
@@ -523,5 +524,103 @@ async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
             .unwrap()
             .version,
         3
+    );
+}
+
+#[tokio::test]
+async fn init_after_compaction_does_not_resurrect_genesis_or_poison_cache() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let initial = Catalog::new(store.clone(), Vault::Noop);
+    initial.init("epoch-1").await.unwrap();
+
+    // Advance past RETAINED_VERSIONS so compaction deletes version 1.
+    for i in 0..9u8 {
+        let name = SourceName::new(format!("src-{i}")).unwrap();
+        initial
+            .sources()
+            .put(&name, s3_spec("AKIA_1"), 100)
+            .await
+            .unwrap();
+    }
+    let versions_before = chain_versions(&initial).await;
+    assert!(!versions_before.contains(&1), "{versions_before:?}");
+
+    // A restarted server with a long eventual TTL runs init(): it must see
+    // the existing chain, keep its epoch, avoid resurrecting version 1, and
+    // warm its cache with the real head rather than an empty genesis.
+    let restarted = Catalog::with_cache_ttl(store.clone(), Vault::Noop, Duration::from_secs(60));
+    assert_eq!(restarted.init("epoch-new").await.unwrap(), "epoch-1");
+    assert_eq!(chain_versions(&restarted).await, versions_before);
+
+    let cached = restarted
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert_eq!(cached.version, 10);
+    assert_eq!(cached.sources.len(), 9);
+
+    // Restarting with a mismatched vault fails fast with RepoError::Vault
+    // instead of silently creating a zombie v1 or reporting corruption.
+    let wrong_vault = Catalog::new(
+        store,
+        Vault::Static(StaticKey::new("k1", &[0x55u8; 32]).unwrap()),
+    );
+    let err = wrong_vault.init("epoch-wrong").await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RepoError::Vault(tarn_core::vault::VaultError::ProviderMismatch(_))
+        ),
+        "expected vault provider mismatch, got {err}"
+    );
+}
+
+#[tokio::test]
+async fn init_rejects_empty_epoch_without_writing() {
+    let catalog = ram_catalog(Vault::Noop);
+    let err = catalog.init("").await.unwrap_err();
+    assert!(matches!(err, RepoError::Encode(_)), "{err}");
+    assert_eq!(chain_versions(&catalog).await, Vec::<u64>::new());
+}
+
+#[tokio::test]
+async fn nested_keys_under_versions_prefix_are_ignored() {
+    let catalog = ram_catalog(Vault::Noop);
+    catalog.init("epoch-1").await.unwrap();
+    let tenant = TenantId::default_tenant();
+    // Place a valid-looking 20-digit filename (version 99) in a nested
+    // subdirectory under versions/. Recursive LIST returns it, but strict
+    // prefix parsing must ignore it.
+    let nested_key = format!(
+        "{}nested/{:020}.json",
+        versions_prefix(&tenant),
+        u64::MAX - 99
+    );
+    catalog
+        .store()
+        .create_new(&nested_key, b"not-a-snapshot".to_vec())
+        .await
+        .unwrap();
+
+    let snapshot = catalog.snapshot().await.unwrap();
+    assert_eq!(snapshot.version, 1);
+}
+
+#[test]
+fn post_create_classification_preserves_fast_followers_and_catches_zombies() {
+    use super::{PostCreateVerdict, classify_post_create};
+
+    assert_eq!(classify_post_create(2, &[1, 2]), PostCreateVerdict::Head);
+    assert_eq!(
+        classify_post_create(2, &[1, 2, 3]),
+        PostCreateVerdict::Superseded { head_version: 3 }
+    );
+    assert_eq!(
+        classify_post_create(2, &[4, 5, 6, 7, 8, 9, 10, 11]),
+        PostCreateVerdict::Superseded { head_version: 11 }
+    );
+    assert_eq!(
+        classify_post_create(2, &[2, 4, 5, 6, 7, 8, 9, 10, 11]),
+        PostCreateVerdict::BelowHeadZombie
     );
 }
