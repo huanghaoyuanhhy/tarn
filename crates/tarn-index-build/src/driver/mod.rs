@@ -32,7 +32,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use tarn_catalog::repository::Catalog;
+use tarn_catalog::Catalog;
 use tarn_core::mount::MountPath;
 use tarn_index::crc32c::crc32c;
 use tarn_index::training::{Training, TrainingLimits};

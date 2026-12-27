@@ -52,7 +52,7 @@ fn compose(
 ) -> Result<BuildDriver<MountService>, Box<dyn std::error::Error>> {
     let store = tarn_storage::opendal::ObjectStore::from_source_spec(&config.storage)?;
     let vault = config.vault.build()?;
-    let catalog = tarn_catalog::repository::Catalog::new(store, vault);
+    let catalog = tarn_catalog::Catalog::new(store, vault);
     // One store cache per process: the resolver and the driver must read
     // Source data through the same cache (a `ram` Source is process-local).
     let store_cache = tarn_storage::store_cache::ObjectStoreCache::new();
@@ -276,7 +276,7 @@ fn report_outcome(outcome: &BuildOutcome) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use tarn_catalog::repository::Catalog;
+    use tarn_catalog::Catalog;
     use tarn_core::mount::{
         CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
     };
@@ -319,14 +319,12 @@ mod tests {
             .await;
         catalog.init("epoch-test").await.unwrap();
         catalog
-            .sources()
-            .put(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)
+            .put_source(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)
             .await
             .unwrap();
         let path = MountPath::new("/finance/reports").unwrap();
         catalog
-            .mounts()
-            .put(
+            .put_mount(
                 &path,
                 MountSpec {
                     source: SourceName::new("lake").unwrap(),

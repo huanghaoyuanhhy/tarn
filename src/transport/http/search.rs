@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use tarn_catalog::repository::RepoError;
+use tarn_catalog::RepoError;
 use tarn_core::query::SearchQuery;
 use tracing::info;
 

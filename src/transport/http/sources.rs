@@ -33,7 +33,7 @@ pub async fn put_source(
         ApiError::InvalidInput(format!("provider_config rejected: {}", err.message()))
     })?;
 
-    let outcome = state.catalog.sources().put(&name, spec, unix_now()).await?;
+    let outcome = state.catalog.put_source(&name, spec, unix_now()).await?;
     info!(
         source = %name,
         provider = outcome.entity.spec.provider_name(),
@@ -57,7 +57,7 @@ pub async fn put_source(
 pub async fn list_sources(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<SourceResponse>>, ApiError> {
-    let entities = state.catalog.sources().list().await?;
+    let entities = state.catalog.list_sources().await?;
     Ok(Json(
         entities.iter().map(SourceResponse::published).collect(),
     ))
@@ -75,7 +75,7 @@ pub async fn get_source(
     Path(raw_name): Path<String>,
 ) -> Result<Json<SourceResponse>, ApiError> {
     let name = valid_name(&raw_name)?;
-    let entity = state.catalog.sources().get(&name).await?;
+    let entity = state.catalog.get_source(&name).await?;
 
     // Fail on an inconsistent record instead: PUT validates the provider
     // config, so a stored spec that no longer builds is catalog corruption,
@@ -97,8 +97,8 @@ pub async fn get_source(
     Ok(Json(SourceResponse::probed(&entity, probe)))
 }
 
-/// `DELETE /v1/sources/{source_name}` — publish a tombstone; the physical
-/// storage is left untouched.
+/// `DELETE /v1/sources/{source_name}` — remove the Source from the catalog;
+/// the physical storage is left untouched.
 ///
 /// # Errors
 /// Returns `ApiError` for invalid names, races and catalog storage failures.
@@ -107,7 +107,7 @@ pub async fn delete_source(
     Path(raw_name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let name = valid_name(&raw_name)?;
-    state.catalog.sources().delete(&name, unix_now()).await?;
+    state.catalog.delete_source(&name).await?;
     info!(source = %name, "source deleted");
     Ok(StatusCode::NO_CONTENT)
 }

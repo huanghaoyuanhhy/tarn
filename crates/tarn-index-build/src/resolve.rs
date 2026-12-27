@@ -2,7 +2,7 @@
 
 use std::future::Future;
 
-use tarn_catalog::repository::{MountEntity, RepoError, SourceEntity};
+use tarn_catalog::{MountEntity, RepoError, SourceEntity};
 use tarn_core::mount::MountPath;
 use tarn_core::source::SourceName;
 use tarn_format_iceberg::TableSnapshot;

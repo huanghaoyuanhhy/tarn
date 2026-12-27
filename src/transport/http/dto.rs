@@ -5,7 +5,7 @@
 //! status analogue: computed on read, never persisted).
 
 use serde::Serialize;
-use tarn_catalog::repository::{MountEntity, SourceEntity};
+use tarn_catalog::{MountEntity, SourceEntity};
 use tarn_core::io::ObjectReads;
 use tarn_core::mount::{CachePolicy, TableFormat, VectorSchema};
 use tarn_core::schema::DataType;

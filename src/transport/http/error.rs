@@ -6,7 +6,7 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
-use tarn_catalog::repository::RepoError;
+use tarn_catalog::RepoError;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -80,9 +80,6 @@ impl From<RepoError> for ApiError {
                 Self::Internal(format!("credentials vault: {err}"))
             }
             RepoError::InvalidSpec(detail) => Self::InvalidInput(detail),
-            RepoError::UnsupportedSchema(version) => Self::Internal(format!(
-                "catalog schema version {version} is not supported; refusing to serve"
-            )),
             RepoError::Store(err) => {
                 tracing::error!(%err, "catalog store failure");
                 Self::Unavailable("catalog storage is temporarily unavailable".into())
@@ -176,15 +173,6 @@ mod tests {
         assert_eq!(
             body["message"],
             "internal error: credentials vault: sealed object was produced by the `none` provider, which is not the configured vault"
-        );
-
-        // An unsupported schema is refused rather than served.
-        let (status, body) = rendered(RepoError::UnsupportedSchema(7).into()).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-        assert_eq!(body["error"], "internal");
-        assert_eq!(
-            body["message"],
-            "internal error: catalog schema version 7 is not supported; refusing to serve"
         );
 
         // A store fault is a 503 whose message never leaks the backend.

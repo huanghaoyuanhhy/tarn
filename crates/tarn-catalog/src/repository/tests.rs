@@ -15,7 +15,8 @@ use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
 use tarn_core::vault::{StaticKey, Vault};
 use tarn_storage::opendal::ObjectStore;
 
-use super::{Catalog, RepoError};
+use super::Catalog;
+use crate::error::RepoError;
 use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
 
 fn ram_catalog(vault: Vault) -> Catalog {
@@ -76,7 +77,7 @@ async fn chain_versions(catalog: &Catalog) -> Vec<u64> {
 async fn an_uninitialized_catalog_reports_not_initialized() {
     let catalog = ram_catalog(Vault::Noop);
     let name = SourceName::new("lake").unwrap();
-    let err = catalog.sources().get(&name).await.unwrap_err();
+    let err = catalog.get_source(&name).await.unwrap_err();
     assert!(matches!(err, RepoError::NotInitialized), "{err}");
 }
 
@@ -96,8 +97,7 @@ async fn put_get_round_trip_preserves_created_at() {
     let name = SourceName::new("lake").unwrap();
 
     let first = catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_1"), 100)
+        .put_source(&name, s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
     assert!(first.created);
@@ -105,8 +105,7 @@ async fn put_get_round_trip_preserves_created_at() {
     assert_eq!(first.entity.updated_at, 100);
 
     let second = catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_2"), 200)
+        .put_source(&name, s3_spec("AKIA_2"), 200)
         .await
         .unwrap();
     assert!(!second.created, "an update is not a create");
@@ -114,7 +113,7 @@ async fn put_get_round_trip_preserves_created_at() {
     assert_eq!(second.entity.updated_at, 200);
     assert_ne!(first.entity.revision, second.entity.revision);
 
-    let fetched = catalog.sources().get(&name).await.unwrap();
+    let fetched = catalog.get_source(&name).await.unwrap();
     assert_eq!(fetched, second.entity);
 }
 
@@ -124,15 +123,13 @@ async fn an_identical_put_commits_nothing() {
     catalog.init("epoch-1").await.unwrap();
     let name = SourceName::new("lake").unwrap();
     let first = catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_1"), 100)
+        .put_source(&name, s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
     let versions_after_first = chain_versions(&catalog).await;
 
     let again = catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_1"), 200)
+        .put_source(&name, s3_spec("AKIA_1"), 200)
         .await
         .unwrap();
     assert!(!again.created);
@@ -143,7 +140,7 @@ async fn an_identical_put_commits_nothing() {
         "a no-op must not create a version"
     );
     assert_eq!(
-        catalog.sources().get(&name).await.unwrap().updated_at,
+        catalog.get_source(&name).await.unwrap().updated_at,
         100,
         "a no-op must not touch the entity"
     );
@@ -155,26 +152,24 @@ async fn delete_removes_and_then_404s() {
     catalog.init("epoch-1").await.unwrap();
     let name = SourceName::new("lake").unwrap();
     catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_1"), 100)
+        .put_source(&name, s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
 
-    catalog.sources().delete(&name, 200).await.unwrap();
+    catalog.delete_source(&name).await.unwrap();
     assert!(matches!(
-        catalog.sources().get(&name).await,
+        catalog.get_source(&name).await,
         Err(RepoError::NotFound)
     ));
-    // There are no tombstones: a second delete finds an absent entity.
+    // A second delete finds an absent entity.
     assert!(matches!(
-        catalog.sources().delete(&name, 300).await,
+        catalog.delete_source(&name).await,
         Err(RepoError::NotFound)
     ));
 
     // Recreating is an ordinary create again.
     let recreated = catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_2"), 400)
+        .put_source(&name, s3_spec("AKIA_2"), 400)
         .await
         .unwrap();
     assert!(recreated.created);
@@ -189,8 +184,7 @@ async fn snapshot_bodies_are_sealed_at_rest_and_plaintext_in_memory() {
     catalog.init("epoch-1").await.unwrap();
     let name = SourceName::new("lake").unwrap();
     catalog
-        .sources()
-        .put(&name, s3_spec("AKIA_VISIBLE"), 100)
+        .put_source(&name, s3_spec("AKIA_VISIBLE"), 100)
         .await
         .unwrap();
 
@@ -203,7 +197,7 @@ async fn snapshot_bodies_are_sealed_at_rest_and_plaintext_in_memory() {
         "stored snapshot leaks the access key"
     );
 
-    let fetched = catalog.sources().get(&name).await.unwrap();
+    let fetched = catalog.get_source(&name).await.unwrap();
     assert_eq!(fetched.spec, s3_spec("AKIA_VISIBLE"));
 }
 
@@ -218,8 +212,7 @@ async fn concurrent_puts_of_different_names_all_land() {
         tasks.spawn(async move {
             let name = SourceName::new(format!("lake-{writer}")).unwrap();
             catalog
-                .sources()
-                .put(&name, s3_spec(&format!("AKIA_{writer}")), 100)
+                .put_source(&name, s3_spec(&format!("AKIA_{writer}")), 100)
                 .await
                 .unwrap()
         });
@@ -228,7 +221,7 @@ async fn concurrent_puts_of_different_names_all_land() {
         joined.unwrap();
     }
 
-    let listed = catalog.sources().list().await.unwrap();
+    let listed = catalog.list_sources().await.unwrap();
     assert_eq!(listed.len(), 8, "every writer's entity must be present");
 
     // One create per writer plus the genesis: the chain is contiguous with
@@ -251,10 +244,7 @@ async fn concurrent_identical_puts_collapse_into_one_version() {
         let catalog = Arc::clone(&catalog);
         tasks.spawn(async move {
             let name = SourceName::new("lake").unwrap();
-            catalog
-                .sources()
-                .put(&name, s3_spec("AKIA_SAME"), 100)
-                .await
+            catalog.put_source(&name, s3_spec("AKIA_SAME"), 100).await
         });
     }
     let mut created_count = 0;
@@ -283,8 +273,7 @@ async fn concurrent_different_specs_race_to_a_last_writer_wins_state() {
         tasks.spawn(async move {
             let name = SourceName::new("lake").unwrap();
             catalog
-                .sources()
-                .put(&name, s3_spec(&format!("AKIA_{writer}")), 100)
+                .put_source(&name, s3_spec(&format!("AKIA_{writer}")), 100)
                 .await
                 .unwrap()
         });
@@ -294,8 +283,7 @@ async fn concurrent_different_specs_race_to_a_last_writer_wins_state() {
     }
 
     let final_entity = catalog
-        .sources()
-        .get(&SourceName::new("lake").unwrap())
+        .get_source(&SourceName::new("lake").unwrap())
         .await
         .unwrap();
     let winner = (0..6u8).any(|writer| final_entity.spec == s3_spec(&format!("AKIA_{writer}")));
@@ -321,8 +309,7 @@ async fn compaction_keeps_the_newest_eight_versions() {
     for writer in 0..12u8 {
         let name = SourceName::new(format!("lake-{writer}")).unwrap();
         catalog
-            .sources()
-            .put(&name, s3_spec("AKIA_1"), 100)
+            .put_source(&name, s3_spec("AKIA_1"), 100)
             .await
             .unwrap();
     }
@@ -341,7 +328,7 @@ async fn compaction_keeps_the_newest_eight_versions() {
     );
 
     // Compaction never loses entities: every one of the twelve is readable.
-    assert_eq!(catalog.sources().list().await.unwrap().len(), 12);
+    assert_eq!(catalog.list_sources().await.unwrap().len(), 12);
 }
 
 #[tokio::test]
@@ -350,20 +337,16 @@ async fn mounts_round_trip_like_sources() {
     catalog.init("epoch-1").await.unwrap();
     let path = MountPath::new("/finance/reports").unwrap();
 
-    let outcome = catalog
-        .mounts()
-        .put(&path, mount_spec(), 100)
-        .await
-        .unwrap();
+    let outcome = catalog.put_mount(&path, mount_spec(), 100).await.unwrap();
     assert!(outcome.created);
-    assert_eq!(catalog.mounts().get(&path).await.unwrap(), outcome.entity);
+    assert_eq!(catalog.get_mount(&path).await.unwrap(), outcome.entity);
 
-    let listed = catalog.mounts().list().await.unwrap();
+    let listed = catalog.list_mounts().await.unwrap();
     assert_eq!(listed, vec![outcome.entity.clone()]);
 
-    catalog.mounts().delete(&path, 200).await.unwrap();
+    catalog.delete_mount(&path).await.unwrap();
     assert!(matches!(
-        catalog.mounts().get(&path).await,
+        catalog.get_mount(&path).await,
         Err(RepoError::NotFound)
     ));
 }
@@ -377,11 +360,7 @@ async fn the_index_id_is_write_once_and_recreated_mounts_get_a_fresh_one() {
     catalog.init("epoch-1").await.unwrap();
     let path = MountPath::new("/finance/reports").unwrap();
 
-    let first = catalog
-        .mounts()
-        .put(&path, mount_spec(), 100)
-        .await
-        .unwrap();
+    let first = catalog.put_mount(&path, mount_spec(), 100).await.unwrap();
     assert!(first.created);
     let minted = &first.entity.index_id;
     let parsed = uuid::Uuid::parse_str(minted)
@@ -389,25 +368,17 @@ async fn the_index_id_is_write_once_and_recreated_mounts_get_a_fresh_one() {
     assert_eq!(parsed.to_string(), *minted, "the canonical spelling");
 
     // A no-op put and a spec update both keep the id: only creation mints.
-    let again = catalog
-        .mounts()
-        .put(&path, mount_spec(), 150)
-        .await
-        .unwrap();
+    let again = catalog.put_mount(&path, mount_spec(), 150).await.unwrap();
     assert!(!again.created);
     assert_eq!(again.entity.index_id, *minted);
     let mut changed = mount_spec();
     changed.cache_policy.metadata_ttl_seconds = 600;
-    let updated = catalog.mounts().put(&path, changed, 200).await.unwrap();
+    let updated = catalog.put_mount(&path, changed, 200).await.unwrap();
     assert_eq!(updated.entity.index_id, *minted);
 
     // Delete-and-recreate is a fresh incarnation with a fresh id.
-    catalog.mounts().delete(&path, 300).await.unwrap();
-    let second = catalog
-        .mounts()
-        .put(&path, mount_spec(), 400)
-        .await
-        .unwrap();
+    catalog.delete_mount(&path).await.unwrap();
+    let second = catalog.put_mount(&path, mount_spec(), 400).await.unwrap();
     assert!(second.created);
     assert_ne!(second.entity.index_id, *minted);
 }
@@ -422,14 +393,10 @@ async fn an_invalid_spec_fails_before_any_write() {
     if let SourceSpec::S3(config) = &mut invalid {
         config.bucket = String::new();
     }
-    let err = catalog
-        .sources()
-        .put(&name, invalid, 100)
-        .await
-        .unwrap_err();
+    let err = catalog.put_source(&name, invalid, 100).await.unwrap_err();
     assert!(matches!(err, RepoError::InvalidSpec(_)), "{err}");
     assert!(
-        catalog.sources().get(&name).await.is_err(),
+        catalog.get_source(&name).await.is_err(),
         "nothing was written"
     );
 }
@@ -450,8 +417,7 @@ async fn eventual_snapshot_reuses_cache_within_ttl_and_strong_probes_live() {
 
     // An external writer advances the chain to v2.
     writer
-        .sources()
-        .put(&SourceName::new("lake").unwrap(), s3_spec("AKIA_1"), 100)
+        .put_source(&SourceName::new("lake").unwrap(), s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
 
@@ -490,8 +456,7 @@ async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
     assert_eq!(v1.version, 1);
 
     writer
-        .sources()
-        .put(&SourceName::new("s1").unwrap(), s3_spec("AKIA_1"), 100)
+        .put_source(&SourceName::new("s1").unwrap(), s3_spec("AKIA_1"), 100)
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -513,8 +478,7 @@ async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
         2
     );
     writer
-        .sources()
-        .put(&SourceName::new("s2").unwrap(), s3_spec("AKIA_2"), 200)
+        .put_source(&SourceName::new("s2").unwrap(), s3_spec("AKIA_2"), 200)
         .await
         .unwrap();
     assert_eq!(
@@ -537,8 +501,7 @@ async fn init_after_compaction_does_not_resurrect_genesis_or_poison_cache() {
     for i in 0..9u8 {
         let name = SourceName::new(format!("src-{i}")).unwrap();
         initial
-            .sources()
-            .put(&name, s3_spec("AKIA_1"), 100)
+            .put_source(&name, s3_spec("AKIA_1"), 100)
             .await
             .unwrap();
     }

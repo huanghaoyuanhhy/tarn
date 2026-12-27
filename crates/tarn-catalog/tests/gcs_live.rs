@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use tarn_catalog::repository::{Catalog, RepoError};
+use tarn_catalog::{Catalog, RepoError};
 use tarn_core::source::{GcsCredentials, GcsProviderConfig, SourceName, SourceSpec};
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
@@ -179,36 +179,33 @@ async fn repository_lifecycle_over_gcs() {
     let name = SourceName::new(format!("gcs-live-{}", uuid::Uuid::new_v4().simple())).unwrap();
 
     let created = catalog
-        .sources()
-        .put(&name, source_spec("bucket-a"), 100)
+        .put_source(&name, source_spec("bucket-a"), 100)
         .await
         .unwrap();
     assert!(created.created);
     assert_eq!(created.entity.created_at, 100);
-    assert_eq!(catalog.sources().get(&name).await.unwrap(), created.entity);
+    assert_eq!(catalog.get_source(&name).await.unwrap(), created.entity);
 
     let updated = catalog
-        .sources()
-        .put(&name, source_spec("bucket-b"), 200)
+        .put_source(&name, source_spec("bucket-b"), 200)
         .await
         .unwrap();
     assert!(!updated.created);
     assert_eq!(updated.entity.created_at, 100);
     assert_ne!(updated.entity.revision, created.entity.revision);
 
-    catalog.sources().delete(&name, 300).await.unwrap();
+    catalog.delete_source(&name).await.unwrap();
     assert!(matches!(
-        catalog.sources().get(&name).await,
+        catalog.get_source(&name).await,
         Err(RepoError::NotFound)
     ));
     assert!(
-        catalog.sources().list().await.unwrap().is_empty(),
+        catalog.list_sources().await.unwrap().is_empty(),
         "deletion is absence from the snapshot, not a tombstone"
     );
 
     let recreated = catalog
-        .sources()
-        .put(&name, source_spec("bucket-c"), 400)
+        .put_source(&name, source_spec("bucket-c"), 400)
         .await
         .unwrap();
     assert!(recreated.created);
@@ -226,21 +223,19 @@ async fn recreate_after_delete_gets_a_fresh_revision_over_gcs() {
     let name = SourceName::new(format!("gcs-aba-{}", uuid::Uuid::new_v4().simple())).unwrap();
 
     let first = catalog
-        .sources()
-        .put(&name, source_spec("bucket-a"), 100)
+        .put_source(&name, source_spec("bucket-a"), 100)
         .await
         .unwrap();
-    catalog.sources().delete(&name, 200).await.unwrap();
+    catalog.delete_source(&name).await.unwrap();
     let recreated = catalog
-        .sources()
-        .put(&name, source_spec("bucket-a"), 300)
+        .put_source(&name, source_spec("bucket-a"), 300)
         .await
         .unwrap();
 
     assert!(recreated.created);
     assert_ne!(recreated.entity.revision, first.entity.revision);
     assert_eq!(
-        catalog.sources().get(&name).await.unwrap().revision,
+        catalog.get_source(&name).await.unwrap().revision,
         recreated.entity.revision
     );
 }

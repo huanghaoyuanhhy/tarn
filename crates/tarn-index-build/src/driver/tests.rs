@@ -18,7 +18,7 @@ use crate::plan::{
 };
 use crate::reduce::read_segment_whole;
 use crate::resolve::ResolvedBuild;
-use tarn_catalog::repository::RepoError;
+use tarn_catalog::RepoError;
 use tarn_core::mount::{
     CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
 };
@@ -60,24 +60,22 @@ impl BuildResolver for TestResolver {
     ) -> Result<ResolvedBuild, crate::resolve::BuildResolveError> {
         let mount = self
             .catalog
-            .mounts()
-            .get(path)
+            .get_mount(path)
             .await
             .map_err(|err| match err {
                 RepoError::NotFound => crate::resolve::BuildResolveError::MountMissing,
                 other => crate::resolve::BuildResolveError::Repo(other),
             })?;
-        let source = self
-            .catalog
-            .sources()
-            .get(&mount.spec.source)
-            .await
-            .map_err(|err| match err {
-                RepoError::NotFound => {
-                    crate::resolve::BuildResolveError::SourceMissing(mount.spec.source.clone())
-                }
-                other => crate::resolve::BuildResolveError::Repo(other),
-            })?;
+        let source =
+            self.catalog
+                .get_source(&mount.spec.source)
+                .await
+                .map_err(|err| match err {
+                    RepoError::NotFound => {
+                        crate::resolve::BuildResolveError::SourceMissing(mount.spec.source.clone())
+                    }
+                    other => crate::resolve::BuildResolveError::Repo(other),
+                })?;
         let store = self.store_cache.get(&source.spec)?;
         let resolver = PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
         let snapshot = IcebergReader::new(store, resolver)
@@ -270,14 +268,12 @@ async fn write_parquet(fixture: &Fixture, key: &str, file: &TestFile) {
 async fn register_lake(fixture: &Fixture) {
     fixture
         .catalog
-        .sources()
-        .put(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)
+        .put_source(&SourceName::new("lake").unwrap(), SourceSpec::Ram, 1)
         .await
         .unwrap();
     fixture
         .catalog
-        .mounts()
-        .put(&mount_path(), mount_spec(), 1)
+        .put_mount(&mount_path(), mount_spec(), 1)
         .await
         .unwrap();
 }
@@ -363,11 +359,10 @@ async fn persist_plan_at(
         let uri = format!("s3://fixture-bucket/{prefix}/part-{target}.parquet");
         position_deletes.push(write_delete_file(fixture, index, &uri, positions).await);
     }
-    let mount = fixture.catalog.mounts().get(&mount_path()).await.unwrap();
+    let mount = fixture.catalog.get_mount(&mount_path()).await.unwrap();
     let source = fixture
         .catalog
-        .sources()
-        .get(&SourceName::new("lake").unwrap())
+        .get_source(&SourceName::new("lake").unwrap())
         .await
         .unwrap();
     let config = build_config();
@@ -798,7 +793,7 @@ async fn the_closed_loop_freezes_the_accepted_manifest() {
         .await
         .unwrap();
     // The captured identity is the mount's engine-minted system binding.
-    let mount = fixture.catalog.mounts().get(&mount_path()).await.unwrap();
+    let mount = fixture.catalog.get_mount(&mount_path()).await.unwrap();
     assert_eq!(outcome.index_id, mount.index_id);
     let plan_view = captured_plan(&outcome);
     let BuildState::Published {
@@ -1423,8 +1418,7 @@ async fn invalidation_ends_the_build_and_refuses_its_record() {
     changed.cache_policy.metadata_ttl_seconds = 600;
     fixture
         .catalog
-        .mounts()
-        .put(&mount_path(), changed, 2)
+        .put_mount(&mount_path(), changed, 2)
         .await
         .unwrap();
 
@@ -2388,8 +2382,7 @@ async fn revision_changes_stop_the_build_and_refuse_late_results() {
     changed.cache_policy.metadata_ttl_seconds = 900;
     fixture
         .catalog
-        .mounts()
-        .put(&mount_path(), changed, 2)
+        .put_mount(&mount_path(), changed, 2)
         .await
         .unwrap();
 
@@ -3237,8 +3230,7 @@ async fn a_revision_change_invalidates_the_resume() {
     changed.cache_policy.metadata_ttl_seconds = 900;
     fixture
         .catalog
-        .mounts()
-        .put(&mount_path(), changed, unix_now())
+        .put_mount(&mount_path(), changed, unix_now())
         .await
         .unwrap();
 

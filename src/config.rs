@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use serde::Deserialize;
-use tarn_catalog::repository::DEFAULT_CATALOG_CACHE_TTL;
+use tarn_catalog::DEFAULT_CATALOG_CACHE_TTL;
 use tarn_core::source::SourceSpec;
 use tarn_core::vault::{StaticKey, Vault};
 use tarn_storage::cache::{CacheEngine, CacheLayout, IndexCacheConfig};

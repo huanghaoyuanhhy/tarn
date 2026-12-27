@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::{get, post, put};
-use tarn_catalog::repository::Catalog;
+use tarn_catalog::Catalog;
 
 use crate::service::{MountService, SearchService};
 

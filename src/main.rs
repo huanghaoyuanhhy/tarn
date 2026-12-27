@@ -20,7 +20,7 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use config::{Config, VaultConfig};
-use tarn_catalog::repository::Catalog;
+use tarn_catalog::Catalog;
 use tarn_storage::opendal::ObjectStore;
 use transport::http::{AppState, router};
 

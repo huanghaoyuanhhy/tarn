@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use moka::policy::EvictionPolicy;
 use moka::sync::Cache;
-use tarn_catalog::layout::TenantId;
-use tarn_catalog::repository::{Catalog, MountEntity, RepoError, SourceEntity};
-use tarn_catalog::snapshot::CatalogSnapshot;
+use tarn_catalog::{Catalog, CatalogSnapshot, MountEntity, RepoError, SourceEntity};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::io::ObjectReads;
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
@@ -228,8 +226,9 @@ impl MountService {
         // One snapshot per request: the mount and its Source are read from
         // the same committed catalog version, so they can never disagree.
         let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
-        let entity =
-            catalog_mount(&self.catalog.tenant(), &catalog, path).ok_or(MountError::NotFound)?;
+        let entity = catalog
+            .mount(&self.catalog.tenant(), path)
+            .ok_or(MountError::NotFound)?;
 
         let observation = match entity.spec.format {
             TableFormat::Iceberg => self
@@ -401,8 +400,9 @@ impl MountService {
             .snapshot_with(consistency)
             .await
             .map_err(MountError::Repo)?;
-        let entity =
-            catalog_mount(&self.catalog.tenant(), &catalog, path).ok_or(MountError::NotFound)?;
+        let entity = catalog
+            .mount(&self.catalog.tenant(), path)
+            .ok_or(MountError::NotFound)?;
         let declared = entity.spec.vector_schema.dimension;
         if declared as usize != query.vector.len() {
             return Err(MountError::DimensionMismatch {
@@ -477,7 +477,8 @@ impl MountService {
             .snapshot()
             .await
             .map_err(tarn_index_build::BuildResolveError::Repo)?;
-        let entity = catalog_mount(&self.catalog.tenant(), &catalog, path)
+        let entity = catalog
+            .mount(&self.catalog.tenant(), path)
             .ok_or(tarn_index_build::BuildResolveError::MountMissing)?;
         if matches!(
             entity.spec.format,
@@ -511,21 +512,6 @@ fn map_reader_error(err: ReaderError) -> ResolveFault {
     }
 }
 
-/// The Mount entity a resolved snapshot carries under `path`. The snapshot's
-/// keys are validated at decode, so the entry is rebuilt against the stored
-/// canonical key, not the request's spelling. The tenant is the one the
-/// snapshot was resolved under.
-fn catalog_mount(
-    tenant: &TenantId,
-    snapshot: &CatalogSnapshot,
-    path: &MountPath,
-) -> Option<MountEntity> {
-    let (_, entry) = snapshot.mounts.get_key_value(path.as_str())?;
-    Some(tarn_catalog::repository::mount_from_snapshot(
-        tenant, path, entry,
-    ))
-}
-
 /// The Source record a mount names, read from the request's resolved
 /// snapshot — or `SourceMissing` when the snapshot does not carry it,
 /// i.e. it was deleted in a version this request did not resolve.
@@ -533,13 +519,9 @@ fn resolve_source_from(
     catalog: &CatalogSnapshot,
     entity: &MountEntity,
 ) -> Result<SourceEntity, ResolveFault> {
-    let Some((_, entry)) = catalog.sources.get_key_value(entity.spec.source.as_str()) else {
-        return Err(ResolveFault::SourceMissing(entity.spec.source.clone()));
-    };
-    Ok(tarn_catalog::repository::source_from_snapshot(
-        &entity.spec.source,
-        entry,
-    ))
+    catalog
+        .source(&entity.spec.source)
+        .ok_or_else(|| ResolveFault::SourceMissing(entity.spec.source.clone()))
 }
 
 /// The request-scoped view of a mounted table for search (search design
@@ -1022,8 +1004,7 @@ mod tests {
     async fn register_iceberg_mount(service: &MountService, column: &str) -> MountPath {
         let source = service
             .catalog
-            .sources()
-            .put(
+            .put_source(
                 &SourceName::new("lake").unwrap(),
                 SourceSpec::Ram,
                 unix_now(),
@@ -1047,8 +1028,7 @@ mod tests {
         };
         service
             .catalog
-            .mounts()
-            .put(
+            .put_mount(
                 &MountPath::new("/finance/reports").unwrap(),
                 spec,
                 unix_now(),
@@ -1130,11 +1110,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let mount = service.catalog.mounts().get(&path).await.unwrap();
+        let mount = service.catalog.get_mount(&path).await.unwrap();
         let source = service
             .catalog
-            .sources()
-            .get(&SourceName::new("lake").unwrap())
+            .get_source(&SourceName::new("lake").unwrap())
             .await
             .unwrap();
 
@@ -1180,8 +1159,7 @@ mod tests {
         // Deleting the Source breaks the mount at resolution time.
         service
             .catalog
-            .sources()
-            .delete(&SourceName::new("lake").unwrap(), unix_now())
+            .delete_source(&SourceName::new("lake").unwrap())
             .await
             .unwrap();
         let error = service.view(&path).await.unwrap().observation.unwrap_err();
@@ -1308,8 +1286,7 @@ mod tests {
     ) -> MountPath {
         service
             .catalog
-            .sources()
-            .put(
+            .put_source(
                 &SourceName::new("lake").unwrap(),
                 SourceSpec::Ram,
                 unix_now(),
@@ -1333,19 +1310,17 @@ mod tests {
         let path = MountPath::new(path).unwrap();
         service
             .catalog
-            .mounts()
-            .put(&path, spec, unix_now())
+            .put_mount(&path, spec, unix_now())
             .await
             .unwrap();
         path
     }
 
     async fn backdate_snapshot_cache(service: &MountService, path: &MountPath, age: Duration) {
-        let mount = service.catalog.mounts().get(path).await.unwrap();
+        let mount = service.catalog.get_mount(path).await.unwrap();
         let source = service
             .catalog
-            .sources()
-            .get(&SourceName::new("lake").unwrap())
+            .get_source(&SourceName::new("lake").unwrap())
             .await
             .unwrap();
         let key = SnapshotCacheKey {
@@ -1483,12 +1458,11 @@ mod tests {
 
         // Updating the mount mints a new mount_revision, immediately missing
         // the cache without waiting for TTL expiry.
-        let mut updated = service.catalog.mounts().get(&path).await.unwrap().spec;
+        let mut updated = service.catalog.get_mount(&path).await.unwrap().spec;
         updated.cache_policy.metadata_ttl_seconds = 600;
         service
             .catalog
-            .mounts()
-            .put(&path, updated, unix_now())
+            .put_mount(&path, updated, unix_now())
             .await
             .unwrap();
 

@@ -8,8 +8,6 @@
 //! so the lexicographically first key of an ascending listing is the newest
 //! version.
 
-pub const CATALOG_PREFIX: &str = "_tarn/v1";
-
 /// Root of the per-tenant subtrees: the catalog version chain, the index
 /// plane and the build workspace are siblings under one tenant.
 pub const TENANTS_PREFIX: &str = "_tarn/v1/tenants/";

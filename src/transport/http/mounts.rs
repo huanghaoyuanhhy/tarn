@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use tarn_catalog::repository::RepoError;
+use tarn_catalog::RepoError;
 use tarn_core::mount::{MountPath, MountSpec};
 use tracing::{info, warn};
 
@@ -29,10 +29,10 @@ pub async fn put_mount(
     spec.validate()
         .map_err(|err| ApiError::InvalidInput(err.to_string()))?;
     // Fail fast when the referenced Source is not registered. The catalog
-    // provides no cross-entity transaction: the Source may still be deleted
-    // or recreated afterwards, so the Mount only ever holds its logical name
-    // and must be resolved again when used (design/catalog.md §10).
-    if let Err(err) = state.catalog.sources().get(&spec.source).await {
+    // provides no cross-entity foreign key: the Source may still be deleted
+    // or recreated afterwards, so the Mount only holds its logical name and
+    // is resolved against the same snapshot on read (design/catalog.md §9).
+    if let Err(err) = state.catalog.get_source(&spec.source).await {
         return Err(match err {
             RepoError::NotFound => ApiError::NotFound(format!(
                 "source {} is not registered; register it before mounting",
@@ -42,7 +42,7 @@ pub async fn put_mount(
         });
     }
 
-    let outcome = state.catalog.mounts().put(&path, spec, unix_now()).await?;
+    let outcome = state.catalog.put_mount(&path, spec, unix_now()).await?;
     info!(
         mount = %path,
         source = %outcome.entity.spec.source,
@@ -65,7 +65,7 @@ pub async fn put_mount(
 pub async fn list_mounts(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<MountResponse>>, ApiError> {
-    let entities = state.catalog.mounts().list().await.map_err(mount_error)?;
+    let entities = state.catalog.list_mounts().await.map_err(mount_error)?;
     Ok(Json(
         entities.iter().map(MountResponse::published).collect(),
     ))
@@ -77,8 +77,8 @@ pub async fn list_mounts(
 /// missing mount or a catalog fault fails the request.
 ///
 /// # Errors
-/// Returns `ApiError::NotFound` for missing or tombstoned mounts and the
-/// catalog error categories for repository failures.
+/// Returns `ApiError::NotFound` for missing mounts and the catalog error
+/// categories for repository failures.
 pub async fn get_mount(
     State(state): State<Arc<AppState>>,
     Path(raw_path): Path<String>,
@@ -88,8 +88,7 @@ pub async fn get_mount(
     Ok(Json(MountResponse::of_view(&view)))
 }
 
-/// `DELETE /v1/mounts/{*path}` — unmount the path by publishing a tombstone.
-/// Route caches do not exist yet, so there is nothing to evict.
+/// `DELETE /v1/mounts/{*path}` — remove the mount from the catalog.
 ///
 /// # Errors
 /// Returns `ApiError` for invalid paths, races and catalog storage failures.
@@ -100,8 +99,7 @@ pub async fn delete_mount(
     let path = valid_path(&raw_path)?;
     state
         .catalog
-        .mounts()
-        .delete(&path, unix_now())
+        .delete_mount(&path)
         .await
         .map_err(mount_error)?;
     info!(mount = %path, "mount deleted");

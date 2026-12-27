@@ -3,14 +3,12 @@
 //! Every chain object is a complete snapshot of the tenant's entities,
 //! wrapped in the vault's JSON envelope ([`tarn_core::vault::SealedObject`]):
 //! under an encrypting vault the whole body is AES-256-GCM ciphertext bound
-//! to the object's own storage key, under [`Vault::Noop`] the body is nested
-//! verbatim — either way the envelope is the only stored shape, so no
-//! per-field decision ever decides what is protected. There are no
-//! tombstones — a deleted entity is simply absent from newer snapshots — and
-//! no per-entity objects. A body whose embedded `version` disagrees with the
-//! key it is read under is rejected, and the same key binds the envelope's
-//! associated data, so an object cannot be replayed under another tenant or
-//! another chain version.
+//! to the object's own storage key, and under [`Vault::Noop`] the body is
+//! nested verbatim — either way the envelope is the only stored shape.
+//! Deleted entities are simply absent from newer snapshots. A body whose
+//! embedded `version` disagrees with the key it is read under is rejected,
+//! and the same key binds the envelope's associated data so an object cannot
+//! be replayed under another tenant or another chain version.
 
 use std::collections::BTreeMap;
 
@@ -19,21 +17,46 @@ use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::source::{SourceName, SourceSpec};
 use tarn_core::vault::{SealedObject, Vault, VaultError};
 
+use crate::error::RepoError;
 use crate::layout::TenantId;
-use crate::repository::RepoError;
 
 /// Snapshot envelope schema version. An unknown value must fail closed.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
 
-/// One entity's state inside a snapshot. Always active: deletion removes the
-/// entry instead of marking it.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct EntityEntry<S> {
+/// The published state of a Source, as returned by reads and writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceEntity {
+    pub name: SourceName,
+    pub spec: SourceSpec,
     pub revision: String,
     pub created_at: u64,
     pub updated_at: u64,
-    pub spec: S,
+}
+
+/// The published state of a Mount, as returned by reads and writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MountEntity {
+    /// The tenant the entity belongs to, carried so the index plane can
+    /// scope its keys without re-deriving it.
+    pub tenant: String,
+    pub path: MountPath,
+    pub spec: MountSpec,
+    pub revision: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    /// The engine-minted index-plane identity, frozen at the mount's first
+    /// creation and never changed by updates.
+    pub index_id: String,
+}
+
+/// One Source's stored state inside a snapshot.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceEntry {
+    pub revision: String,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub spec: SourceSpec,
 }
 
 /// The engine-maintained binding of a mount to its index-plane identity. The
@@ -46,7 +69,7 @@ pub struct MountSystem {
     pub index_id: String,
 }
 
-/// One mount's state inside a snapshot: the same envelope as a Source plus
+/// One Mount's stored state inside a snapshot: the Source entry fields plus
 /// the write-once [`MountSystem`] binding.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -59,9 +82,7 @@ pub struct MountEntry {
 }
 
 /// The complete current state of one tenant's catalog, as committed in one
-/// version object. Map keys are the raw entity names and mount paths — the
-/// percent-encoding of the per-entity object keys has no reason to exist
-/// inside a JSON document.
+/// version object. Map keys are canonical entity names and mount paths.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogSnapshot {
@@ -71,7 +92,7 @@ pub struct CatalogSnapshot {
     pub version: u64,
     /// Changes only when the entire catalog is deliberately reinitialized.
     pub epoch: String,
-    pub sources: BTreeMap<String, EntityEntry<SourceSpec>>,
+    pub sources: BTreeMap<String, SourceEntry>,
     pub mounts: BTreeMap<String, MountEntry>,
 }
 
@@ -88,36 +109,75 @@ impl CatalogSnapshot {
         }
     }
 
+    /// Look up one Source in this snapshot.
+    #[must_use]
+    pub fn source(&self, name: &SourceName) -> Option<SourceEntity> {
+        self.sources
+            .get(name.as_str())
+            .map(|entry| source_entity(name, entry))
+    }
+
+    /// Look up one Mount in this snapshot under `tenant`.
+    #[must_use]
+    pub fn mount(&self, tenant: &TenantId, path: &MountPath) -> Option<MountEntity> {
+        self.mounts
+            .get(path.as_str())
+            .map(|entry| mount_entity(tenant, path, entry))
+    }
+
+    /// All active Sources in this snapshot, ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::Corrupt`] if a map key is not a valid source name.
+    pub fn list_sources(&self) -> Result<Vec<SourceEntity>, RepoError> {
+        self.sources
+            .iter()
+            .map(|(name, entry)| {
+                let name = SourceName::new(name).map_err(|_| RepoError::Corrupt {
+                    key: name.clone(),
+                    detail: "snapshot source key is not a valid source name".into(),
+                })?;
+                Ok(source_entity(&name, entry))
+            })
+            .collect()
+    }
+
+    /// All active Mounts in this snapshot under `tenant`, ordered by path.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::Corrupt`] if a map key is not a valid mount path.
+    pub fn list_mounts(&self, tenant: &TenantId) -> Result<Vec<MountEntity>, RepoError> {
+        self.mounts
+            .iter()
+            .map(|(path, entry)| {
+                let path = MountPath::new(path).map_err(|_| RepoError::Corrupt {
+                    key: path.clone(),
+                    detail: "snapshot mount key is not a valid mount path".into(),
+                })?;
+                Ok(mount_entity(tenant, &path, entry))
+            })
+            .collect()
+    }
+
     /// Encode the snapshot for storage: serialize the body and hand it to
     /// the vault's object envelope, which seals it — or nests it verbatim
     /// under [`Vault::Noop`] — with the version object's own key bound as
     /// associated data.
     ///
     /// # Errors
-    /// Returns [`RepoError::Encode`] when the snapshot cannot be serialized
-    /// or `version` is not the version the snapshot commits as, and
-    /// [`RepoError::Vault`] when sealing fails.
-    pub fn encode(
-        &self,
-        vault: &Vault,
-        tenant: &TenantId,
-        version: u64,
-    ) -> Result<Vec<u8>, RepoError> {
-        if version != self.version {
-            return Err(RepoError::Encode(format!(
-                "snapshot body says version {} but is encoded as {version}",
-                self.version
-            )));
-        }
+    /// Returns [`RepoError::Encode`] when the snapshot cannot be serialized,
+    /// its version is 0, or its epoch is empty, and [`RepoError::Vault`] when
+    /// sealing fails.
+    pub fn encode(&self, vault: &Vault, tenant: &TenantId) -> Result<Vec<u8>, RepoError> {
         if self.epoch.is_empty() {
             return Err(RepoError::Encode("snapshot epoch is empty".into()));
         }
-        let aad = object_aad(tenant, version)?;
+        let aad = object_aad(tenant, self.version)?;
         let body = serde_json::to_value(self)
-            .map_err(|err| RepoError::Encode(format!("version {version}: {err}")))?;
+            .map_err(|err| RepoError::Encode(format!("version {}: {err}", self.version)))?;
         let envelope = vault.seal_object(body, &aad)?;
         serde_json::to_vec(&envelope)
-            .map_err(|err| RepoError::Encode(format!("version {version}: {err}")))
+            .map_err(|err| RepoError::Encode(format!("version {}: {err}", self.version)))
     }
 
     /// Decode and fully validate one stored snapshot: envelope shape and
@@ -200,6 +260,28 @@ impl CatalogSnapshot {
     }
 }
 
+fn source_entity(name: &SourceName, entry: &SourceEntry) -> SourceEntity {
+    SourceEntity {
+        name: name.clone(),
+        spec: entry.spec.clone(),
+        revision: entry.revision.clone(),
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+    }
+}
+
+fn mount_entity(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
+    MountEntity {
+        tenant: tenant.to_string(),
+        path: path.clone(),
+        spec: entry.spec.clone(),
+        revision: entry.revision.clone(),
+        created_at: entry.created_at,
+        updated_at: entry.updated_at,
+        index_id: entry.system.index_id.clone(),
+    }
+}
+
 /// Associated data binding a sealed snapshot to its own object key, so an
 /// object cannot be replayed under another tenant or another chain version.
 fn object_aad(tenant: &TenantId, version: u64) -> Result<String, RepoError> {
@@ -210,8 +292,12 @@ fn object_aad(tenant: &TenantId, version: u64) -> Result<String, RepoError> {
 /// Rebuild the version object key from the tenant and version — for error
 /// messages; `layout::version_key` is the authoritative builder.
 fn version_key_name(tenant: &TenantId, version: u64) -> String {
-    crate::layout::version_key(tenant, version)
-        .unwrap_or_else(|| format!("tenants/{}/versions/<invalid:{version}>", tenant.as_str()))
+    crate::layout::version_key(tenant, version).unwrap_or_else(|| {
+        format!(
+            "{}<invalid:{version}>",
+            crate::layout::versions_prefix(tenant)
+        )
+    })
 }
 
 /// Whether the value is a canonical hyphenated lowercase UUID — the one
@@ -258,7 +344,7 @@ mod tests {
             serde_json::to_string(&snapshot).unwrap(),
             r#"{"schema_version":2,"version":1,"epoch":"epoch-1","sources":{},"mounts":{}}"#
         );
-        let bytes = snapshot.encode(&Vault::Noop, &tenant(), 1).unwrap();
+        let bytes = snapshot.encode(&Vault::Noop, &tenant()).unwrap();
         let body_text =
             r#"{"epoch":"epoch-1","mounts":{},"schema_version":2,"sources":{},"version":1}"#;
         let digest = Sha256::digest(body_text.as_bytes());
@@ -318,7 +404,7 @@ mod tests {
         // The entry survives the envelope's encode/decode round trip.
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         snapshot.mounts.insert("/finance/reports".into(), entry);
-        let bytes = snapshot.encode(&Vault::Noop, &tenant(), 1).unwrap();
+        let bytes = snapshot.encode(&Vault::Noop, &tenant()).unwrap();
         let decoded = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant(), 1).unwrap();
         assert_eq!(
             decoded.mounts["/finance/reports"].system.index_id,
@@ -350,7 +436,7 @@ mod tests {
                     },
                 },
             );
-            let bytes = snapshot.encode(&Vault::Noop, &tenant, 1).unwrap();
+            let bytes = snapshot.encode(&Vault::Noop, &tenant).unwrap();
             let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 1).unwrap_err();
             let RepoError::Corrupt { detail, .. } = err else {
                 panic!("expected corruption for {bad:?}");
@@ -363,7 +449,7 @@ mod tests {
     fn decode_rejects_tampered_bodies() {
         let tenant = tenant();
         let good = CatalogSnapshot::genesis(1, "epoch-1")
-            .encode(&Vault::Noop, &tenant, 1)
+            .encode(&Vault::Noop, &tenant)
             .unwrap();
 
         // A flipped byte inside a string value stays valid JSON but fails
@@ -408,7 +494,7 @@ mod tests {
     fn the_body_must_agree_with_its_key_version() {
         let tenant = tenant();
         let bytes = CatalogSnapshot::genesis(4, "epoch-1")
-            .encode(&Vault::Noop, &tenant, 4)
+            .encode(&Vault::Noop, &tenant)
             .unwrap();
         let err = CatalogSnapshot::decode(&bytes, &Vault::Noop, &tenant, 5).unwrap_err();
         let RepoError::Corrupt { detail, .. } = err else {
@@ -418,11 +504,9 @@ mod tests {
     }
 
     #[test]
-    fn encoding_a_snapshot_under_the_wrong_version_is_rejected() {
-        // The encode-side guard mirrors decode's: an envelope committed as
-        // version 2 must not carry a body that says 1.
-        let err = CatalogSnapshot::genesis(1, "epoch-1")
-            .encode(&Vault::Noop, &tenant(), 2)
+    fn encoding_version_zero_is_rejected() {
+        let err = CatalogSnapshot::genesis(0, "epoch-1")
+            .encode(&Vault::Noop, &tenant())
             .unwrap_err();
         assert!(matches!(err, RepoError::Encode(_)), "{err}");
     }
@@ -450,7 +534,7 @@ mod tests {
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         snapshot.sources.insert(
             "s3-prod".into(),
-            EntityEntry {
+            SourceEntry {
                 revision: "rev-1".into(),
                 created_at: 10,
                 updated_at: 20,
@@ -458,7 +542,7 @@ mod tests {
             },
         );
 
-        let bytes = snapshot.encode(&vault, &tenant, 1).unwrap();
+        let bytes = snapshot.encode(&vault, &tenant).unwrap();
         // Credentials and metadata alike: the envelope's only plaintexts are
         // its own carrier fields.
         assert!(
@@ -495,7 +579,7 @@ mod tests {
         let mut snapshot = CatalogSnapshot::genesis(1, "epoch-1");
         snapshot.sources.insert(
             "s3-prod".into(),
-            EntityEntry {
+            SourceEntry {
                 revision: "rev-1".into(),
                 created_at: 10,
                 updated_at: 20,
@@ -503,7 +587,7 @@ mod tests {
             },
         );
         let bytes = snapshot
-            .encode(&vault, &TenantId::new("acme").unwrap(), 1)
+            .encode(&vault, &TenantId::new("acme").unwrap())
             .unwrap();
 
         // Replaying the object under another tenant's same version must not

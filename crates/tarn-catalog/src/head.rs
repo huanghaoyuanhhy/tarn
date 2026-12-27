@@ -11,8 +11,8 @@ use std::sync::Arc;
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
+use crate::error::RepoError;
 use crate::layout::{TenantId, version_key, versions_prefix};
-use crate::repository::RepoError;
 use crate::snapshot::CatalogSnapshot;
 
 /// Retries when the head discovered by `LIST` is compacted away before `GET`.
@@ -23,7 +23,10 @@ const MAX_HEAD_READ_ATTEMPTS: usize = 3;
 ///
 /// # Errors
 /// Returns [`StoreError`] on listing failures.
-pub async fn head(store: &ObjectStore, tenant: &TenantId) -> Result<Option<u64>, StoreError> {
+pub(crate) async fn head(
+    store: &ObjectStore,
+    tenant: &TenantId,
+) -> Result<Option<u64>, StoreError> {
     let keys = store.list(&versions_prefix(tenant)).await?;
     Ok(head_from_keys(tenant, &keys))
 }
@@ -32,7 +35,7 @@ pub async fn head(store: &ObjectStore, tenant: &TenantId) -> Result<Option<u64>,
 /// prefix. Order-independent, so it works on every backend regardless of
 /// listing order.
 #[must_use]
-pub fn head_from_keys(tenant: &TenantId, keys: &[String]) -> Option<u64> {
+pub(crate) fn head_from_keys(tenant: &TenantId, keys: &[String]) -> Option<u64> {
     tarn_core::chain::head_from_keys(&versions_prefix(tenant), keys)
 }
 
@@ -44,7 +47,7 @@ pub fn head_from_keys(tenant: &TenantId, keys: &[String]) -> Option<u64> {
 /// Returns [`RepoError::NotInitialized`] when the tenant has no chain,
 /// [`RepoError::Vault`] when the configured vault does not match the stored
 /// envelope, and [`RepoError::Corrupt`] when a head object fails to decode.
-pub async fn resolve(
+pub(crate) async fn resolve(
     store: &ObjectStore,
     tenant: &TenantId,
     vault: &Vault,
@@ -95,7 +98,7 @@ mod tests {
     async fn put_version(store: &ObjectStore, tenant: &TenantId, version: u64, epoch: &str) {
         let key = version_key(tenant, version).unwrap();
         let bytes = CatalogSnapshot::genesis(version, epoch)
-            .encode(&Vault::Noop, tenant, version)
+            .encode(&Vault::Noop, tenant)
             .unwrap();
         store.create_new(&key, bytes).await.unwrap();
     }

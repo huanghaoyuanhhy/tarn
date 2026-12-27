@@ -25,7 +25,7 @@ use bytes::Bytes;
 use clap::Parser;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tarn_catalog::repository::Catalog;
+use tarn_catalog::Catalog;
 use tarn_core::clock::unix_now;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
 use tarn_core::mount::{
@@ -516,13 +516,11 @@ async fn prepare(
     catalog.init("ann-evaluation").await?;
     let source_name = SourceName::new("evaluation")?;
     catalog
-        .sources()
-        .put(&source_name, source_spec.clone(), unix_now())
+        .put_source(&source_name, source_spec.clone(), unix_now())
         .await?;
     let path = MountPath::new("/evaluation")?;
     catalog
-        .mounts()
-        .put(
+        .put_mount(
             &path,
             MountSpec {
                 source: source_name.clone(),
@@ -554,8 +552,8 @@ async fn prepare(
         })
         .collect();
     let resolved = ResolvedBuild {
-        mount: catalog.mounts().get(&path).await?,
-        source: catalog.sources().get(&source_name).await?,
+        mount: catalog.get_mount(&path).await?,
+        source: catalog.get_source(&source_name).await?,
         snapshot: TableSnapshot {
             snapshot_id: Some(1),
             schema: suite.schema.clone(),

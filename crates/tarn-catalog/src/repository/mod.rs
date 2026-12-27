@@ -1,25 +1,20 @@
-//! Entity repository over one tenant's version chain.
+//! Catalog handle and version-chain submit loop.
 //!
-//! Every read resolves the tenant's current snapshot ([`crate::head`]) and
-//! every write is a submit loop: apply the intent to the head snapshot and
+//! Every read resolves the tenant's current snapshot via a 1-RTT `LIST` probe
+//! and every write is a submit loop: apply the intent to the head snapshot and
 //! atomically create the next version object. The create is the only
 //! serialization point — a losing writer never overwrites anything, it
 //! re-reads the head, replays its intent onto the winner's snapshot and
-//! retries. After a successful create the writer asserts it landed on the
-//! head (a slot can re-open under compaction) and compacts the chain,
-//! retaining a bounded window of recent versions.
-//!
-//! There are no tombstones: a delete removes the entity from the next
-//! snapshot, and the delete/recreate race of the per-entity record model is
-//! gone — both operations are ordered by the version chain.
+//! retries. After a successful create, the head winner compacts the chain
+//! oldest-first (retaining a bounded window of recent versions), while a
+//! writer whose committed version was already superseded by a fast follower
+//! leaves the chain intact and returns without replaying its intent.
 //!
 //! Snapshot bodies are sealed through the credentials vault
 //! ([`tarn_core::vault`]) when a version object is encoded and opened when it
-//! is decoded: the whole body is the unit of protection, and the version
-//! object's own key is bound into the associated data, so the store never
-//! holds plaintext catalog content and an object cannot be replayed across
-//! tenants or versions. [`Vault::Noop`] writes the same envelope with the
-//! body in plain JSON.
+//! is decoded, with the version object's own storage key bound into the
+//! associated data. [`Vault::Noop`] writes the same envelope with the body in
+//! plain JSON.
 //!
 //! History and audit are deliberately not part of the chain. An append-only
 //! event stream, if required, is a separate system that never sits on the
@@ -32,12 +27,15 @@ use std::time::{Duration, Instant};
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::query::ReadConsistency;
 use tarn_core::source::{SourceName, SourceSpec};
-use tarn_core::vault::{Vault, VaultError};
+use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
+use crate::error::RepoError;
 use crate::head;
 use crate::layout::{TenantId, version_key, versions_prefix};
-use crate::snapshot::{CatalogSnapshot, EntityEntry, MountEntry, MountSystem};
+use crate::snapshot::{
+    CatalogSnapshot, MountEntity, MountEntry, MountSystem, SourceEntity, SourceEntry,
+};
 
 /// Default freshness window for eventual-consistency catalog reads.
 pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
@@ -51,8 +49,8 @@ const MAX_SUBMIT_ATTEMPTS: usize = 32;
 const RETAINED_VERSIONS: usize = 8;
 
 /// The tenant every request resolves to until multi-tenancy lands. The
-/// submit and resolve paths take a tenant from day one; the facades below
-/// pin the default until the HTTP layer learns tenants.
+/// submit and resolve paths take a tenant from day one; the [`Catalog`]
+/// entry points pin the default until the HTTP layer learns tenants.
 fn request_tenant() -> TenantId {
     TenantId::default_tenant()
 }
@@ -65,63 +63,27 @@ pub struct PutOutcome<E> {
     pub created: bool,
 }
 
-/// The published state of a Source, as returned by reads and writes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SourceEntity {
-    pub name: SourceName,
-    pub spec: SourceSpec,
-    pub revision: String,
-    pub created_at: u64,
-    pub updated_at: u64,
-}
-
-/// The published state of a Mount, as returned by reads and writes.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct MountEntity {
-    /// The tenant the entity belongs to, carried so the index plane can
-    /// scope its keys without re-deriving it.
-    pub tenant: String,
-    pub path: MountPath,
-    pub spec: MountSpec,
-    pub revision: String,
-    pub created_at: u64,
-    pub updated_at: u64,
-    /// The engine-minted index-plane identity, frozen at the mount's first
-    /// creation and never changed by updates.
-    pub index_id: String,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum RepoError {
-    #[error("entity not found")]
-    NotFound,
-    #[error("catalog has not been initialized")]
-    NotInitialized,
-    #[error("catalog state kept changing; gave up after {attempts} attempts")]
-    Conflict { attempts: usize },
-    #[error("catalog record at {key} is corrupt: {detail}")]
-    Corrupt { key: String, detail: String },
-    #[error("catalog record could not be encoded: {0}")]
-    Encode(String),
-    #[error("credentials vault: {0}")]
-    Vault(#[from] VaultError),
-    #[error("entity spec is invalid: {0}")]
-    InvalidSpec(String),
-    #[error("catalog schema version {0} is not supported")]
-    UnsupportedSchema(u32),
-    #[error(transparent)]
-    Store(#[from] StoreError),
-}
-
 /// A change to apply to the head snapshot. Intents are replayable: the
 /// submit loop applies the same intent onto whichever snapshot is the head
 /// when its turn comes.
 #[derive(Clone, Debug)]
 enum Intent {
-    UpsertSource { name: String, spec: SourceSpec },
-    DeleteSource { name: String },
-    UpsertMount { path: String, spec: MountSpec },
-    DeleteMount { path: String },
+    UpsertSource {
+        name: String,
+        spec: SourceSpec,
+        now: u64,
+    },
+    DeleteSource {
+        name: String,
+    },
+    UpsertMount {
+        path: String,
+        spec: MountSpec,
+        now: u64,
+    },
+    DeleteMount {
+        path: String,
+    },
 }
 
 /// What applying one intent produced.
@@ -134,104 +96,51 @@ struct Applied {
     created: bool,
 }
 
-/// Insert or replace one entity in a snapshot map (`PUT` semantics):
-/// identical spec is a no-op, an update keeps the entity's birthday, a
-/// create starts one. Returns `(changed, created)`.
-fn upsert_entry<S: PartialEq>(
-    map: &mut std::collections::BTreeMap<String, EntityEntry<S>>,
-    key: &str,
-    spec: S,
-    now: u64,
-    validate: impl Fn(&S) -> Result<(), String>,
-) -> Result<(bool, bool), RepoError> {
-    validate(&spec).map_err(RepoError::InvalidSpec)?;
-    match map.get(key) {
-        Some(entry) if entry.spec == spec => Ok((false, false)),
-        Some(entry) => {
-            let created_at = entry.created_at;
-            map.insert(
-                key.to_owned(),
-                EntityEntry {
-                    revision: new_revision(),
-                    created_at,
-                    updated_at: now,
-                    spec,
-                },
-            );
-            Ok((true, false))
+/// Validate an intent and check whether applying it would change `head`,
+/// before cloning the snapshot.
+fn intent_changes_snapshot(head: &CatalogSnapshot, intent: &Intent) -> Result<bool, RepoError> {
+    match intent {
+        Intent::UpsertSource { name, spec, .. } => {
+            spec.validate()
+                .map_err(|err| RepoError::InvalidSpec(err.to_string()))?;
+            Ok(!head
+                .sources
+                .get(name.as_str())
+                .is_some_and(|entry| entry.spec == *spec))
         }
-        None => {
-            map.insert(
-                key.to_owned(),
-                EntityEntry {
-                    revision: new_revision(),
-                    created_at: now,
-                    updated_at: now,
-                    spec,
-                },
-            );
-            Ok((true, true))
+        Intent::UpsertMount { path, spec, .. } => {
+            spec.validate()
+                .map_err(|err| RepoError::InvalidSpec(err.to_string()))?;
+            Ok(!head
+                .mounts
+                .get(path.as_str())
+                .is_some_and(|entry| entry.spec == *spec))
+        }
+        Intent::DeleteSource { name } => {
+            if head.sources.contains_key(name.as_str()) {
+                Ok(true)
+            } else {
+                Err(RepoError::NotFound)
+            }
+        }
+        Intent::DeleteMount { path } => {
+            if head.mounts.contains_key(path.as_str()) {
+                Ok(true)
+            } else {
+                Err(RepoError::NotFound)
+            }
         }
     }
 }
 
-/// Insert or replace one mount in a snapshot (`PUT` semantics): identical
-/// spec is a no-op, an update keeps the entity's birthday and carries the
-/// system binding forward, a create starts one. Returns `(changed, created)`.
+/// Apply one intent onto a snapshot. Validation, no-op detection, and
+/// missing-entity checks run before cloning the snapshot; validation and
+/// existence errors are terminal so the submit loop never retries them.
 ///
-/// The system binding is write-once by construction: it only enters at
-/// creation, minted here, and no intent or API input can carry one. An
-/// update never rewrites it, so an incarnation keeps its index id across
-/// spec changes, while delete-and-recreate mints a fresh one.
-fn upsert_mount(
-    map: &mut std::collections::BTreeMap<String, MountEntry>,
-    key: &str,
-    spec: MountSpec,
-    now: u64,
-) -> Result<(bool, bool), RepoError> {
-    spec.validate()
-        .map_err(|err| RepoError::InvalidSpec(err.to_string()))?;
-    match map.get(key) {
-        Some(entry) if entry.spec == spec => Ok((false, false)),
-        Some(entry) => {
-            let created_at = entry.created_at;
-            let system = entry.system.clone();
-            map.insert(
-                key.to_owned(),
-                MountEntry {
-                    revision: new_revision(),
-                    created_at,
-                    updated_at: now,
-                    spec,
-                    system,
-                },
-            );
-            Ok((true, false))
-        }
-        None => {
-            map.insert(
-                key.to_owned(),
-                MountEntry {
-                    revision: new_revision(),
-                    created_at: now,
-                    updated_at: now,
-                    spec,
-                    system: MountSystem {
-                        index_id: new_index_id(),
-                    },
-                },
-            );
-            Ok((true, true))
-        }
-    }
-}
-
-/// Apply one intent onto a snapshot. Validation and existence errors are
-/// terminal — the submit loop must not retry them, because rebasing can only
-/// change them by racing reality. A changed snapshot commits as the next
-/// version, so its `version` field is advanced here, keeping the body
-/// consistent with the key it will be stored under.
-fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<Applied, RepoError> {
+/// A changed snapshot commits as the next version, so its `version` field is
+/// advanced here, keeping the body consistent with the key it will be stored
+/// under.
+fn apply_intent(head: &Arc<CatalogSnapshot>, intent: &Intent) -> Result<Applied, RepoError> {
     let next_version = head
         .version
         .checked_add(1)
@@ -239,36 +148,71 @@ fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<App
             key: String::new(),
             detail: "version chain is exhausted".into(),
         })?;
-    let mut snapshot = head.clone();
-    let (changed, created) = match intent {
-        Intent::UpsertSource { name, spec } => {
-            upsert_entry(&mut snapshot.sources, name, spec.clone(), now, |spec| {
-                spec.validate().map_err(|err| err.to_string())
-            })?
-        }
-        Intent::UpsertMount { path, spec } => {
-            upsert_mount(&mut snapshot.mounts, path, spec.clone(), now)?
-        }
-        Intent::DeleteSource { name } => {
-            if snapshot.sources.remove(name.as_str()).is_none() {
-                return Err(RepoError::NotFound);
-            }
-            (true, false)
-        }
-        Intent::DeleteMount { path } => {
-            if snapshot.mounts.remove(path.as_str()).is_none() {
-                return Err(RepoError::NotFound);
-            }
-            (true, false)
-        }
-    };
-    if !changed {
+    if !intent_changes_snapshot(head, intent)? {
         return Ok(Applied {
-            snapshot: Arc::new(head.clone()),
+            snapshot: Arc::clone(head),
             changed: false,
             created: false,
         });
     }
+
+    let mut snapshot = (**head).clone();
+    let created = match intent {
+        Intent::UpsertSource { name, spec, now } => {
+            let created_at = snapshot
+                .sources
+                .get(name.as_str())
+                .map(|entry| entry.created_at);
+            let created = created_at.is_none();
+            snapshot.sources.insert(
+                name.clone(),
+                SourceEntry {
+                    revision: new_revision(),
+                    created_at: created_at.unwrap_or(*now),
+                    updated_at: *now,
+                    spec: spec.clone(),
+                },
+            );
+            created
+        }
+        Intent::UpsertMount { path, spec, now } => {
+            // The system binding is write-once by construction: minted on
+            // create, preserved verbatim on updates, and freshly minted on
+            // delete-and-recreate.
+            let incumbent = snapshot
+                .mounts
+                .get(path.as_str())
+                .map(|entry| (entry.created_at, entry.system.clone()));
+            let created = incumbent.is_none();
+            let (created_at, system) = incumbent.unwrap_or_else(|| {
+                (
+                    *now,
+                    MountSystem {
+                        index_id: new_index_id(),
+                    },
+                )
+            });
+            snapshot.mounts.insert(
+                path.clone(),
+                MountEntry {
+                    revision: new_revision(),
+                    created_at,
+                    updated_at: *now,
+                    spec: spec.clone(),
+                    system,
+                },
+            );
+            created
+        }
+        Intent::DeleteSource { name } => {
+            snapshot.sources.remove(name.as_str());
+            false
+        }
+        Intent::DeleteMount { path } => {
+            snapshot.mounts.remove(path.as_str());
+            false
+        }
+    };
     snapshot.version = next_version;
     Ok(Applied {
         snapshot: Arc::new(snapshot),
@@ -418,32 +362,22 @@ impl CatalogState {
 
     /// Submit one intent: apply it onto the head and atomically create the
     /// next version, rebasing on every lost race until the create wins.
-    async fn submit(
-        &self,
-        tenant: &TenantId,
-        intent: Intent,
-        now: u64,
-    ) -> Result<Applied, RepoError> {
+    async fn submit(&self, tenant: &TenantId, intent: Intent) -> Result<Applied, RepoError> {
         let prefix = versions_prefix(tenant);
         for _ in 0..MAX_SUBMIT_ATTEMPTS {
             let head_snapshot = self.current(tenant).await?;
-            let applied = apply_intent(&head_snapshot, &intent, now)?;
+            let applied = apply_intent(&head_snapshot, &intent)?;
             if !applied.changed {
                 return Ok(applied);
             }
-            let Some(next_version) = head_snapshot.version.checked_add(1) else {
-                return Err(RepoError::Corrupt {
-                    key: prefix,
-                    detail: "version chain is exhausted".into(),
-                });
-            };
+            let next_version = applied.snapshot.version;
             let Some(key) = version_key(tenant, next_version) else {
                 return Err(RepoError::Corrupt {
                     key: prefix,
                     detail: "version chain is exhausted".into(),
                 });
             };
-            let bytes = applied.snapshot.encode(&self.vault, tenant, next_version)?;
+            let bytes = applied.snapshot.encode(&self.vault, tenant)?;
             match self.store.create_new(&key, bytes).await {
                 Ok(()) => {
                     // Head assertion and compaction scan in one listing.
@@ -512,236 +446,6 @@ impl CatalogState {
     }
 }
 
-/// Read/commit access to Source metadata over an [`ObjectStore`].
-#[derive(Clone)]
-pub struct SourceRepository {
-    state: Arc<CatalogState>,
-}
-
-impl SourceRepository {
-    /// Read the published state of a Source.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` for a Source absent from the current
-    /// snapshot.
-    pub async fn get(&self, name: &SourceName) -> Result<SourceEntity, RepoError> {
-        let snapshot = self.state.current(&request_tenant()).await?;
-        let entry = snapshot
-            .sources
-            .get(name.as_str())
-            .ok_or(RepoError::NotFound)?;
-        Ok(source_entity(name, entry))
-    }
-
-    /// List all active Sources, ordered by name (the snapshot's map is
-    /// ordered). Read-only: unlike [`Self::get`], no backend connectivity
-    /// probe runs.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or when the snapshot fails to
-    /// decode.
-    pub async fn list(&self) -> Result<Vec<SourceEntity>, RepoError> {
-        let snapshot = self.state.current(&request_tenant()).await?;
-        snapshot
-            .sources
-            .iter()
-            .map(|(name, entry)| {
-                let name = SourceName::new(name).map_err(|_| RepoError::Corrupt {
-                    key: name.clone(),
-                    detail: "snapshot source key is not a valid source name".into(),
-                })?;
-                Ok(source_entity(&name, entry))
-            })
-            .collect()
-    }
-
-    /// Register or update a Source (`PUT` semantics): create when absent
-    /// from the snapshot, replace when present with a different spec.
-    /// Re-publishing the identical spec is a no-op that commits nothing.
-    ///
-    /// # Errors
-    /// Returns `RepoError::InvalidSpec` before any write when the spec is
-    /// invalid, and `RepoError::Conflict` when concurrent writers keep
-    /// winning the race.
-    pub async fn put(
-        &self,
-        name: &SourceName,
-        spec: SourceSpec,
-        now: u64,
-    ) -> Result<PutOutcome<SourceEntity>, RepoError> {
-        let applied = self
-            .state
-            .submit(
-                &request_tenant(),
-                Intent::UpsertSource {
-                    name: name.to_string(),
-                    spec,
-                },
-                now,
-            )
-            .await?;
-        let entry = snapshot_entry(applied.snapshot.sources.get(name.as_str()), name.as_str())?;
-        Ok(PutOutcome {
-            entity: source_entity(name, entry),
-            created: applied.created,
-        })
-    }
-
-    /// Delete a Source: it disappears from the next snapshot.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` when the Source is absent,
-    /// `RepoError::Conflict` when the race cannot be won.
-    pub async fn delete(&self, name: &SourceName, now: u64) -> Result<(), RepoError> {
-        self.state
-            .submit(
-                &request_tenant(),
-                Intent::DeleteSource {
-                    name: name.to_string(),
-                },
-                now,
-            )
-            .await
-            .map(|_| ())
-    }
-}
-
-/// Read/commit access to Mount metadata over an [`ObjectStore`].
-#[derive(Clone)]
-pub struct MountRepository {
-    state: Arc<CatalogState>,
-}
-
-impl MountRepository {
-    /// Read the published state of a Mount.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` for a Mount absent from the current
-    /// snapshot.
-    pub async fn get(&self, path: &MountPath) -> Result<MountEntity, RepoError> {
-        let snapshot = self.state.current(&request_tenant()).await?;
-        let entry = snapshot
-            .mounts
-            .get(path.as_str())
-            .ok_or(RepoError::NotFound)?;
-        Ok(mount_entity(&request_tenant(), path, entry))
-    }
-
-    /// List all active Mounts, ordered by logical path.
-    ///
-    /// # Errors
-    /// Returns `RepoError` on store failures or when the snapshot fails to
-    /// decode.
-    pub async fn list(&self) -> Result<Vec<MountEntity>, RepoError> {
-        let snapshot = self.state.current(&request_tenant()).await?;
-        snapshot
-            .mounts
-            .iter()
-            .map(|(path, entry)| {
-                let path = MountPath::new(path).map_err(|_| RepoError::Corrupt {
-                    key: path.clone(),
-                    detail: "snapshot mount key is not a valid mount path".into(),
-                })?;
-                Ok(mount_entity(&request_tenant(), &path, entry))
-            })
-            .collect()
-    }
-
-    /// Mount or update a path (`PUT` semantics): create when absent from the
-    /// snapshot, replace when present with a different spec. Re-publishing
-    /// the identical spec is a no-op that commits nothing.
-    ///
-    /// # Errors
-    /// Returns `RepoError::InvalidSpec` before any write when the spec is
-    /// invalid, and `RepoError::Conflict` when concurrent writers keep
-    /// winning the race.
-    pub async fn put(
-        &self,
-        path: &MountPath,
-        spec: MountSpec,
-        now: u64,
-    ) -> Result<PutOutcome<MountEntity>, RepoError> {
-        let applied = self
-            .state
-            .submit(
-                &request_tenant(),
-                Intent::UpsertMount {
-                    path: path.to_string(),
-                    spec,
-                },
-                now,
-            )
-            .await?;
-        let entry = snapshot_entry(applied.snapshot.mounts.get(path.as_str()), path.as_str())?;
-        Ok(PutOutcome {
-            entity: mount_entity(&request_tenant(), path, entry),
-            created: applied.created,
-        })
-    }
-
-    /// Unmount a path: it disappears from the next snapshot.
-    ///
-    /// # Errors
-    /// Returns `RepoError::NotFound` when the Mount is absent,
-    /// `RepoError::Conflict` when the race cannot be won.
-    pub async fn delete(&self, path: &MountPath, now: u64) -> Result<(), RepoError> {
-        self.state
-            .submit(
-                &request_tenant(),
-                Intent::DeleteMount {
-                    path: path.to_string(),
-                },
-                now,
-            )
-            .await
-            .map(|_| ())
-    }
-}
-
-fn snapshot_entry<'a, E>(entry: Option<&'a E>, key: &str) -> Result<&'a E, RepoError> {
-    entry.ok_or_else(|| RepoError::Corrupt {
-        key: key.to_owned(),
-        detail: "applied snapshot is missing the entity it just wrote".into(),
-    })
-}
-
-fn source_entity(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEntity {
-    SourceEntity {
-        name: name.clone(),
-        spec: entry.spec.clone(),
-        revision: entry.revision.clone(),
-        created_at: entry.created_at,
-        updated_at: entry.updated_at,
-    }
-}
-
-fn mount_entity(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
-    MountEntity {
-        tenant: tenant.to_string(),
-        path: path.clone(),
-        spec: entry.spec.clone(),
-        revision: entry.revision.clone(),
-        created_at: entry.created_at,
-        updated_at: entry.updated_at,
-        index_id: entry.system.index_id.clone(),
-    }
-}
-
-/// Rebuild a Source view from an entry of a resolved snapshot — the
-/// request path reads mount and Source from one snapshot instead of paying
-/// one freshness probe per repository read.
-#[must_use]
-pub fn source_from_snapshot(name: &SourceName, entry: &EntityEntry<SourceSpec>) -> SourceEntity {
-    source_entity(name, entry)
-}
-
-/// Rebuild a Mount view from an entry of a resolved snapshot. The tenant is
-/// the one the snapshot was resolved under — pass [`Catalog::tenant`].
-#[must_use]
-pub fn mount_from_snapshot(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
-    mount_entity(tenant, path, entry)
-}
-
 /// Mint the next entity revision. The value is opaque — compared for
 /// equality and never parsed — but it uses the canonical hyphenated UUID form
 /// so catalog records, build plans and index identities share one spelling.
@@ -756,8 +460,8 @@ fn new_index_id() -> String {
     uuid::Uuid::now_v7().to_string()
 }
 
-/// A catalog over one object store: one tenant's version chain, a shared
-/// freshness cache, and the two entity facades.
+/// A catalog over one object store: version-chain persistence, per-tenant
+/// snapshot caching, and Source/Mount CRUD.
 ///
 /// Cheaply cloneable: every handle shares one state, so writes from all
 /// clones serialize through the same chain and reads share one cache.
@@ -790,24 +494,10 @@ impl Catalog {
         }
     }
 
-    #[must_use]
-    pub fn sources(&self) -> SourceRepository {
-        SourceRepository {
-            state: Arc::clone(&self.state),
-        }
-    }
-
-    #[must_use]
-    pub fn mounts(&self) -> MountRepository {
-        MountRepository {
-            state: Arc::clone(&self.state),
-        }
-    }
-
     /// The shared Tarn-owned object store this catalog lives in. The index
     /// plane keeps its build plans and index meta beside the catalog under
-    /// `_tarn/v1/` (design/arch.md); they share this store so conditional
-    /// writes serialize through the same backend.
+    /// `_tarn/v1/tenants/<tenant>/` (design/arch.md); they share this store so
+    /// conditional writes serialize through the same backend.
     #[must_use]
     pub fn store(&self) -> &ObjectStore {
         &self.state.store
@@ -824,12 +514,10 @@ impl Catalog {
     /// Resolve the current snapshot strongly via a 1-RTT `LIST` probe: every
     /// entity a resolution needs is read from this one snapshot, and an
     /// unchanged cached snapshot is reused without re-fetching or decoding.
-    /// [`Self::sources`] and [`Self::mounts`] remain for single-entity CRUD;
-    /// combine them only when the entities do not need to agree.
     ///
     /// # Errors
-    /// Returns [`RepoError::NotInitialized`] before `init`, and store or
-    /// decode failures otherwise.
+    /// Returns [`RepoError::NotInitialized`] before `init`, and store, vault,
+    /// or decode failures otherwise.
     pub async fn snapshot(&self) -> Result<Arc<CatalogSnapshot>, RepoError> {
         self.state.current(&request_tenant()).await
     }
@@ -841,8 +529,8 @@ impl Catalog {
     /// cold or expired; `Strong` always triggers a 1-RTT `LIST` probe.
     ///
     /// # Errors
-    /// Returns [`RepoError::NotInitialized`] before `init`, and store or
-    /// decode failures otherwise.
+    /// Returns [`RepoError::NotInitialized`] before `init`, and store, vault,
+    /// or decode failures otherwise.
     pub async fn snapshot_with(
         &self,
         consistency: ReadConsistency,
@@ -880,7 +568,7 @@ impl Catalog {
             return Ok(existing.epoch.clone());
         }
         let snapshot = CatalogSnapshot::genesis(1, epoch);
-        let bytes = snapshot.encode(&self.state.vault, &tenant, 1)?;
+        let bytes = snapshot.encode(&self.state.vault, &tenant)?;
         let key = version_key(&tenant, 1).expect("the genesis version is 1");
         match self.state.store.create_new(&key, bytes).await {
             Ok(()) => {
@@ -911,6 +599,157 @@ impl Catalog {
             }
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Read the published state of a Source.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotFound`] when the Source is absent from the
+    /// current snapshot.
+    pub async fn get_source(&self, name: &SourceName) -> Result<SourceEntity, RepoError> {
+        let snapshot = self.snapshot().await?;
+        snapshot.source(name).ok_or(RepoError::NotFound)
+    }
+
+    /// List all active Sources, ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`RepoError`] on store, vault, or decode failures.
+    pub async fn list_sources(&self) -> Result<Vec<SourceEntity>, RepoError> {
+        let snapshot = self.snapshot().await?;
+        snapshot.list_sources()
+    }
+
+    /// Register or update a Source (`PUT` semantics): create when absent,
+    /// replace when present with a different spec. Re-publishing the
+    /// identical spec is a no-op that commits nothing.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::InvalidSpec`] before any write when the spec is
+    /// invalid, and [`RepoError::Conflict`] when concurrent writers keep
+    /// winning the race.
+    pub async fn put_source(
+        &self,
+        name: &SourceName,
+        spec: SourceSpec,
+        now: u64,
+    ) -> Result<PutOutcome<SourceEntity>, RepoError> {
+        let applied = self
+            .state
+            .submit(
+                &request_tenant(),
+                Intent::UpsertSource {
+                    name: name.to_string(),
+                    spec,
+                    now,
+                },
+            )
+            .await?;
+        let entity = applied
+            .snapshot
+            .source(name)
+            .ok_or_else(|| RepoError::Corrupt {
+                key: name.to_string(),
+                detail: "applied snapshot is missing the entity it just wrote".into(),
+            })?;
+        Ok(PutOutcome {
+            entity,
+            created: applied.created,
+        })
+    }
+
+    /// Delete a Source so it disappears from the next snapshot.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotFound`] when the Source is absent, and
+    /// [`RepoError::Conflict`] when the race cannot be won.
+    pub async fn delete_source(&self, name: &SourceName) -> Result<(), RepoError> {
+        self.state
+            .submit(
+                &request_tenant(),
+                Intent::DeleteSource {
+                    name: name.to_string(),
+                },
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Read the published state of a Mount.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotFound`] when the Mount is absent from the
+    /// current snapshot.
+    pub async fn get_mount(&self, path: &MountPath) -> Result<MountEntity, RepoError> {
+        let tenant = request_tenant();
+        let snapshot = self.state.current(&tenant).await?;
+        snapshot.mount(&tenant, path).ok_or(RepoError::NotFound)
+    }
+
+    /// List all active Mounts, ordered by logical path.
+    ///
+    /// # Errors
+    /// Returns [`RepoError`] on store, vault, or decode failures.
+    pub async fn list_mounts(&self) -> Result<Vec<MountEntity>, RepoError> {
+        let tenant = request_tenant();
+        let snapshot = self.state.current(&tenant).await?;
+        snapshot.list_mounts(&tenant)
+    }
+
+    /// Mount or update a path (`PUT` semantics): create when absent, replace
+    /// when present with a different spec. Re-publishing the identical spec
+    /// is a no-op that commits nothing.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::InvalidSpec`] before any write when the spec is
+    /// invalid, and [`RepoError::Conflict`] when concurrent writers keep
+    /// winning the race.
+    pub async fn put_mount(
+        &self,
+        path: &MountPath,
+        spec: MountSpec,
+        now: u64,
+    ) -> Result<PutOutcome<MountEntity>, RepoError> {
+        let tenant = request_tenant();
+        let applied = self
+            .state
+            .submit(
+                &tenant,
+                Intent::UpsertMount {
+                    path: path.to_string(),
+                    spec,
+                    now,
+                },
+            )
+            .await?;
+        let entity = applied
+            .snapshot
+            .mount(&tenant, path)
+            .ok_or_else(|| RepoError::Corrupt {
+                key: path.to_string(),
+                detail: "applied snapshot is missing the entity it just wrote".into(),
+            })?;
+        Ok(PutOutcome {
+            entity,
+            created: applied.created,
+        })
+    }
+
+    /// Unmount a path so it disappears from the next snapshot.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotFound`] when the Mount is absent, and
+    /// [`RepoError::Conflict`] when the race cannot be won.
+    pub async fn delete_mount(&self, path: &MountPath) -> Result<(), RepoError> {
+        self.state
+            .submit(
+                &request_tenant(),
+                Intent::DeleteMount {
+                    path: path.to_string(),
+                },
+            )
+            .await
+            .map(|_| ())
     }
 }
 

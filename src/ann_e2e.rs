@@ -7,7 +7,7 @@
 //! ANN result must *equal* the exact scan — recall quality against larger
 //! datasets belongs to the offline harness.
 
-use tarn_catalog::repository::{Catalog, MountEntity};
+use tarn_catalog::{Catalog, MountEntity};
 use tarn_core::clock::unix_now;
 use tarn_core::mount::{
     CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
@@ -48,8 +48,7 @@ async fn register_mount_with(
     dimension: usize,
 ) -> MountPath {
     catalog
-        .sources()
-        .put(
+        .put_source(
             &SourceName::new("lake").unwrap(),
             SourceSpec::Ram,
             unix_now(),
@@ -71,12 +70,12 @@ async fn register_mount_with(
         },
     };
     let path = MountPath::new(path).unwrap();
-    catalog.mounts().put(&path, spec, unix_now()).await.unwrap();
+    catalog.put_mount(&path, spec, unix_now()).await.unwrap();
     path
 }
 
 async fn mount_entity(catalog: &Catalog, path: &MountPath) -> MountEntity {
-    catalog.mounts().get(path).await.unwrap()
+    catalog.get_mount(path).await.unwrap()
 }
 
 /// Seed the fixture table's metadata and its real data file: three rows —
@@ -478,7 +477,7 @@ async fn a_recreated_mount_does_not_inherit_the_old_generation() {
     let first_index_id = mount_entity(&catalog, &path).await.index_id;
 
     // Delete and recreate: same path, same spec, new revision and index id.
-    catalog.mounts().delete(&path, unix_now()).await.unwrap();
+    catalog.delete_mount(&path).await.unwrap();
     let recreated = register_mount_with(&catalog, "/vectors", DistanceMetric::Cosine, 3).await;
     assert_eq!(recreated, path);
     let second_index_id = mount_entity(&catalog, &path).await.index_id;
@@ -727,7 +726,7 @@ async fn strong_consistency_bypasses_all_three_metadata_caches() {
 
     // Delete the mount via the external catalog: eventual still serves from
     // the 300s catalog cache, while strong triggers LIST and observes NotFound.
-    writer_catalog.mounts().delete(&path, 999).await.unwrap();
+    writer_catalog.delete_mount(&path).await.unwrap();
     assert!(service.search(&path, &eventual).await.is_ok());
     let err = service.search(&path, &strong).await.unwrap_err();
     assert!(

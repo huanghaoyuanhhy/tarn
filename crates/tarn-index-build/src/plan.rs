@@ -32,7 +32,7 @@
 // Map/Reduce drivers consume these public library contracts.
 
 use serde::{Deserialize, Serialize};
-use tarn_catalog::repository::{Catalog, RepoError, SourceEntity};
+use tarn_catalog::{Catalog, RepoError, SourceEntity};
 use tarn_core::mount::{DistanceMetric, MountPath};
 use tarn_core::schema::{FieldId, Schema};
 use tarn_format_iceberg::TableSnapshot;
@@ -651,18 +651,13 @@ impl<R: BuildResolver> IndexBuildService<R> {
         // binding against a single committed catalog version, so the mount
         // and Source can never disagree with each other mid-check.
         let catalog = self.catalog.snapshot().await.map_err(PlanError::from)?;
-        let Some((_, mount_entry)) = catalog.mounts.get_key_value(path.as_str()) else {
+        let Some(mount) = catalog.mount(&self.catalog.tenant(), &path) else {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::MountMissing {
                     mount_path: plan.binding.mount_path.clone(),
                 },
             ));
         };
-        let mount = tarn_catalog::repository::mount_from_snapshot(
-            &self.catalog.tenant(),
-            &path,
-            mount_entry,
-        );
         if mount.revision != plan.binding.mount_revision {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::MountRevisionChanged {
@@ -688,14 +683,13 @@ impl<R: BuildResolver> IndexBuildService<R> {
                 detail: format!("`{}` is not a valid source name", plan.binding.source_name),
             }
         })?;
-        let Some((_, source_entry)) = catalog.sources.get_key_value(name.as_str()) else {
+        let Some(source) = catalog.source(&name) else {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::SourceMissing {
                     name: plan.binding.source_name.clone(),
                 },
             ));
         };
-        let source = tarn_catalog::repository::source_from_snapshot(&name, source_entry);
         if source.revision != plan.binding.source_revision {
             return Ok(BindingCheck::Invalidated(
                 InvalidationReason::SourceRevisionChanged {
@@ -837,24 +831,22 @@ mod tests {
         ) -> Result<ResolvedBuild, BuildResolveError> {
             let mount = self
                 .catalog
-                .mounts()
-                .get(path)
+                .get_mount(path)
                 .await
                 .map_err(|err| match err {
                     RepoError::NotFound => BuildResolveError::MountMissing,
                     other => BuildResolveError::Repo(other),
                 })?;
-            let source = self
-                .catalog
-                .sources()
-                .get(&mount.spec.source)
-                .await
-                .map_err(|err| match err {
-                    RepoError::NotFound => {
-                        BuildResolveError::SourceMissing(mount.spec.source.clone())
-                    }
-                    other => BuildResolveError::Repo(other),
-                })?;
+            let source =
+                self.catalog
+                    .get_source(&mount.spec.source)
+                    .await
+                    .map_err(|err| match err {
+                        RepoError::NotFound => {
+                            BuildResolveError::SourceMissing(mount.spec.source.clone())
+                        }
+                        other => BuildResolveError::Repo(other),
+                    })?;
             let store = self.store_cache.get(&source.spec)?;
             let resolver =
                 PathResolver::from_source_spec(&source.spec).map_err(map_reader_error)?;
@@ -938,8 +930,7 @@ mod tests {
     async fn register_mount(service: &IndexBuildService<TestResolver>) {
         service
             .catalog
-            .sources()
-            .put(
+            .put_source(
                 &SourceName::new("lake").unwrap(),
                 SourceSpec::Ram,
                 unix_now(),
@@ -948,8 +939,7 @@ mod tests {
             .unwrap();
         service
             .catalog
-            .mounts()
-            .put(&mount_path(), mount_spec(), unix_now())
+            .put_mount(&mount_path(), mount_spec(), unix_now())
             .await
             .unwrap();
     }
@@ -979,7 +969,7 @@ mod tests {
         assert_eq!(plan.binding.source_name, "lake");
         // The identity is the mount's engine-minted system binding — capture
         // consumes it verbatim instead of deriving anything from the path.
-        let mount = service.catalog.mounts().get(&mount_path()).await.unwrap();
+        let mount = service.catalog.get_mount(&mount_path()).await.unwrap();
         assert_eq!(plan.index_id, mount.index_id);
         assert_eq!(plan.table_root, "table");
         assert_eq!(plan.metadata_location, "table/metadata/v1.metadata.json");
@@ -1003,8 +993,7 @@ mod tests {
         // The revisions match the catalog records the capture resolved.
         let source = service
             .catalog
-            .sources()
-            .get(&SourceName::new("lake").unwrap())
+            .get_source(&SourceName::new("lake").unwrap())
             .await
             .unwrap();
         assert_eq!(plan.binding.mount_revision, mount.revision);
@@ -1098,8 +1087,7 @@ mod tests {
 
         let outcome = service
             .catalog
-            .mounts()
-            .put(&mount_path(), mount_spec(), unix_now())
+            .put_mount(&mount_path(), mount_spec(), unix_now())
             .await
             .unwrap();
         assert!(!outcome.created);
@@ -1139,8 +1127,7 @@ mod tests {
         changed.cache_policy.metadata_ttl_seconds = 600;
         service
             .catalog
-            .mounts()
-            .put(&mount_path(), changed, unix_now())
+            .put_mount(&mount_path(), changed, unix_now())
             .await
             .unwrap();
         let verdict = service.check_validity(&captured.record).await.unwrap();
@@ -1151,12 +1138,7 @@ mod tests {
 
         // Delete, then recreate the same path under the same spec: the fresh
         // incarnation still carries a new revision.
-        service
-            .catalog
-            .mounts()
-            .delete(&mount_path(), unix_now())
-            .await
-            .unwrap();
+        service.catalog.delete_mount(&mount_path()).await.unwrap();
         let verdict = service.check_validity(&captured.record).await.unwrap();
         assert_eq!(
             verdict,
@@ -1166,8 +1148,7 @@ mod tests {
         );
         service
             .catalog
-            .mounts()
-            .put(&mount_path(), mount_spec(), unix_now())
+            .put_mount(&mount_path(), mount_spec(), unix_now())
             .await
             .unwrap();
         let verdict = service.check_validity(&captured.record).await.unwrap();
@@ -1189,12 +1170,7 @@ mod tests {
             .unwrap();
         let lake = SourceName::new("lake").unwrap();
 
-        service
-            .catalog
-            .sources()
-            .delete(&lake, unix_now())
-            .await
-            .unwrap();
+        service.catalog.delete_source(&lake).await.unwrap();
         let verdict = service.check_validity(&captured.record).await.unwrap();
         assert_eq!(
             verdict,
@@ -1206,8 +1182,7 @@ mod tests {
         // The recreated incarnation has a new revision; the plan stays dead.
         service
             .catalog
-            .sources()
-            .put(&lake, SourceSpec::Ram, unix_now())
+            .put_source(&lake, SourceSpec::Ram, unix_now())
             .await
             .unwrap();
         let verdict = service.check_validity(&captured.record).await.unwrap();

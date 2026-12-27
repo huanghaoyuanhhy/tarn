@@ -19,7 +19,7 @@ use super::AppState;
 
 // Re-exported for the per-handler test modules.
 pub(crate) use super::router;
-use tarn_catalog::repository::Catalog;
+use tarn_catalog::Catalog;
 use tarn_core::source::SourceSpec;
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::ObjectStore;
