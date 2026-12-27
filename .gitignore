@@ -44,3 +44,8 @@ tarpaulin-report.html
 perf.data
 perf.data.old
 flamegraph.svg
+
+# TLA+ / TLC scratch outputs
+*_TTrace_*.tla
+*_TTrace_*.bin
+design/tla/**/states/
