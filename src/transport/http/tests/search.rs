@@ -470,3 +470,76 @@ async fn search_reports_execution_and_enforces_the_mode_rules() {
     let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(query)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+#[tokio::test]
+async fn search_honors_eventual_and_strong_consistency() {
+    let app_state = state().await;
+    let app = router(app_state.clone());
+
+    let (status, _) = send(&app, "PUT", "/v1/sources/lake", Some(ram_body())).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let store = app_state.service.test_store(&SourceSpec::Ram).unwrap();
+    sample_table().await.seed(&store).await;
+    seed_searchable_data(&store).await;
+
+    let mount = json!({
+        "source": "lake",
+        "subpath": "table",
+        "format": "iceberg",
+        "vector_schema": { "column": "embedding", "metric": "cosine", "dimension": 3 },
+        "cache_policy": { "metadata_ttl_seconds": 300 }
+    });
+    let (status, _) = send(&app, "PUT", "/v1/mounts/finance/reports", Some(mount)).await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    // Cold default (eventual) search populates the metadata caches.
+    let cold = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(cold)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["io"]["object_gets"].as_u64().unwrap() >= 2, "{body}");
+
+    // Warm eventual search reuses cached Iceberg metadata (zero object GETs).
+    let warm_eventual = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "consistency": "eventual"
+    });
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/search/finance/reports",
+        Some(warm_eventual),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["io"]["object_gets"], 0, "{body}");
+
+    // Strong search bypasses the metadata caches and re-reads Iceberg metadata.
+    let strong = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "consistency": "strong"
+    });
+    let (status, body) = send(&app, "POST", "/v1/search/finance/reports", Some(strong)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["io"]["object_gets"].as_u64().unwrap() >= 2, "{body}");
+
+    // Unknown consistency values fail request decoding with 400 invalid_input.
+    let bad_consistency = json!({
+        "vector": [1.0, 0.0, 0.0],
+        "top_k": 2,
+        "consistency": "relaxed"
+    });
+    let (status, body) = send(
+        &app,
+        "POST",
+        "/v1/search/finance/reports",
+        Some(bad_consistency),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"], "invalid_input");
+}

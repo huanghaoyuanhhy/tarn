@@ -26,8 +26,10 @@
 //! read path.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tarn_core::mount::{MountPath, MountSpec};
+use tarn_core::query::ReadConsistency;
 use tarn_core::source::{SourceName, SourceSpec};
 use tarn_core::vault::{Vault, VaultError};
 use tarn_storage::opendal::{ObjectStore, StoreError};
@@ -36,6 +38,9 @@ use tokio::sync::Mutex;
 use crate::head;
 use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
 use crate::snapshot::{CatalogSnapshot, EntityEntry, MountEntry, MountSystem};
+
+/// Default freshness window for eventual-consistency catalog reads.
+pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(5);
 
 /// Re-read/re-submit attempts before giving up with [`RepoError::Conflict`].
 const MAX_SUBMIT_ATTEMPTS: usize = 32;
@@ -273,33 +278,80 @@ fn apply_intent(head: &CatalogSnapshot, intent: &Intent, now: u64) -> Result<App
     })
 }
 
+/// One cached catalog snapshot and the monotonic timestamp at which it was
+/// last proven to be the head.
+#[derive(Clone)]
+struct CachedSnapshot {
+    version: u64,
+    refreshed_at: Instant,
+    snapshot: Arc<CatalogSnapshot>,
+}
+
 /// Shared state of one catalog: the store, the vault and the freshest
 /// snapshot this process has resolved.
 struct CatalogState {
     store: ObjectStore,
     vault: Vault,
-    /// `(version, snapshot)` of the newest resolved head. Probing keeps it
-    /// honest; a stale entry costs one extra refresh, never a wrong answer.
-    cache: Mutex<Option<(u64, Arc<CatalogSnapshot>)>>,
+    /// Freshness window for eventual reads; `Duration::ZERO` always probes.
+    cache_ttl: Duration,
+    /// Newest resolved head plus its last verification timestamp.
+    cache: Mutex<Option<CachedSnapshot>>,
 }
 
 impl CatalogState {
-    /// Resolve the tenant's current snapshot through the freshness probe,
-    /// admitting the result into the cache.
+    /// Resolve the tenant's current snapshot through a 1-RTT `LIST` probe,
+    /// refreshing the cache timestamp and snapshot.
     async fn current(&self, tenant: &TenantId) -> Result<Arc<CatalogSnapshot>, RepoError> {
-        let cached = self.cache.lock().await.clone();
+        let cached = self
+            .cache
+            .lock()
+            .await
+            .as_ref()
+            .map(|entry| (entry.version, Arc::clone(&entry.snapshot)));
         let snapshot = head::resolve(&self.store, tenant, &self.vault, cached).await?;
-        self.cache_admit(snapshot.version, Arc::clone(&snapshot))
+        self.cache_admit(snapshot.version, Arc::clone(&snapshot), Instant::now())
             .await;
         Ok(snapshot)
     }
 
+    /// Resolve the tenant's snapshot under eventual consistency: reuse the
+    /// cached snapshot with zero storage I/O while `cache_ttl` has not
+    /// elapsed, otherwise refresh via a 1-RTT `LIST` probe.
+    async fn current_eventual(&self, tenant: &TenantId) -> Result<Arc<CatalogSnapshot>, RepoError> {
+        if !self.cache_ttl.is_zero()
+            && let Some(entry) = self.cache.lock().await.as_ref()
+            && entry.refreshed_at.elapsed() < self.cache_ttl
+        {
+            return Ok(Arc::clone(&entry.snapshot));
+        }
+        self.current(tenant).await
+    }
+
     /// Admit a resolved snapshot unless the cache already holds a newer one
-    /// (a slower writer must not un-commit a faster one's visibility).
-    async fn cache_admit(&self, version: u64, snapshot: Arc<CatalogSnapshot>) {
+    /// (a slower writer must not un-commit a faster one's visibility). When
+    /// the cached version matches, advance `refreshed_at` so a `LIST` probe
+    /// that confirmed no change extends the eventual-consistency window.
+    async fn cache_admit(
+        &self,
+        version: u64,
+        snapshot: Arc<CatalogSnapshot>,
+        refreshed_at: Instant,
+    ) {
         let mut guard = self.cache.lock().await;
-        if guard.as_ref().is_none_or(|(cached, _)| *cached < version) {
-            *guard = Some((version, snapshot));
+        match guard.as_mut() {
+            Some(entry) if entry.version > version => {}
+            Some(entry) if entry.version == version => {
+                if refreshed_at > entry.refreshed_at {
+                    entry.refreshed_at = refreshed_at;
+                }
+            }
+            _ => {
+                *guard = Some(CachedSnapshot {
+                    version,
+                    refreshed_at,
+                    snapshot,
+                });
+            }
         }
     }
 
@@ -339,8 +391,12 @@ impl CatalogState {
                         keys.iter().filter_map(|key| parse_version(key)).collect();
                     if versions.iter().max() == Some(&next_version) {
                         self.compact(tenant, versions).await;
-                        self.cache_admit(next_version, Arc::clone(&applied.snapshot))
-                            .await;
+                        self.cache_admit(
+                            next_version,
+                            Arc::clone(&applied.snapshot),
+                            Instant::now(),
+                        )
+                        .await;
                         return Ok(applied);
                     }
                     // Below-head landing: our slot had been opened by
@@ -637,15 +693,24 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Build a catalog over one object store. The vault seals snapshot
+    /// Build a catalog over one object store with the default eventual-read
+    /// cache TTL ([`DEFAULT_CATALOG_CACHE_TTL`]). The vault seals snapshot
     /// bodies at rest; [`Vault::Noop`] stores them as plain JSON in the same
     /// envelope.
     #[must_use]
     pub fn new(store: ObjectStore, vault: Vault) -> Self {
+        Self::with_cache_ttl(store, vault, DEFAULT_CATALOG_CACHE_TTL)
+    }
+
+    /// Build a catalog with an explicit eventual-consistency cache TTL.
+    /// `Duration::ZERO` disables eventual reuse and probes on every read.
+    #[must_use]
+    pub fn with_cache_ttl(store: ObjectStore, vault: Vault, cache_ttl: Duration) -> Self {
         Self {
             state: Arc::new(CatalogState {
                 store,
                 vault,
+                cache_ttl,
                 cache: Mutex::new(None),
             }),
         }
@@ -682,18 +747,37 @@ impl Catalog {
         request_tenant()
     }
 
-    /// Resolve the current snapshot once for a whole request: every entity a
-    /// resolution needs is read from this one snapshot, so a request costs
-    /// one freshness probe (two 1-byte GETs at steady state) no matter how
-    /// many entities it touches. [`Self::sources`] and [`Self::mounts`]
-    /// remain for single-entity CRUD; combine them only when the entities
-    /// do not need to agree.
+    /// Resolve the current snapshot strongly via a 1-RTT `LIST` probe: every
+    /// entity a resolution needs is read from this one snapshot, and an
+    /// unchanged cached snapshot is reused without re-fetching or decoding.
+    /// [`Self::sources`] and [`Self::mounts`] remain for single-entity CRUD;
+    /// combine them only when the entities do not need to agree.
     ///
     /// # Errors
     /// Returns [`RepoError::NotInitialized`] before `init`, and store or
     /// decode failures otherwise.
     pub async fn snapshot(&self) -> Result<Arc<CatalogSnapshot>, RepoError> {
         self.state.current(&request_tenant()).await
+    }
+
+    /// Resolve the current snapshot under the requested [`ReadConsistency`].
+    ///
+    /// `Eventual` serves from the in-memory cache with zero storage calls
+    /// while within `cache_ttl` and refreshes via a 1-RTT `LIST` probe when
+    /// cold or expired; `Strong` always triggers a 1-RTT `LIST` probe.
+    ///
+    /// # Errors
+    /// Returns [`RepoError::NotInitialized`] before `init`, and store or
+    /// decode failures otherwise.
+    pub async fn snapshot_with(
+        &self,
+        consistency: ReadConsistency,
+    ) -> Result<Arc<CatalogSnapshot>, RepoError> {
+        let tenant = request_tenant();
+        match consistency {
+            ReadConsistency::Eventual => self.state.current_eventual(&tenant).await,
+            ReadConsistency::Strong => self.state.current(&tenant).await,
+        }
     }
 
     /// Initialize the default tenant's chain: atomically create the genesis
@@ -716,13 +800,19 @@ impl Catalog {
         let key = version_key(&tenant, 1).expect("the genesis version is 1");
         match self.state.store.create_new(&key, bytes).await {
             Ok(()) => {
-                self.state.cache_admit(1, Arc::new(snapshot)).await;
+                self.state
+                    .cache_admit(1, Arc::new(snapshot), Instant::now())
+                    .await;
                 Ok(epoch.to_owned())
             }
             Err(StoreError::ConditionNotMatch) => {
-                // An existing catalog wins; validate it and report its epoch.
+                // An existing catalog wins; validate it, warm the cache, and
+                // report its epoch.
                 let existing =
                     head::resolve(&self.state.store, &tenant, &self.state.vault, None).await?;
+                self.state
+                    .cache_admit(existing.version, Arc::clone(&existing), Instant::now())
+                    .await;
                 Ok(existing.epoch.clone())
             }
             Err(err) => Err(err.into()),

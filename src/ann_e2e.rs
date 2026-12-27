@@ -179,6 +179,7 @@ fn query(vector: &[f32], top_k: usize, mode: Option<SearchMode>) -> SearchQuery 
         columns: Vec::new(),
         mode,
         ann: None,
+        consistency: None,
     }
 }
 
@@ -661,6 +662,83 @@ async fn ann_fallback_invalidates_cached_index_meta() {
     );
 }
 
+/// Default (`eventual`) search serves from catalog, table-snapshot, and
+/// index-meta caches with zero metadata fetches; `consistency: "strong"`
+/// bypasses all three caches to observe an externally published generation
+/// and an externally removed mount immediately.
+#[tokio::test]
+async fn strong_consistency_bypasses_all_three_metadata_caches() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let writer_catalog = Catalog::new(store.clone(), tarn_core::vault::Vault::Noop);
+    writer_catalog.init("epoch-1").await.unwrap();
+    let reader_catalog = Catalog::with_cache_ttl(
+        store.clone(),
+        tarn_core::vault::Vault::Noop,
+        std::time::Duration::from_secs(300),
+    );
+
+    let store_cache = ObjectStoreCache::new();
+    let source_store = store_cache.get(&SourceSpec::Ram).unwrap();
+    seed_table(&source_store, DeleteShape::None).await;
+    let path = register_mount_with(&writer_catalog, "/vectors", DistanceMetric::Cosine, 3).await;
+
+    let writer_mounts = MountService::new(writer_catalog.clone(), store_cache.clone());
+    let gen1 = build_index(&writer_catalog, &writer_mounts, &store_cache, &path).await;
+
+    let reader_mounts = MountService::new(reader_catalog, store_cache.clone());
+    let service = SearchService::with_index_cache(reader_mounts, store, None);
+
+    let eventual = query(&[1.0, 0.0, 0.0], 3, None);
+    let mut strong = query(&[1.0, 0.0, 0.0], 3, None);
+    strong.consistency = Some(tarn_core::query::ReadConsistency::Strong);
+
+    // Cold eventual search warms catalog, Iceberg snapshot, and index-meta caches.
+    let cold = service.search(&path, &eventual).await.unwrap();
+    assert_eq!(
+        cold.response.index_generation.as_deref(),
+        Some(gen1.as_str())
+    );
+
+    // Publish a second generation externally; eventual still serves cached gen1.
+    let gen2 = build_index(&writer_catalog, &writer_mounts, &store_cache, &path).await;
+    assert_ne!(gen1, gen2);
+    let cached = service.search(&path, &eventual).await.unwrap();
+    assert_eq!(
+        cached.response.index_generation.as_deref(),
+        Some(gen1.as_str())
+    );
+    assert_eq!(cached.io.object_gets, 0);
+    assert_eq!(cached.index_io.object_gets, 0);
+
+    // Strong search bypasses Iceberg snapshot & index-meta caches and sees gen2.
+    let fresh = service.search(&path, &strong).await.unwrap();
+    assert_eq!(
+        fresh.response.index_generation.as_deref(),
+        Some(gen2.as_str())
+    );
+    assert!(
+        fresh.io.object_gets >= 3,
+        "strong must re-read Iceberg table metadata"
+    );
+    assert!(
+        fresh.index_io.object_gets >= 1,
+        "strong must re-read the published index meta head"
+    );
+
+    // Delete the mount via the external catalog: eventual still serves from
+    // the 300s catalog cache, while strong triggers LIST and observes NotFound.
+    writer_catalog.mounts().delete(&path, 999).await.unwrap();
+    assert!(service.search(&path, &eventual).await.is_ok());
+    let err = service.search(&path, &strong).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::service::SearchServiceError::Resolve(crate::service::MountError::NotFound)
+        ),
+        "expected NotFound on strong probe after external delete, got {err}"
+    );
+}
+
 /// Recall against the exact-scan oracle over a larger real generation
 /// (search design §12: recall is verified separately, and the oracle is
 /// explicitly `exact`). A clustered dataset is built through the real
@@ -849,6 +927,7 @@ fn query_of(vector: &[f32], top_k: usize) -> SearchQuery {
         columns: Vec::new(),
         mode: None,
         ann: None,
+        consistency: None,
     }
 }
 

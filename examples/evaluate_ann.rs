@@ -1009,6 +1009,7 @@ async fn execute_one_parts(
                 candidate_limit: NonZeroUsize::new(candidate_limit),
             })
         },
+        consistency: None,
     };
     let source_meter = Arc::new(ReadMeter::default());
     let index_meter = Arc::new(ReadMeter::default());

@@ -491,6 +491,7 @@ fn query(vector: Vec<f32>, top_k: usize, filter: Option<Filter>, columns: &[&str
         columns: columns.iter().map(|column| (*column).to_owned()).collect(),
         mode: None,
         ann: None,
+        consistency: None,
     }
 }
 

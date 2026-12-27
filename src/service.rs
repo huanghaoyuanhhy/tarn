@@ -18,7 +18,7 @@ use tarn_catalog::snapshot::CatalogSnapshot;
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::io::ObjectReads;
 use tarn_core::mount::{MountPath, MountSpec, TableFormat};
-use tarn_core::query::SearchQuery;
+use tarn_core::query::{ReadConsistency, SearchQuery};
 use tarn_core::schema::{DataType, Schema};
 use tarn_core::source::SourceName;
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapshot};
@@ -286,20 +286,23 @@ impl MountService {
         let source = resolve_source_from(catalog, entity)?;
         let store = self.store_cache.get(&source.spec)?.with_meter(meter);
         let observed = self
-            .observe_cached(entity, &source, store)
+            .observe_cached(entity, &source, store, ReadConsistency::Eventual)
             .await
             .map_err(MountError::from)?;
         Ok((*observed.snapshot).clone())
     }
 
-    /// Observe the mount's table, reusing a cached snapshot when the mount's
-    /// `cache_policy.metadata_ttl_seconds` allows it. Errors (including
-    /// `TableNotFound` for a pending `auto` mount) are never cached.
+    /// Observe the mount's table, reusing a cached snapshot when `consistency`
+    /// is `Eventual` and the mount's `cache_policy.metadata_ttl_seconds` allows
+    /// it. `Strong` bypasses the cache read and refreshes the entry on success.
+    /// Errors (including `TableNotFound` for a pending `auto` mount) are never
+    /// cached.
     async fn observe_cached(
         &self,
         entity: &MountEntity,
         source: &SourceEntity,
         store: ObjectStore,
+        consistency: ReadConsistency,
     ) -> Result<CachedObservation, ResolveFault> {
         let ttl = entity.spec.cache_policy.metadata_ttl_seconds;
         let key = SnapshotCacheKey {
@@ -308,7 +311,8 @@ impl MountService {
             mount_revision: entity.revision.clone(),
             source_revision: source.revision.clone(),
         };
-        if ttl != 0
+        if consistency == ReadConsistency::Eventual
+            && ttl != 0
             && let Some(entry) = self.snapshot_cache.get(&key)
             && ttl_allows(entry.cached_at, ttl)
         {
@@ -391,7 +395,12 @@ impl MountService {
         query: &SearchQuery,
         meter: Arc<ReadMeter>,
     ) -> Result<ResolvedMount, MountError> {
-        let catalog = self.catalog.snapshot().await.map_err(MountError::Repo)?;
+        let consistency = query.consistency.unwrap_or_default();
+        let catalog = self
+            .catalog
+            .snapshot_with(consistency)
+            .await
+            .map_err(MountError::Repo)?;
         let entity =
             catalog_mount(&self.catalog.tenant(), &catalog, path).ok_or(MountError::NotFound)?;
         let declared = entity.spec.vector_schema.dimension;
@@ -417,7 +426,9 @@ impl MountService {
         // `auto` mounts whose subpath holds no Iceberg metadata surface the
         // reader's `TableNotFound` here like plain `iceberg` ones: there is
         // nothing to search under the path either way.
-        let observed = self.observe_cached(&entity, &source, store.clone()).await?;
+        let observed = self
+            .observe_cached(&entity, &source, store.clone(), consistency)
+            .await?;
         let snapshot = &observed.snapshot;
         Ok(ResolvedMount {
             spec: entity.spec.clone(),
@@ -767,13 +778,16 @@ impl SearchService {
     }
 
     /// Read the head version of one index's meta chain, serving a matching
-    /// record from `index_meta_cache` while `metadata_ttl_seconds` allows it.
-    /// Absent, unreadable, or stale-binding heads are never cached so a
-    /// newly published generation is discovered on the very next request.
+    /// record from `index_meta_cache` while `consistency` is `Eventual` and
+    /// `metadata_ttl_seconds` allows it. `Strong` bypasses the cache read and
+    /// refreshes (or invalidates) the entry from storage. Absent, unreadable,
+    /// or stale-binding heads are never cached so a newly published generation
+    /// is discovered on the very next request.
     async fn read_published_meta_cached(
         &self,
         mount: &ResolvedMount,
         index_meter: &Arc<ReadMeter>,
+        consistency: ReadConsistency,
     ) -> (PublishedMeta, Option<IndexMetaCacheKey>) {
         let ttl = mount.spec.cache_policy.metadata_ttl_seconds;
         let cache_key = IndexMetaCacheKey {
@@ -783,7 +797,8 @@ impl SearchService {
             source_revision: mount.source_revision.clone(),
             snapshot_id: mount.snapshot_id,
         };
-        if ttl != 0
+        if consistency == ReadConsistency::Eventual
+            && ttl != 0
             && let Some(entry) = self.index_meta_cache.get(&cache_key)
             && ttl_allows(entry.cached_at, ttl)
         {
@@ -804,6 +819,8 @@ impl SearchService {
                     cached_at: Instant::now(),
                 },
             );
+        } else if consistency == ReadConsistency::Strong {
+            self.index_meta_cache.invalidate(&cache_key);
         }
         (published, Some(cache_key))
     }
@@ -912,11 +929,13 @@ impl SearchService {
 
         // `exact` never consults the index plane (search design §5.3 rule 2);
         // `auto` fixes the chain's head version once, before execution.
+        let consistency = query.consistency.unwrap_or_default();
         let (published, index_meta_key) =
             if query.mode.unwrap_or_default() == tarn_core::query::SearchMode::Exact {
                 (PublishedMeta::NotConsulted, None)
             } else {
-                self.read_published_meta_cached(&mount, &index_meter).await
+                self.read_published_meta_cached(&mount, &index_meter, consistency)
+                    .await
             };
         let published_ref = match &published {
             PublishedMeta::NotConsulted => tarn_query::PublishedIndex::NotConsulted,
@@ -1047,6 +1066,7 @@ mod tests {
             columns: Vec::new(),
             mode: None,
             ann: None,
+            consistency: None,
         }
     }
 

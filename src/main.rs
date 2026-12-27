@@ -13,6 +13,7 @@ mod ann_e2e;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use tracing::{error, info, warn};
@@ -213,13 +214,21 @@ async fn serve(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         ),
         other => info!(vault = other.provider_name(), "credential vault configured"),
     }
-    let catalog = Catalog::new(store.clone(), vault);
+    let catalog = Catalog::with_cache_ttl(
+        store.clone(),
+        vault,
+        Duration::from_secs(config.catalog.cache_ttl_seconds),
+    );
     // The epoch is generated for a fresh catalog and only changes when the
     // whole catalog is deliberately reinitialized. `init` returns the stored
     // epoch, so an existing catalog reports its actual epoch.
     let epoch = uuid::Uuid::new_v4().to_string();
     let stored_epoch = catalog.init(&epoch).await?;
-    info!(epoch = %stored_epoch, "catalog initialized");
+    info!(
+        epoch = %stored_epoch,
+        cache_ttl_seconds = config.catalog.cache_ttl_seconds,
+        "catalog initialized"
+    );
 
     // One store cache per process: every service that reads Source data is
     // composed over this handle, because a `ram` Source is process-local

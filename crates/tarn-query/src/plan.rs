@@ -757,6 +757,7 @@ mod tests {
             columns: columns.into_iter().map(str::to_owned).collect(),
             mode: None,
             ann: None,
+            consistency: None,
         }
     }
 

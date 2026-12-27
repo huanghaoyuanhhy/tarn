@@ -21,6 +21,26 @@ pub struct SearchQuery {
     /// implied); an `exact` request carrying them is rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ann: Option<AnnParams>,
+    /// Read consistency: `eventual` (the default when omitted) reuses bounded
+    /// in-memory metadata caches while within TTL; `strong` bypasses them and
+    /// probes the catalog (`LIST`), table snapshot, and published index head
+    /// directly from storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency: Option<ReadConsistency>,
+}
+
+/// Read consistency for a search request. Omitted and explicit `eventual`
+/// behave identically.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadConsistency {
+    /// Serve from in-memory metadata caches while within their TTLs (zero
+    /// metadata round trips on warm queries).
+    #[default]
+    Eventual,
+    /// Bypass metadata caches for this request and probe the catalog chain
+    /// (`LIST`), Iceberg table snapshot, and published index head live.
+    Strong,
 }
 
 /// The access mode a search request asks for (search design §10). Omitted

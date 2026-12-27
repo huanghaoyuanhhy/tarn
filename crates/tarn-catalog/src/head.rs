@@ -1,16 +1,10 @@
 //! Locating and reading the current version of one tenant's chain.
 //!
-//! Discovery lists the chain and takes the highest version — the chain is
-//! bounded by compaction, so the listing is a handful of keys. Freshness is
-//! probed, not assumed: a reader with a cached snapshot spends at most two
-//! 1-byte GETs to prove its version is still the head, and falls back to a
-//! full discovery only when that proof fails.
-//!
-//! The proof rests on two invariants: chain versions are contiguous, and
-//! compaction only trims the old end. With a cached version `v`, an absent
-//! `v+1` together with an existing `v` means `v` is the head; if `v` is gone
-//! too, the reader was stale enough for compaction to trim its whole window
-//! and must rediscover.
+//! Strong resolution lists the chain in one round trip and takes the highest
+//! version — the chain is bounded by compaction, so the listing is a handful
+//! of keys. When the caller already holds a cached snapshot at that version,
+//! the cached `Arc` is returned directly with zero object GETs and zero
+//! decoding; otherwise only the new head object is fetched and decoded.
 
 use std::sync::Arc;
 
@@ -38,14 +32,9 @@ pub fn head_from_keys(keys: &[String]) -> Option<u64> {
     keys.iter().filter_map(|key| parse_version(key)).max()
 }
 
-/// Resolve the tenant's current snapshot, using a cached one when a probe
-/// proves it is still the head.
-///
-/// With a cached version `v`: probe `v+1` (1-byte GET); if it exists the
-/// cache is stale and the head is loaded. If `v+1` is absent, prove `v`
-/// itself still exists (compaction may have trimmed the reader's whole
-/// window); if it does, the cached snapshot is the head. Without a cache the
-/// head is loaded directly.
+/// Resolve the tenant's current snapshot via a single `LIST` probe, reusing
+/// `cached` without re-reading or re-decoding when its version is still the
+/// head.
 ///
 /// # Errors
 /// Returns [`RepoError::NotInitialized`] when the tenant has no chain, and
@@ -56,39 +45,28 @@ pub async fn resolve(
     vault: &Vault,
     cached: Option<(u64, Arc<CatalogSnapshot>)>,
 ) -> Result<Arc<CatalogSnapshot>, RepoError> {
-    let Some((version, snapshot)) = cached else {
-        return load_head(store, tenant, vault).await;
-    };
-    // Versions are at least 1, so `version + 1` cannot overflow a version
-    // that exists; past `u64::MAX` there is no next version to probe.
-    if let Some(next_key) = version_key(tenant, version.saturating_add(1)) {
-        match store.read_range(&next_key, 0, 1).await {
-            Ok(_) => return load_head(store, tenant, vault).await,
-            Err(err) if err.is_not_found() => {}
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let own_key = version_key(tenant, version).ok_or_else(|| RepoError::Corrupt {
-        key: String::new(),
-        detail: format!("cached version {version} is not a chain version"),
-    })?;
-    match store.read_range(&own_key, 0, 1).await {
-        Ok(_) => Ok(snapshot),
-        Err(err) if err.is_not_found() => load_head(store, tenant, vault).await,
-        Err(err) => Err(err.into()),
-    }
-}
-
-/// Discover the head and read its snapshot.
-async fn load_head(
-    store: &ObjectStore,
-    tenant: &TenantId,
-    vault: &Vault,
-) -> Result<Arc<CatalogSnapshot>, RepoError> {
     let Some(version) = head(store, tenant).await? else {
         return Err(RepoError::NotInitialized);
     };
-    let key = version_key(tenant, version).expect("chain versions are at least 1");
+    if let Some((cached_version, snapshot)) = cached
+        && cached_version == version
+    {
+        return Ok(snapshot);
+    }
+    load_version(store, tenant, vault, version).await
+}
+
+/// Read and decode one specific chain version.
+async fn load_version(
+    store: &ObjectStore,
+    tenant: &TenantId,
+    vault: &Vault,
+    version: u64,
+) -> Result<Arc<CatalogSnapshot>, RepoError> {
+    let key = version_key(tenant, version).ok_or_else(|| RepoError::Corrupt {
+        key: String::new(),
+        detail: format!("version {version} is not a chain version"),
+    })?;
     let Some(bytes) = store.read_plain(&key).await? else {
         return Err(RepoError::Corrupt {
             key,
@@ -207,5 +185,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fresh.version, 10);
+    }
+
+    #[tokio::test]
+    async fn warm_list_probe_issues_zero_gets_and_ignores_chain_holes() {
+        let store = ram_store();
+        let tenant = tenant();
+        put_version(&store, &tenant, 1, "epoch-1").await;
+        let snapshot = resolve(&store, &tenant, &Vault::Noop, None).await.unwrap();
+
+        let meter = Arc::new(tarn_storage::opendal::ReadMeter::default());
+        let metered = store.with_meter(Arc::clone(&meter));
+        let again = resolve(
+            &metered,
+            &tenant,
+            &Vault::Noop,
+            Some((1, Arc::clone(&snapshot))),
+        )
+        .await
+        .unwrap();
+        assert!(Arc::ptr_eq(&snapshot, &again));
+        let reads = meter.snapshot();
+        assert_eq!(reads.object_gets, 0, "unchanged head must not GET the body");
+        assert_eq!(
+            reads.range_gets, 0,
+            "LIST probe must not issue 1-byte range probes"
+        );
+
+        // Even if a hole exists at version 2 (store holds {1, 3}), LIST still
+        // discovers version 3 rather than returning stale version 1.
+        put_version(&store, &tenant, 3, "epoch-1").await;
+        let fresh = resolve(
+            &store,
+            &tenant,
+            &Vault::Noop,
+            Some((1, Arc::clone(&snapshot))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fresh.version, 3);
     }
 }

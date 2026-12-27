@@ -5,10 +5,12 @@
 //! in `tests/s3_live.rs`; the fs backend is covered by the HTTP e2e.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tarn_core::mount::{
     CachePolicy, DistanceMetric, MountPath, MountSpec, TableFormat, VectorSchema,
 };
+use tarn_core::query::ReadConsistency;
 use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
 use tarn_core::vault::{StaticKey, Vault};
 use tarn_storage::opendal::ObjectStore;
@@ -428,5 +430,98 @@ async fn an_invalid_spec_fails_before_any_write() {
     assert!(
         catalog.sources().get(&name).await.is_err(),
         "nothing was written"
+    );
+}
+
+#[tokio::test]
+async fn eventual_snapshot_reuses_cache_within_ttl_and_strong_probes_live() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let writer = Catalog::new(store.clone(), Vault::Noop);
+    writer.init("epoch-1").await.unwrap();
+    let reader = Catalog::with_cache_ttl(store, Vault::Noop, Duration::from_secs(60));
+
+    // Cold eventual read fetches v1 and warms the reader's cache.
+    let v1 = reader
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert_eq!(v1.version, 1);
+
+    // An external writer advances the chain to v2.
+    writer
+        .sources()
+        .put(&SourceName::new("lake").unwrap(), s3_spec("AKIA_1"), 100)
+        .await
+        .unwrap();
+
+    // Within TTL, eventual consistency serves the cached Arc without probing.
+    let cached = reader
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert_eq!(cached.version, 1);
+    assert!(Arc::ptr_eq(&v1, &cached));
+
+    // Strong consistency triggers a 1-RTT LIST probe and observes v2 immediately.
+    let fresh = reader.snapshot_with(ReadConsistency::Strong).await.unwrap();
+    assert_eq!(fresh.version, 2);
+    assert!(fresh.sources.contains_key("lake"));
+
+    // Subsequent eventual reads see the refreshed v2 snapshot.
+    let after = reader
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&fresh, &after));
+}
+
+#[tokio::test]
+async fn eventual_snapshot_refreshes_after_ttl_and_zero_ttl_always_probes() {
+    let store = ObjectStore::from_source_spec(&SourceSpec::Ram).unwrap();
+    let writer = Catalog::new(store.clone(), Vault::Noop);
+    writer.init("epoch-1").await.unwrap();
+
+    let short = Catalog::with_cache_ttl(store.clone(), Vault::Noop, Duration::from_millis(25));
+    let v1 = short
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert_eq!(v1.version, 1);
+
+    writer
+        .sources()
+        .put(&SourceName::new("s1").unwrap(), s3_spec("AKIA_1"), 100)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let refreshed = short
+        .snapshot_with(ReadConsistency::Eventual)
+        .await
+        .unwrap();
+    assert_eq!(refreshed.version, 2);
+
+    // Zero TTL disables eventual reuse and probes via LIST on every read.
+    let uncached = Catalog::with_cache_ttl(store, Vault::Noop, Duration::ZERO);
+    assert_eq!(
+        uncached
+            .snapshot_with(ReadConsistency::Eventual)
+            .await
+            .unwrap()
+            .version,
+        2
+    );
+    writer
+        .sources()
+        .put(&SourceName::new("s2").unwrap(), s3_spec("AKIA_2"), 200)
+        .await
+        .unwrap();
+    assert_eq!(
+        uncached
+            .snapshot_with(ReadConsistency::Eventual)
+            .await
+            .unwrap()
+            .version,
+        3
     );
 }

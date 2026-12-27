@@ -96,6 +96,14 @@ type = "iam"
 # [storage]
 # provider = "ram"
 
+# Control-plane catalog read caching. Search requests default to `eventual`
+# consistency and reuse the in-memory catalog snapshot within this TTL (0
+# probes on every request); requests with `"consistency": "strong"` always
+# trigger a 1-RTT `LIST` probe and bypass table/index metadata caches.
+#
+# [catalog]
+# cache_ttl_seconds = 5
+
 # Credentials vault: seals whole catalog snapshot bodies before they are
 # written, so the metadata storage alone (a leaked bucket, a backup) never
 # exposes any catalog content — credentials and metadata alike. Provider

@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use tokio::fs;
 
 use serde::Deserialize;
+use tarn_catalog::repository::DEFAULT_CATALOG_CACHE_TTL;
 use tarn_core::source::SourceSpec;
 use tarn_core::vault::{StaticKey, Vault};
 use tarn_storage::cache::{CacheEngine, CacheLayout, IndexCacheConfig};
@@ -28,6 +29,9 @@ pub struct Config {
     /// Tarn's own object storage, shared by both planes: every tenant's
     /// subtree under `_tarn/v1/tenants/<tenant>/`.
     pub storage: SourceSpec,
+    /// Control-plane catalog read caching settings.
+    #[serde(default)]
+    pub catalog: CatalogConfig,
     /// Credentials vault sealing catalog snapshot bodies at rest. Defaults
     /// to [`VaultConfig::Noop`] — the same envelope with the body in plain
     /// JSON — when the section is absent.
@@ -56,6 +60,29 @@ impl Default for ServerConfig {
 
 fn default_bind() -> String {
     "127.0.0.1:8080".into()
+}
+
+/// Control-plane catalog read caching settings.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogConfig {
+    /// How long eventual-consistency reads (the default for search) reuse
+    /// the in-memory catalog snapshot before refreshing via a 1-RTT `LIST`
+    /// probe. `0` probes on every request. Defaults to 5 seconds.
+    #[serde(default = "default_catalog_cache_ttl_seconds")]
+    pub cache_ttl_seconds: u64,
+}
+
+impl Default for CatalogConfig {
+    fn default() -> Self {
+        Self {
+            cache_ttl_seconds: default_catalog_cache_ttl_seconds(),
+        }
+    }
+}
+
+const fn default_catalog_cache_ttl_seconds() -> u64 {
+    DEFAULT_CATALOG_CACHE_TTL.as_secs()
 }
 
 /// Index-plane settings.
@@ -984,5 +1011,41 @@ mod tests {
             panic!("expected the static vault, found {:?}", config.vault);
         };
         assert_eq!(static_config.key_id, "default");
+    }
+
+    #[test]
+    fn catalog_section_defaults_and_parses_ttl() {
+        let defaults = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(defaults.catalog.cache_ttl_seconds, 5);
+
+        let custom = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [catalog]
+            cache_ttl_seconds = 0
+            "#,
+        )
+        .unwrap();
+        assert_eq!(custom.catalog.cache_ttl_seconds, 0);
+
+        let err = Config::parse(
+            r#"
+            [storage]
+            provider = "ram"
+
+            [catalog]
+            bogus = 1
+            "#,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Parse { .. }), "{err}");
     }
 }
