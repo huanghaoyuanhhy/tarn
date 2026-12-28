@@ -1,76 +1,18 @@
-//! Control-plane object keys.
+//! Control-plane catalog object keys.
 //!
-//! `_tarn/v1` is tarn's namespace in the shared storage, and every tenant
-//! owns one subtree under `_tarn/v1/tenants/<tenant>/`: the catalog chain,
-//! the index plane and the build workspace are siblings inside it. The
-//! catalog's own state is one JSON snapshot per tenant version under
-//! `catalog/versions/`, named `{u64::MAX - version:020}.json` after Lance V2
-//! so the lexicographically first key of an ascending listing is the newest
-//! version.
+//! Every tenant owns one subtree under [`tarn_core::tenant::tenant_root`]:
+//! the catalog chain, the index plane and the build workspace are siblings
+//! inside it. The catalog's own state is one JSON snapshot per tenant
+//! version under `catalog/versions/`, named `{u64::MAX - version:020}.json`
+//! after Lance V2 so the lexicographically first key of an ascending
+//! listing is the newest version.
 
-/// Root of the per-tenant subtrees: the catalog version chain, the index
-/// plane and the build workspace are siblings under one tenant.
-pub const TENANTS_PREFIX: &str = "_tarn/v1/tenants/";
-
-/// The tenant every request resolves to until multi-tenancy lands.
-pub const DEFAULT_TENANT: &str = "default";
-
-/// One catalog namespace: a tenant owns one version chain, and every entity
-/// name and mount path is unique within it.
-///
-/// The id is a plain path segment — never percent-encoded — so the charset is
-/// strict: lowercase alphanumerics and dashes, at least one character long and
-/// at most 63, not starting with a dash. Anything else could spell a path
-/// traversal (`%2E%2E` decodes to `..`) or break prefix-level IAM scoping.
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct TenantId(String);
-
-/// The tenant id violates the path-segment charset.
-#[derive(Debug, thiserror::Error)]
-#[error("invalid tenant id {0:?}: expected [a-z0-9][a-z0-9-]{{0,62}}")]
-pub struct InvalidTenant(String);
-
-impl TenantId {
-    /// The default tenant.
-    #[must_use]
-    pub fn default_tenant() -> Self {
-        Self(DEFAULT_TENANT.to_owned())
-    }
-
-    /// Validate and build a tenant id.
-    ///
-    /// # Errors
-    /// Returns [`InvalidTenant`] for an empty, too long or wrongly spelled id.
-    pub fn new(id: &str) -> Result<Self, InvalidTenant> {
-        let valid = !id.is_empty()
-            && id.len() <= 63
-            && id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
-            && id
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if valid {
-            Ok(Self(id.to_owned()))
-        } else {
-            Err(InvalidTenant(id.to_owned()))
-        }
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for TenantId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+use tarn_core::tenant::{TenantId, tenant_root};
 
 /// Prefix of one tenant's version chain.
 #[must_use]
 pub fn versions_prefix(tenant: &TenantId) -> String {
-    format!("{TENANTS_PREFIX}{}/catalog/versions/", tenant.as_str())
+    format!("{}catalog/versions/", tenant_root(tenant))
 }
 
 /// Object key of one catalog version. Versions start at 1 (the genesis
@@ -94,26 +36,6 @@ pub fn parse_version(tenant: &TenantId, key: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn tenant_ids_follow_the_path_segment_charset() {
-        assert!(TenantId::new("default").is_ok());
-        assert!(TenantId::new("team-1").is_ok());
-        assert_eq!(TenantId::new("team-1").unwrap().as_str(), "team-1");
-        assert_eq!(
-            TenantId::new(DEFAULT_TENANT).unwrap(),
-            TenantId::default_tenant(),
-            "DEFAULT_TENANT must itself pass TenantId::new validation"
-        );
-        // Dash first would collide with flag-style names; uppercase, dots,
-        // slashes and percent escapes are not path-segment material.
-        for rejected in ["", "-team", "Team", "team_1", "a/b", "..", "%2E%2E", "默认"] {
-            assert!(TenantId::new(rejected).is_err(), "{rejected:?}");
-        }
-        let long = "a".repeat(63);
-        assert!(TenantId::new(&long).is_ok());
-        assert!(TenantId::new(&format!("{long}a")).is_err());
-    }
 
     #[test]
     fn version_keys_scope_to_the_tenant_prefix() {

@@ -156,12 +156,10 @@ async fn build_index(
 async fn published_indexed_rows(store: &ObjectStore, catalog: &Catalog, path: &MountPath) -> u64 {
     let index_id = mount_entity(catalog, path).await.index_id;
     let tenant = catalog.tenant();
-    let prefix = tarn_index::meta::index_meta_versions_prefix(tenant.as_str(), &index_id);
+    let prefix = tarn_index::meta::index_meta_versions_prefix(&tenant, &index_id);
     let keys = store.list(&prefix).await.unwrap();
-    let head =
-        tarn_index::meta::index_meta_head_from_keys(tenant.as_str(), &index_id, &keys).unwrap();
-    let head_key =
-        tarn_index::meta::index_meta_version_key(tenant.as_str(), &index_id, head).unwrap();
+    let head = tarn_index::meta::index_meta_head_from_keys(&tenant, &index_id, &keys).unwrap();
+    let head_key = tarn_index::meta::index_meta_version_key(&tenant, &index_id, head).unwrap();
     let meta: tarn_index::meta::IndexMeta =
         serde_json::from_slice(&store.read_plain(&head_key).await.unwrap().unwrap()).unwrap();
     meta.indexed_files
@@ -344,7 +342,7 @@ async fn a_missing_segment_falls_back_to_a_full_scan() {
     // meta is otherwise the real published record, so binding checks pass
     // and the failure lands inside execution.
     let index_id = mount_entity(&catalog, &path).await.index_id;
-    let tenant = catalog.tenant().as_str().to_owned();
+    let tenant = catalog.tenant();
     let prefix = tarn_index::meta::index_meta_versions_prefix(&tenant, &index_id);
     let keys = store.list(&prefix).await.unwrap();
     let head = tarn_index::meta::index_meta_head_from_keys(&tenant, &index_id, &keys).unwrap();
@@ -632,7 +630,7 @@ async fn ann_fallback_invalidates_cached_index_meta() {
     // Read the current head meta and delete its segment object so the cached
     // meta triggers a fallback.
     let index_id = mount_entity(&catalog, &path).await.index_id;
-    let tenant = catalog.tenant().as_str().to_owned();
+    let tenant = catalog.tenant();
     let prefix = tarn_index::meta::index_meta_versions_prefix(&tenant, &index_id);
     let keys = store.list(&prefix).await.unwrap();
     let head = tarn_index::meta::index_meta_head_from_keys(&tenant, &index_id, &keys).unwrap();

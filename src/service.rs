@@ -19,6 +19,7 @@ use tarn_core::mount::{MountPath, MountSpec, TableFormat};
 use tarn_core::query::{ReadConsistency, SearchQuery};
 use tarn_core::schema::{DataType, Schema};
 use tarn_core::source::SourceName;
+use tarn_core::tenant::TenantId;
 use tarn_format_iceberg::{IcebergReader, PathResolver, ReaderError, TableSnapshot};
 use tarn_format_parquet::{ParquetMetaCache, ParquetScannerFactory};
 use tarn_index_build::ResolvedBuild;
@@ -40,7 +41,7 @@ const MAX_CACHED_INDEX_METAS: u64 = 1024;
 /// (search design §4.1).
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct SnapshotCacheKey {
-    tenant: String,
+    tenant: TenantId,
     mount_path: String,
     mount_revision: String,
     source_revision: String,
@@ -60,7 +61,7 @@ struct CachedObservation {
 /// generation.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct IndexMetaCacheKey {
-    tenant: String,
+    tenant: TenantId,
     index_id: String,
     mount_revision: String,
     source_revision: String,
@@ -540,7 +541,7 @@ pub struct ResolvedMount {
     /// The tenant scope and the mount's write-once index identity: the
     /// published meta chain is `_tarn/v1/tenants/{tenant}/indexes/{index_id}/
     /// meta/versions/`, resolved from this same record.
-    pub tenant: String,
+    pub tenant: TenantId,
     pub index_id: String,
     /// The binding identities a published index generation is checked
     /// against (search design §14.1): the mount and source records this
@@ -814,7 +815,7 @@ impl SearchService {
     async fn read_published_meta(
         &self,
         store: &ObjectStore,
-        tenant: &str,
+        tenant: &TenantId,
         index_id: &str,
     ) -> PublishedMeta {
         let prefix = tarn_index::meta::index_meta_versions_prefix(tenant, index_id);

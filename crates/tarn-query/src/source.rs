@@ -7,6 +7,7 @@
 use tarn_core::data::{DataFileInfo, DeleteFileInfo};
 use tarn_core::mount::MountSpec;
 use tarn_core::schema::Schema;
+use tarn_core::tenant::TenantId;
 
 /// Everything execution needs about the mounted table, resolved once per
 /// request and immutable afterwards. The binding identities are the record
@@ -19,7 +20,7 @@ pub struct ScanSource {
     pub spec: MountSpec,
     /// The catalog tenant scope the request resolved under; the published
     /// index meta chain lives under it.
-    pub tenant: String,
+    pub tenant: TenantId,
     /// The mount's engine-minted, write-once index identity: the key the
     /// published meta chain is named by.
     pub index_id: String,

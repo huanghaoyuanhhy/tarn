@@ -435,7 +435,7 @@ fn source(store: &FakeStore, metric: DistanceMetric) -> ScanSource {
                 metadata_ttl_seconds: 0,
             },
         },
-        tenant: "default".into(),
+        tenant: tarn_core::tenant::TenantId::default_tenant(),
         index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".into(),
         mount_path: "/m".into(),
         mount_revision: "m1".into(),

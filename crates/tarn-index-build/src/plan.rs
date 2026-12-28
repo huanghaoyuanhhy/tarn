@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 use tarn_catalog::{Catalog, RepoError, SourceEntity};
 use tarn_core::mount::{DistanceMetric, MountPath};
 use tarn_core::schema::{FieldId, Schema};
+use tarn_core::tenant::TenantId;
 use tarn_format_iceberg::TableSnapshot;
 use tarn_index::identity::{IndexGeneration, PlanId};
 use tarn_index::meta::{index_meta_head_from_keys, index_meta_versions_prefix, staging_root};
@@ -53,13 +54,13 @@ pub const PLAN_SCHEMA_VERSION: u32 = 3;
 /// Nothing a published meta chain references, so the whole workspace is
 /// reclaimable by age once the build is over.
 #[must_use]
-pub fn staging_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn staging_prefix(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!("{}{index_id}/{plan_id}/", staging_root(tenant))
 }
 
 /// Object key of one build's immutable plan.
 #[must_use]
-pub fn plan_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn plan_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!("{}plan.json", staging_prefix(tenant, index_id, plan_id))
 }
 
@@ -157,7 +158,7 @@ pub struct BuildPlanRecord {
     pub schema_version: u32,
     /// The tenant subtree every stage's keys hang under. Recovery re-derives
     /// every key from the record, so the tenant travels with the plan.
-    pub tenant: String,
+    pub tenant: TenantId,
     /// This plan's identity; spill headers and accepted manifests carry it.
     pub plan_id: String,
     /// The generation this build will publish.
@@ -206,9 +207,6 @@ impl BuildPlanRecord {
                 "plan schema version {} is not supported",
                 self.schema_version
             ));
-        }
-        if tarn_catalog::layout::TenantId::new(&self.tenant).is_err() {
-            return Err("tenant is not a valid path-segment id".to_owned());
         }
         for (what, id) in [
             ("index_id", &self.index_id),
@@ -557,7 +555,7 @@ impl<R: BuildResolver> IndexBuildService<R> {
     /// records, and store faults.
     pub async fn load_plan(
         &self,
-        tenant: &str,
+        tenant: &TenantId,
         index_id: &str,
         plan_id: &str,
     ) -> Result<BuildPlanRecord, PlanError> {
@@ -571,8 +569,9 @@ impl<R: BuildResolver> IndexBuildService<R> {
                 detail: err.to_string(),
             })?;
         for (field, stored, requested) in [
-            ("index_id", &plan.index_id, index_id),
-            ("plan_id", &plan.plan_id, plan_id),
+            ("tenant", plan.tenant.as_str(), tenant.as_str()),
+            ("index_id", plan.index_id.as_str(), index_id),
+            ("plan_id", plan.plan_id.as_str(), plan_id),
         ] {
             if stored != requested {
                 return Err(PlanError::Corrupt {
@@ -617,7 +616,7 @@ impl<R: BuildResolver> IndexBuildService<R> {
     /// gate's "uncertain" category, never a verdict.
     pub async fn recover(
         &self,
-        tenant: &str,
+        tenant: &TenantId,
         index_id: &str,
         plan_id: &str,
     ) -> Result<Recovery, PlanError> {
@@ -1000,8 +999,9 @@ mod tests {
         assert_eq!(plan.binding.source_revision, source.revision);
 
         // The persisted object decodes to the same record.
+        let default_tenant = TenantId::default_tenant();
         let reloaded = service
-            .load_plan("default", &captured.record.index_id, &plan.plan_id)
+            .load_plan(&default_tenant, &captured.record.index_id, &plan.plan_id)
             .await
             .unwrap();
         assert_eq!(reloaded, *plan);
@@ -1019,7 +1019,7 @@ mod tests {
 
         // Recovery passes the gate and returns the pinned inputs untouched.
         let Recovery::Ready(recovered) = service
-            .recover("default", &captured.record.index_id, &plan.plan_id)
+            .recover(&default_tenant, &captured.record.index_id, &plan.plan_id)
             .await
             .unwrap()
         else {
@@ -1098,7 +1098,7 @@ mod tests {
 
         match service
             .recover(
-                "default",
+                &TenantId::default_tenant(),
                 &captured.record.index_id,
                 &captured.record.plan_id,
             )
@@ -1231,7 +1231,7 @@ mod tests {
         // Recovery stays valid and returns the pinned inputs exactly.
         match service
             .recover(
-                "default",
+                &TenantId::default_tenant(),
                 &captured.record.index_id,
                 &captured.record.plan_id,
             )
@@ -1297,7 +1297,7 @@ mod tests {
         );
         let err = gated
             .recover(
-                "default",
+                &TenantId::default_tenant(),
                 &captured.record.index_id,
                 &captured.record.plan_id,
             )
@@ -1322,7 +1322,7 @@ mod tests {
             id: &str,
             bytes: Vec<u8>,
         ) {
-            let key = plan_key("default", index_id, id);
+            let key = plan_key(&TenantId::default_tenant(), index_id, id);
             service
                 .catalog
                 .store()
@@ -1330,6 +1330,7 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let default_tenant = TenantId::default_tenant();
         let service = ram_service().await;
         seed_sample_table(&service).await;
         register_mount(&service).await;
@@ -1340,19 +1341,19 @@ mod tests {
         let store = service.catalog.store().clone();
 
         let missing = service
-            .load_plan("default", INDEX, &plan_id(0))
+            .load_plan(&default_tenant, INDEX, &plan_id(0))
             .await
             .unwrap_err();
         assert!(matches!(missing, PlanError::PlanMissing(_)), "{missing}");
 
         // Undecodable bytes under a plan key.
-        let garbage = plan_key("default", INDEX, &plan_id(1));
+        let garbage = plan_key(&default_tenant, INDEX, &plan_id(1));
         store
             .create_new(&garbage, b"not json".as_slice())
             .await
             .unwrap();
         let corrupt = service
-            .load_plan("default", INDEX, &plan_id(1))
+            .load_plan(&default_tenant, INDEX, &plan_id(1))
             .await
             .unwrap_err();
         assert!(matches!(corrupt, PlanError::Corrupt { .. }), "{corrupt}");
@@ -1376,7 +1377,7 @@ mod tests {
         });
         persist(&service, index_id, &id, bytes).await;
         let err = service
-            .load_plan("default", index_id, &id)
+            .load_plan(&default_tenant, index_id, &id)
             .await
             .unwrap_err();
         assert!(
@@ -1388,7 +1389,7 @@ mod tests {
         let bytes = mutate_for(&id, &|value| value["vector_field_id"] = json!(99));
         persist(&service, index_id, &id, bytes).await;
         let err = service
-            .load_plan("default", index_id, &id)
+            .load_plan(&default_tenant, index_id, &id)
             .await
             .unwrap_err();
         assert!(
@@ -1401,7 +1402,7 @@ mod tests {
         let bytes = mutate_for(id, &|_value| {});
         persist(&service, index_id, id, bytes).await;
         let err = service
-            .load_plan("default", index_id, id)
+            .load_plan(&default_tenant, index_id, id)
             .await
             .unwrap_err();
         assert!(
@@ -1413,19 +1414,31 @@ mod tests {
         let bytes = mutate_for(&id, &|value| value["n_plan"] = json!(999));
         persist(&service, index_id, &id, bytes).await;
         let err = service
-            .load_plan("default", index_id, &id)
+            .load_plan(&default_tenant, index_id, &id)
             .await
             .unwrap_err();
         assert!(
             matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("n_plan")),
             "{err}"
         );
+        // A record whose tenant disagrees with the tenant prefix it was loaded from.
+        let id = plan_id(6);
+        let bytes = mutate_for(&id, &|value| value["tenant"] = json!("other"));
+        persist(&service, index_id, &id, bytes).await;
+        let err = service
+            .load_plan(&default_tenant, index_id, &id)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, PlanError::Corrupt { ref detail, .. } if detail.contains("tenant")),
+            "{err}"
+        );
         // A record stored under a different index identity.
-        let key = plan_key("default", "other-index", &captured.record.plan_id);
+        let key = plan_key(&default_tenant, "other-index", &captured.record.plan_id);
         let bytes = serde_json::to_vec(&captured.record).unwrap();
         store.create_new(&key, bytes).await.unwrap();
         let err = service
-            .load_plan("default", "other-index", &captured.record.plan_id)
+            .load_plan(&default_tenant, "other-index", &captured.record.plan_id)
             .await
             .unwrap_err();
         assert!(
@@ -1434,11 +1447,11 @@ mod tests {
         );
         // A record whose plan_id contradicts the key it is stored under.
         let other_plan_id = plan_id(9);
-        let key = plan_key("default", &captured.record.index_id, &other_plan_id);
+        let key = plan_key(&default_tenant, &captured.record.index_id, &other_plan_id);
         let bytes = serde_json::to_vec(&captured.record).unwrap();
         store.create_new(&key, bytes).await.unwrap();
         let err = service
-            .load_plan("default", &captured.record.index_id, &other_plan_id)
+            .load_plan(&default_tenant, &captured.record.index_id, &other_plan_id)
             .await
             .unwrap_err();
         assert!(
@@ -1485,7 +1498,7 @@ mod tests {
         assert_eq!(captured.record.position_deletes[0].record_count, 1);
         match service
             .recover(
-                "default",
+                &TenantId::default_tenant(),
                 &captured.record.index_id,
                 &captured.record.plan_id,
             )

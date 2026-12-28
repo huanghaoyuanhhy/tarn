@@ -71,6 +71,7 @@ use std::time::Instant;
 use tarn_core::mount::DistanceMetric;
 use tarn_core::schema::{DataType, Field, FieldId, Schema};
 use tarn_core::source::SourceSpec;
+use tarn_core::tenant::TenantId;
 use tarn_format_parquet::fixtures::{FixtureColumn, FixtureVector, ParquetFixture, ScalarValues};
 use tarn_index::crc32c::crc32c;
 use tarn_index::identity::{
@@ -484,7 +485,7 @@ async fn main() -> Result<(), StageStop> {
         + refine_region_len(CHUNK_ROWS, DIMENSION).div_ceil(CHUNK_ALIGN) * CHUNK_ALIGN;
     let plan = BuildPlanRecord {
         schema_version: PLAN_SCHEMA_VERSION,
-        tenant: "default".to_owned(),
+        tenant: TenantId::default_tenant(),
         plan_id: uuid::Uuid::new_v4().to_string(),
         index_generation: uuid::Uuid::new_v4().to_string(),
         index_id: uuid::Uuid::new_v4().to_string(),
@@ -1296,7 +1297,7 @@ async fn main() -> Result<(), StageStop> {
         // harness held the bytes in memory, so persist them under the
         // generation-scoped key now, exactly where the meta will point.
         let artifact_key = training_artifact_key(
-            "default",
+            &plan.tenant,
             &plan_index_id,
             &plan.index_generation,
             &training_id,
@@ -1318,7 +1319,7 @@ async fn main() -> Result<(), StageStop> {
             Some((
                 training_id.clone(),
                 training_artifact_key(
-                    "default",
+                    &plan.tenant,
                     &plan_index_id,
                     &plan.index_generation,
                     &training_id,
@@ -1406,7 +1407,7 @@ async fn main() -> Result<(), StageStop> {
     let result: PublishResult = serde_json::from_slice(
         &state_store
             .read_plain(&publish_result_key(
-                "default",
+                &plan.tenant,
                 &plan_index_id,
                 &plan.plan_id,
             ))
@@ -1426,7 +1427,7 @@ async fn main() -> Result<(), StageStop> {
     let intent: PublishIntent = serde_json::from_slice(
         &state_store
             .read_plain(&publish_intent_key(
-                "default",
+                &plan.tenant,
                 &plan_index_id,
                 &plan.plan_id,
             ))
@@ -1473,7 +1474,7 @@ async fn dump_artifacts(
         .map_err(|err| StageStop::Failed(format!("dump dir create failed: {err}")))?;
     let staging = format!(
         "{}{}/{}/",
-        staging_root("default"),
+        staging_root(&plan.tenant),
         plan.index_id,
         plan.plan_id
     );
@@ -1499,7 +1500,7 @@ async fn dump_artifacts(
     }
     let segments_prefix = format!(
         "{}/{}/generations/{}/segments/",
-        indexes_prefix("default"),
+        indexes_prefix(&plan.tenant),
         plan.index_id,
         plan.index_generation
     );
@@ -1614,7 +1615,7 @@ async fn dump_artifacts(
         .expect("ordinal 0 has a segment");
     let bytes = store
         .read_plain(&segment_object_key(
-            "default",
+            &plan.tenant,
             &plan.index_id,
             &plan.index_generation,
             &segment_id,

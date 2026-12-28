@@ -32,6 +32,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tarn_core::data::{DataFileInfo, DeleteFileInfo, FileStatistics, PositionDelete};
+use tarn_core::tenant::TenantId;
 use tarn_format_parquet::ParquetScannerFactory;
 use tarn_index::identity::{
     GlobalClusterId, IndexGeneration, InputFileId, PhysicalRowOffset, PlanId, SegmentOrdinal,
@@ -65,7 +66,7 @@ pub const MAP_ASSIGNMENT_RULE: &str = "WHOLE_FILE_CONTIGUOUS_V1";
 
 /// Object key of one build's frozen Map task assignment.
 #[must_use]
-pub fn map_assignment_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn map_assignment_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!(
         "{}map-assignment.json",
         staging_prefix(tenant, index_id, plan_id)
@@ -74,7 +75,12 @@ pub fn map_assignment_key(tenant: &str, index_id: &str, plan_id: &str) -> String
 
 /// Prefix holding one Map task's per-attempt completion records.
 #[must_use]
-pub fn map_results_prefix(tenant: &str, index_id: &str, plan_id: &str, task_id: u32) -> String {
+pub fn map_results_prefix(
+    tenant: &TenantId,
+    index_id: &str,
+    plan_id: &str,
+    task_id: u32,
+) -> String {
     format!(
         "{}map-results/{task_id}/",
         staging_prefix(tenant, index_id, plan_id)
@@ -85,7 +91,7 @@ pub fn map_results_prefix(tenant: &str, index_id: &str, plan_id: &str, task_id: 
 /// pair is the identity: retries never overwrite another attempt's record.
 #[must_use]
 pub fn map_record_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     plan_id: &str,
     task_id: u32,
@@ -103,7 +109,7 @@ pub fn map_record_key(
 /// idempotent: the same (task, attempt, part) rewrites the same key.
 #[must_use]
 pub fn spill_part_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     plan_id: &str,
     task_id: u32,
@@ -1915,14 +1921,15 @@ mod tests {
 
     #[test]
     fn spill_keys_are_closed_and_attempt_unique() {
-        let first = spill_part_key("default", "idx", "p", 1, 2, 3, 4);
+        let tenant = TenantId::default_tenant();
+        let first = spill_part_key(&tenant, "idx", "p", 1, 2, 3, 4);
         assert_eq!(
             first,
             "_tarn/v1/tenants/default/staging/idx/p/seg_3/from_task_1_2_4.spill"
         );
-        let second = spill_part_key("default", "idx", "p", 1, 2, 3, 5);
+        let second = spill_part_key(&tenant, "idx", "p", 1, 2, 3, 5);
         assert_ne!(first, second, "a new part never reuses a key");
-        let other_attempt = spill_part_key("default", "idx", "p", 1, 3, 3, 4);
+        let other_attempt = spill_part_key(&tenant, "idx", "p", 1, 3, 3, 4);
         assert_ne!(first, other_attempt, "a retry never reuses a key");
     }
 }

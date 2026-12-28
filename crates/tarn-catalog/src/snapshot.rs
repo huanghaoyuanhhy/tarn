@@ -15,10 +15,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::source::{SourceName, SourceSpec};
+use tarn_core::tenant::TenantId;
 use tarn_core::vault::{SealedObject, Vault, VaultError};
 
 use crate::error::RepoError;
-use crate::layout::TenantId;
 
 /// Snapshot envelope schema version. An unknown value must fail closed.
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 2;
@@ -38,7 +38,7 @@ pub struct SourceEntity {
 pub struct MountEntity {
     /// The tenant the entity belongs to, carried so the index plane can
     /// scope its keys without re-deriving it.
-    pub tenant: String,
+    pub tenant: TenantId,
     pub path: MountPath,
     pub spec: MountSpec,
     pub revision: String,
@@ -272,7 +272,7 @@ fn source_entity(name: &SourceName, entry: &SourceEntry) -> SourceEntity {
 
 fn mount_entity(tenant: &TenantId, path: &MountPath, entry: &MountEntry) -> MountEntity {
     MountEntity {
-        tenant: tenant.to_string(),
+        tenant: tenant.clone(),
         path: path.clone(),
         spec: entry.spec.clone(),
         revision: entry.revision.clone(),
@@ -397,7 +397,7 @@ mod tests {
         let mount = decoded
             .mount(&tenant(), &MountPath::new("/finance/reports").unwrap())
             .expect("mount present");
-        assert_eq!(mount.tenant, "default");
+        assert_eq!(mount.tenant, TenantId::default_tenant());
         assert_eq!(mount.index_id, "01927441-8ea5-7f47-a2b5-6f42a2f79c1f");
     }
 

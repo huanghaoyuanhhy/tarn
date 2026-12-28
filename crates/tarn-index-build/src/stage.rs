@@ -29,6 +29,7 @@
 //! rewrites another's objects.
 
 use serde::{Deserialize, Serialize};
+use tarn_core::tenant::TenantId;
 
 use crate::plan::{BuildPlanRecord, staging_prefix};
 use tarn_index::meta::indexes_prefix;
@@ -43,7 +44,12 @@ pub const STATUS_SCHEMA_VERSION: u32 = 1;
 /// number is the identity: retries never overwrite another attempt's
 /// record, so recovery can always tell which attempt a record belongs to.
 #[must_use]
-pub fn training_record_key(tenant: &str, index_id: &str, plan_id: &str, attempt: u32) -> String {
+pub fn training_record_key(
+    tenant: &TenantId,
+    index_id: &str,
+    plan_id: &str,
+    attempt: u32,
+) -> String {
     format!(
         "{}training-results/{attempt}.json",
         staging_prefix(tenant, index_id, plan_id)
@@ -53,7 +59,7 @@ pub fn training_record_key(tenant: &str, index_id: &str, plan_id: &str, attempt:
 /// The prefix holding every training attempt's completion record of one
 /// build; recovery lists it to discover the attempts that ran.
 #[must_use]
-pub fn training_results_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn training_results_prefix(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!(
         "{}training-results/",
         staging_prefix(tenant, index_id, plan_id)
@@ -64,7 +70,7 @@ pub fn training_results_prefix(tenant: &str, index_id: &str, plan_id: &str) -> S
 /// (design §3): the key the published index meta will reference.
 #[must_use]
 pub fn training_artifact_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     index_generation: &str,
     training_id: &str,
@@ -87,7 +93,7 @@ pub(crate) fn elapsed_ms(started: std::time::Instant) -> u64 {
 }
 
 #[must_use]
-pub fn status_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn status_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!("{}status.json", staging_prefix(tenant, index_id, plan_id))
 }
 
@@ -323,7 +329,7 @@ mod tests {
         let index_id = "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned();
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
-            tenant: "default".to_owned(),
+            tenant: TenantId::default_tenant(),
             plan_id: plan_id.clone(),
             index_generation: generation.clone(),
             index_id: index_id.clone(),
@@ -538,16 +544,17 @@ mod tests {
     /// Keys are closed and deterministic.
     #[test]
     fn keys_follow_the_documented_layout() {
+        let tenant = TenantId::default_tenant();
         assert_eq!(
-            training_record_key("default", "idx", "p", 3),
+            training_record_key(&tenant, "idx", "p", 3),
             "_tarn/v1/tenants/default/staging/idx/p/training-results/3.json"
         );
         assert_eq!(
-            training_artifact_key("default", "idx", "g", "t"),
+            training_artifact_key(&tenant, "idx", "g", "t"),
             "_tarn/v1/tenants/default/indexes/idx/generations/g/training/t"
         );
         assert_eq!(
-            status_key("default", "idx", "p"),
+            status_key(&tenant, "idx", "p"),
             "_tarn/v1/tenants/default/staging/idx/p/status.json"
         );
     }

@@ -27,6 +27,7 @@
 //! may still let this meta land late; the published binding is what lets a
 //! later query reject it (TIDX design §9.4).
 
+use tarn_core::tenant::TenantId;
 use tarn_index::crc32c::crc32c;
 use tarn_index::meta::{
     index_meta_head_from_keys, index_meta_version_key, index_meta_versions_prefix,
@@ -397,7 +398,7 @@ async fn reconcile_after_fault(
 async fn read_head(
     state: &ObjectStore,
     versions_prefix: &str,
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
 ) -> Result<Option<(u64, tarn_storage::Bytes)>, StageStop> {
     let keys = state.list(versions_prefix).await.map_err(|err| {
@@ -525,7 +526,7 @@ mod tests {
     /// Seed one meta version into the chain.
     async fn seed_meta(
         store: &ObjectStore,
-        tenant: &str,
+        tenant: &TenantId,
         index_id: &str,
         version: u64,
         bytes: impl Into<Bytes>,
@@ -544,7 +545,7 @@ mod tests {
     fn plan_fixture(condition: PublishCondition) -> BuildPlanRecord {
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
-            tenant: "default".to_owned(),
+            tenant: TenantId::default_tenant(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),
@@ -674,7 +675,7 @@ mod tests {
         let store = ram_store();
         seed_meta(
             &store,
-            "default",
+            &TenantId::default_tenant(),
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
             Bytes::from_static(b"{\"old\":1}"),
@@ -695,7 +696,7 @@ mod tests {
         let store = ram_store();
         seed_meta(
             &store,
-            "default",
+            &TenantId::default_tenant(),
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
             Bytes::from_static(b"{\"old\":1}"),
@@ -705,7 +706,7 @@ mod tests {
         let winner = Bytes::from_static(b"{\"winner\":1}");
         seed_meta(
             &store,
-            "default",
+            &TenantId::default_tenant(),
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             2,
             winner.clone(),
@@ -730,7 +731,7 @@ mod tests {
         let existing = Bytes::from_static(b"{\"existing\":1}");
         seed_meta(
             &store,
-            "default",
+            &TenantId::default_tenant(),
             "01927441-8ea5-7f47-a2b5-6f42a2f79c1f",
             1,
             existing.clone(),

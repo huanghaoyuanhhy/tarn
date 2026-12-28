@@ -709,7 +709,7 @@ mod tests {
                     metadata_ttl_seconds: 0,
                 },
             },
-            tenant: "default".into(),
+            tenant: tarn_core::tenant::TenantId::default_tenant(),
             index_id: INDEX_ID.into(),
             mount_path: "/x".into(),
             mount_revision: "m1".into(),

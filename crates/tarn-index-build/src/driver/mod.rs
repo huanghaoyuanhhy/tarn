@@ -34,6 +34,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use tarn_catalog::Catalog;
 use tarn_core::mount::MountPath;
+use tarn_core::tenant::TenantId;
 use tarn_index::crc32c::crc32c;
 use tarn_index::training::{Training, TrainingLimits};
 use tarn_storage::opendal::ObjectStore;
@@ -609,7 +610,7 @@ impl<R: BuildResolver + Send + Sync + 'static> BuildDriver<R> {
     /// duplicate in-process drive, and store faults.
     pub async fn resume(
         &self,
-        tenant: &str,
+        tenant: &TenantId,
         index_id: &str,
         plan_id: &str,
     ) -> Result<BuildOutcome, DriverError> {

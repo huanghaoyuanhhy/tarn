@@ -21,6 +21,7 @@ use tracing_subscriber::EnvFilter;
 
 use config::{Config, VaultConfig};
 use tarn_catalog::Catalog;
+use tarn_core::tenant::{DEFAULT_TENANT, TenantId};
 use tarn_storage::opendal::ObjectStore;
 use transport::http::{AppState, router};
 
@@ -75,8 +76,8 @@ enum Command {
     #[command(name = "index-resume")]
     Resume {
         /// The tenant the build's workspace lives under.
-        #[arg(long, default_value = "default", value_name = "TENANT")]
-        tenant: String,
+        #[arg(long, default_value = DEFAULT_TENANT, value_name = "TENANT")]
+        tenant: TenantId,
         /// The index identity the build reported.
         #[arg(long, value_name = "INDEX")]
         index: String,

@@ -35,6 +35,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tarn_core::tenant::{TenantId, tenant_root};
 
 /// Index-meta JSON schema version. Changing the layout changes the version.
 pub const META_SCHEMA_VERSION: u32 = 1;
@@ -49,19 +50,11 @@ pub const TRAINING_DESCRIPTOR_VERSION: u32 = 1;
 /// honor.
 pub const DELETE_POLICY: &str = "position_deletes_applied";
 
-/// The per-tenant root in the shared Tarn-owned storage: the catalog chain,
-/// the index plane and the build workspace are siblings inside one tenant
-/// subtree.
-#[must_use]
-pub fn tenant_root(tenant: &str) -> String {
-    format!("_tarn/v1/tenants/{tenant}/")
-}
-
 /// Prefix of one tenant's index plane: every published meta chain, training
 /// artifact and segment object lives under it. Published data only — the
 /// build workspace sits beside it under [`staging_root`].
 #[must_use]
-pub fn indexes_prefix(tenant: &str) -> String {
+pub fn indexes_prefix(tenant: &TenantId) -> String {
     format!("{}indexes/", tenant_root(tenant))
 }
 
@@ -70,7 +63,7 @@ pub fn indexes_prefix(tenant: &str) -> String {
 /// referenced by a published meta chain, so the whole prefix is safe to
 /// sweep by age.
 #[must_use]
-pub fn staging_root(tenant: &str) -> String {
+pub fn staging_root(tenant: &TenantId) -> String {
     format!("{}staging/", tenant_root(tenant))
 }
 
@@ -78,7 +71,7 @@ pub fn staging_root(tenant: &str) -> String {
 /// snapshot per published generation, committed by atomically creating the
 /// next version (the same protocol the catalog plane runs per tenant).
 #[must_use]
-pub fn index_meta_versions_prefix(tenant: &str, index_id: &str) -> String {
+pub fn index_meta_versions_prefix(tenant: &TenantId, index_id: &str) -> String {
     format!("{}{index_id}/meta/versions/", indexes_prefix(tenant))
 }
 
@@ -88,14 +81,18 @@ pub fn index_meta_versions_prefix(tenant: &str, index_id: &str) -> String {
 ///
 /// Returns `None` for version 0, which no chain ever contains.
 #[must_use]
-pub fn index_meta_version_key(tenant: &str, index_id: &str, version: u64) -> Option<String> {
+pub fn index_meta_version_key(tenant: &TenantId, index_id: &str, version: u64) -> Option<String> {
     tarn_core::chain::version_object_key(&index_meta_versions_prefix(tenant, index_id), version)
 }
 
 /// The newest published meta version of an index from a listing under its
 /// chain prefix, or `None` when nothing was published yet.
 #[must_use]
-pub fn index_meta_head_from_keys(tenant: &str, index_id: &str, keys: &[String]) -> Option<u64> {
+pub fn index_meta_head_from_keys(
+    tenant: &TenantId,
+    index_id: &str,
+    keys: &[String],
+) -> Option<u64> {
     tarn_core::chain::head_from_keys(&index_meta_versions_prefix(tenant, index_id), keys)
 }
 
@@ -629,6 +626,15 @@ mod tests {
         meta.validate_structure().expect("structure");
         meta.validate_binding(&binding_view(&meta, &[FILE_A, FILE_B]))
             .expect("binding");
+    }
+
+    #[test]
+    fn meta_version_key_follows_the_documented_layout() {
+        let tenant = TenantId::new("team-1").unwrap();
+        assert_eq!(
+            index_meta_version_key(&tenant, "idx-1", 1).as_deref(),
+            Some("_tarn/v1/tenants/team-1/indexes/idx-1/meta/versions/18446744073709551614.json")
+        );
     }
 
     /// Each identity is load-bearing: changing one field must name it, so a

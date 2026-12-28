@@ -4,6 +4,7 @@
 
 use tarn_core::mount::DistanceMetric;
 use tarn_core::schema::{DataType, Field, FieldId, Schema};
+use tarn_core::tenant::TenantId;
 
 use crate::plan::{
     BuildPlanRecord, PLAN_SCHEMA_VERSION, PlanBinding, PlanInputFile, PlanRouting, PublishCondition,
@@ -24,7 +25,7 @@ pub(crate) fn plan_fixture(
 ) -> BuildPlanRecord {
     let plan = BuildPlanRecord {
         schema_version: PLAN_SCHEMA_VERSION,
-        tenant: "default".to_owned(),
+        tenant: TenantId::default_tenant(),
         plan_id: uuid::Uuid::new_v4().to_string(),
         index_generation: uuid::Uuid::new_v4().to_string(),
         index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),

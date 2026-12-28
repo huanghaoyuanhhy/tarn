@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use tarn_core::tenant::TenantId;
 use tarn_index::crc32c::{Crc32c, crc32c};
 use tarn_index::identity::{
     IndexGeneration, LocalClusterId, LocalFileId, PhysicalRowOffset, PlanId, SegmentId,
@@ -82,7 +83,12 @@ const RUN_RECORD_FIXED_LEN: usize = 24;
 /// Prefix holding one ordinal's completion records; recovery lists it to
 /// discover the attempts that ran.
 #[must_use]
-pub fn reduce_ordinal_prefix(tenant: &str, index_id: &str, plan_id: &str, ordinal: u32) -> String {
+pub fn reduce_ordinal_prefix(
+    tenant: &TenantId,
+    index_id: &str,
+    plan_id: &str,
+    ordinal: u32,
+) -> String {
     format!(
         "{}reduce-results/{ordinal}/",
         staging_prefix(tenant, index_id, plan_id)
@@ -94,7 +100,7 @@ pub fn reduce_ordinal_prefix(tenant: &str, index_id: &str, plan_id: &str, ordina
 /// another attempt's record.
 #[must_use]
 pub fn reduce_record_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     plan_id: &str,
     ordinal: u32,
@@ -110,7 +116,7 @@ pub fn reduce_record_key(
 /// layout the eventual index meta references.
 #[must_use]
 pub fn segment_object_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     index_generation: &str,
     segment_id: &str,
@@ -124,7 +130,7 @@ pub fn segment_object_key(
 /// Object key of one build's frozen output list — the durable endpoint of
 /// this stage and the generation validation's binding.
 #[must_use]
-pub fn completed_outputs_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn completed_outputs_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!(
         "{}completed-outputs.json",
         staging_prefix(tenant, index_id, plan_id)
@@ -3347,8 +3353,9 @@ mod tests {
     /// pins).
     #[test]
     fn segment_keys_follow_the_documented_layout() {
+        let tenant = TenantId::default_tenant();
         assert_eq!(
-            segment_object_key("default", "idx", "g", "s"),
+            segment_object_key(&tenant, "idx", "g", "s"),
             "_tarn/v1/tenants/default/indexes/idx/generations/g/segments/s.tidx"
         );
     }

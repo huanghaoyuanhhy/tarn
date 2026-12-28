@@ -12,12 +12,13 @@ use tarn_core::mount::{
 };
 use tarn_core::query::ReadConsistency;
 use tarn_core::source::{Credentials, S3ProviderConfig, SourceName, SourceSpec};
+use tarn_core::tenant::TenantId;
 use tarn_core::vault::{StaticKey, Vault};
 use tarn_storage::opendal::ObjectStore;
 
 use super::Catalog;
 use crate::error::RepoError;
-use crate::layout::{TenantId, parse_version, version_key, versions_prefix};
+use crate::layout::{parse_version, version_key, versions_prefix};
 
 fn ram_catalog(vault: Vault) -> Catalog {
     Catalog::new(

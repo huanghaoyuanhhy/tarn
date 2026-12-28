@@ -12,4 +12,5 @@ pub mod mount;
 pub mod query;
 pub mod schema;
 pub mod source;
+pub mod tenant;
 pub mod vault;

@@ -7,6 +7,7 @@
 //! the server binary.
 
 use tarn_core::mount::MountPath;
+use tarn_core::tenant::TenantId;
 use tarn_index_build::{
     BuildDriver, BuildOutcome, BuildResolveError, BuildResolver, BuildState, DriverConfig,
     IndexBuildConfig, IndexBuildService, ResolvedBuild,
@@ -94,7 +95,7 @@ pub async fn run_build(
 /// reported outcomes.
 pub async fn run_resume(
     config: &Config,
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     plan_id: &str,
     concurrency: usize,

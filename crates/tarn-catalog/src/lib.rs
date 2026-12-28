@@ -14,6 +14,5 @@ pub mod repository;
 pub mod snapshot;
 
 pub use error::RepoError;
-pub use layout::{DEFAULT_TENANT, InvalidTenant, TENANTS_PREFIX, TenantId};
 pub use repository::{Catalog, DEFAULT_CATALOG_CACHE_TTL, PutOutcome};
 pub use snapshot::{CatalogSnapshot, MountEntity, SourceEntity};

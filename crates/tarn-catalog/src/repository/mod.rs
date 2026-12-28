@@ -27,12 +27,13 @@ use std::time::{Duration, Instant};
 use tarn_core::mount::{MountPath, MountSpec};
 use tarn_core::query::ReadConsistency;
 use tarn_core::source::{SourceName, SourceSpec};
+use tarn_core::tenant::TenantId;
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
 use crate::error::RepoError;
 use crate::head;
-use crate::layout::{TenantId, version_key, versions_prefix};
+use crate::layout::{version_key, versions_prefix};
 use crate::snapshot::{
     CatalogSnapshot, MountEntity, MountEntry, MountSystem, SourceEntity, SourceEntry,
 };

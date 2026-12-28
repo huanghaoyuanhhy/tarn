@@ -19,6 +19,7 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use tarn_core::tenant::TenantId;
 
 use crate::map::{MapRouting, MapTaskRecord};
 use crate::plan::{BuildPlanRecord, staging_prefix};
@@ -29,7 +30,7 @@ pub const MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Object key of one build's frozen accepted manifest.
 #[must_use]
 pub fn accepted_manifest_key(
-    tenant: &str,
+    tenant: &TenantId,
     index_id: &str,
     plan_id: &str,
     manifest_id: &str,
@@ -43,7 +44,7 @@ pub fn accepted_manifest_key(
 /// Prefix holding the build's accepted manifests; a build freezes at most
 /// one, and recovery lists the prefix to find it.
 #[must_use]
-pub fn accepted_prefix(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn accepted_prefix(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!("{}accepted/", staging_prefix(tenant, index_id, plan_id))
 }
 

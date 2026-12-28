@@ -8,11 +8,12 @@
 
 use std::sync::Arc;
 
+use tarn_core::tenant::TenantId;
 use tarn_core::vault::Vault;
 use tarn_storage::opendal::{ObjectStore, StoreError};
 
 use crate::error::RepoError;
-use crate::layout::{TenantId, version_key, versions_prefix};
+use crate::layout::{version_key, versions_prefix};
 use crate::snapshot::CatalogSnapshot;
 
 /// Retries when the head discovered by `LIST` is compacted away before `GET`.

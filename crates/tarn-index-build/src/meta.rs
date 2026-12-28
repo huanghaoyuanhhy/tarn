@@ -9,6 +9,7 @@
 //! keys.
 
 use serde::{Deserialize, Serialize};
+use tarn_core::tenant::TenantId;
 
 use tarn_index::meta::{BindingView, metric_name, normalization_name};
 
@@ -467,7 +468,7 @@ pub const PUBLISH_RESULT_SCHEMA_VERSION: u32 = 2;
 
 /// Object key of one build's publish intent.
 #[must_use]
-pub fn publish_intent_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn publish_intent_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!(
         "{}publish-intent.json",
         staging_prefix(tenant, index_id, plan_id)
@@ -476,7 +477,7 @@ pub fn publish_intent_key(tenant: &str, index_id: &str, plan_id: &str) -> String
 
 /// Object key of one build's publish result.
 #[must_use]
-pub fn publish_result_key(tenant: &str, index_id: &str, plan_id: &str) -> String {
+pub fn publish_result_key(tenant: &TenantId, index_id: &str, plan_id: &str) -> String {
     format!(
         "{}publish-result.json",
         staging_prefix(tenant, index_id, plan_id)
@@ -492,7 +493,7 @@ mod tests {
     fn plan_fixture() -> BuildPlanRecord {
         let plan = BuildPlanRecord {
             schema_version: crate::plan::PLAN_SCHEMA_VERSION,
-            tenant: "default".to_owned(),
+            tenant: TenantId::default_tenant(),
             plan_id: uuid::Uuid::new_v4().to_string(),
             index_generation: uuid::Uuid::new_v4().to_string(),
             index_id: "01927441-8ea5-7f47-a2b5-6f42a2f79c1f".to_owned(),

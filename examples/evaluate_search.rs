@@ -22,6 +22,7 @@ use tarn_core::mount::{CachePolicy, DistanceMetric, MountSpec, TableFormat, Vect
 use tarn_core::query::SearchQuery;
 use tarn_core::schema::Schema;
 use tarn_core::source::{FsProviderConfig, SourceName, SourceSpec};
+use tarn_core::tenant::TenantId;
 use tarn_format_parquet::ParquetScannerFactory;
 use tarn_query::error::ScanError;
 use tarn_query::{
@@ -138,7 +139,7 @@ impl Suite {
 
     fn scan_source(&self) -> Result<ScanSource, Box<dyn Error>> {
         Ok(ScanSource {
-            tenant: "evaluation".into(),
+            tenant: TenantId::new("evaluation")?,
             index_id: String::new(),
             mount_path: String::new(),
             mount_revision: String::new(),
