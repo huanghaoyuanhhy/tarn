@@ -4,7 +4,7 @@
 
 **面向 Lakehouse 对象存储的无状态向量与标量搜索引擎。**
 
-[![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
+[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-lightgrey?logo=linux)](#环境要求)
 [![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
@@ -41,7 +41,7 @@ Tarn 直接在对象存储上的 Apache Iceberg（Parquet）数据表之上提�
 ### 环境要求
 
 - **平台支持：仅支持 Linux** —— Tarn 当前仅支持在 **Linux** 上编译和运行，因为 `foyer` 索引缓存后端直接集成了 Linux 专有的 `io_uring` 与 `O_DIRECT` 设备接口。暂不支持 macOS 与 Windows（Windows 环境可使用 WSL2 Linux）。
-- **Rust 1.94+**（Rust 2024 edition）与 Cargo
+- **Rust 1.95+**（Rust 2024 edition）与 Cargo
 
 ### 1. 生成本地示例 Iceberg 表
 

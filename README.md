@@ -4,7 +4,7 @@
 
 **Stateless vector and scalar search engine for Lakehouse tables on object storage.**
 
-[![Rust 1.94+](https://img.shields.io/badge/Rust-1.94%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
+[![Rust 1.95+](https://img.shields.io/badge/Rust-1.95%2B%20%282024%29-orange?logo=rust)](Cargo.toml)
 [![Platform: Linux](https://img.shields.io/badge/Platform-Linux-lightgrey?logo=linux)](#prerequisites)
 [![Unsafe Code](https://img.shields.io/badge/unsafe__code-forbid-brightgreen)](Cargo.toml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue)](LICENSE)
@@ -41,7 +41,7 @@ Try the complete end-to-end flow locally in about a minute — no S3 bucket requ
 ### Prerequisites
 
 - **Platform Support: Linux only** — Tarn currently builds and runs on **Linux** only because the `foyer` index cache backend integrates Linux-specific `io_uring` and `O_DIRECT` device APIs. macOS and Windows are not supported (on Windows, use WSL2 with Linux).
-- **Rust 1.94+** (Rust 2024 edition) and Cargo
+- **Rust 1.95+** (Rust 2024 edition) and Cargo
 
 ### 1. Seed a sample Iceberg table locally
 
